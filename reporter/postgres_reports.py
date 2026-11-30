@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.5.0"
+CONTRACT_VERSION = "1.6.0"
 
 import requests
 import json
@@ -828,7 +828,33 @@ class PostgresReportGenerator:
         """
         logger.info(f"Generating A002 Version Information report for cluster='{cluster}', node_name='{node_name}'...")
         version_info = self._get_postgres_version_info(cluster, node_name)
-        return self.format_report_data("A002", {"version": version_info}, node_name)
+        return self.format_report_data(
+            "A002", {"version": version_info, **self._a002_versions_window(cluster, node_name)}, node_name)
+
+    def _a002_versions_window(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The server_version_num values the node reported over F001_WINDOW (CheckupLoop A013-O1:
+        one value means the minor version was stable), or why they could not be read."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        failed = False
+        seen: set = set()
+        # Both label schemas, as _get_postgres_version_info reads them; a box whose labels changed
+        # inside the window has values under each.
+        for name, value in (("setting_name", "setting_value"), ("tag_setting_name", "tag_setting_value")):
+            reply = self.query_instant(
+                f'count by ({value}) (max_over_time(pgwatch_settings_configured'
+                f'{{{sel}, {name}="server_version_num"}}[{self.F001_WINDOW}]))')
+            if reply.get('status') != 'success':
+                failed = True
+                continue
+            seen |= {str((row.get('metric') or {}).get(value) or '')
+                     for row in (reply.get('data') or {}).get('result') or []} - {''}
+        # A failed query may have held another version: a partial set would read as "stable".
+        if seen and not failed:
+            return {"server_version_nums_in_window": sorted(seen, key=lambda v: (len(v), v)),
+                    "versions_window_seconds": self.F001_WINDOW_SECONDS}
+        return {"versions_window_error": "the monitoring query failed" if failed
+                else "monitoring has no server_version_num reading in the window"}
 
     def generate_a003_settings_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """
