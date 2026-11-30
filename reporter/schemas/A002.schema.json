@@ -46,7 +46,10 @@
       "additionalProperties": false,
       "required": ["version"],
       "properties": {
-        "version": { "$ref": "#/$defs/postgresVersion" }
+        "version": { "$ref": "#/$defs/postgresVersion" },
+        "server_version_nums_in_window": { "type": "array", "items": { "type": "string" } },
+        "versions_window_seconds": { "type": "integer" },
+        "versions_window_error": { "type": "string" }
       }
     },
     "nodeResult": {
@@ -61,5 +64,3 @@
     }
   }
 }
-
-
