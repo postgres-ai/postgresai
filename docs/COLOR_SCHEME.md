@@ -40,9 +40,11 @@ transaction; it is not an ordinary idle session or a PostgreSQL wait-event type.
 The colors describe categories, not a health verdict: green does not prove a
 healthy workload and red does not by itself establish an incident.
 
-Unknown types and “Other” use gray. `InjectionPoint`, which has no dedicated
-entry in the source palette, also uses gray; retain its label. Do not invent a
-new color for an unknown category without updating this standard.
+Unknown types and a type-less “Other” use gray (a per-type remainder such as
+`IO - $other$` keeps its type color; see Implementation). `InjectionPoint`,
+which has no dedicated entry in the source palette, also uses gray; retain its
+label. Do not invent a new color for an unknown category without updating this
+standard.
 
 ## Implementation
 
@@ -50,7 +52,9 @@ new color for an unknown category without updating this standard.
   fixed-color overrides and a gray fallback. Match complete type names, including
   `CPU`/`CPU*`, `Type:event`, `Type - event - query`, and the `Postgres - ` and
   `Idle Internal - ` prefixes. `Lock` must not match `LWLock` or an event-name
-  substring. Individual events inherit their type color.
+  substring. Individual events inherit their type color, and so does a per-type
+  remainder (`IO - $other$`: the series past the top 20 of a grouped chart, summed
+  per type). Gray is for unknown types and a type-less “Other”.
 - **Terminal output:** where truecolor is supported, use
   `\033[38;2;R;G;Bm`, then reset with `\033[0m`. Offer a no-color mode and keep
   labels/characters meaningful without ANSI color.

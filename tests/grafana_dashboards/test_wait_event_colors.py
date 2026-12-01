@@ -57,6 +57,24 @@ def test_ash_colors(dashboard_path):
             }, f"{dashboard_path.name} panel {panel['id']}: {label}"
 
 
+def test_ash_other_series_keep_their_type_color(dashboards):
+    # The grouped charts (ash_by.sql) sum the groups past the top N per type into
+    # "<type> - $other$" (and " - $other$" for the query ID): the stack keeps its colors (#545).
+    found = 0
+    for path, dashboard in dashboards:
+        for panel in iter_panels(dashboard):
+            if not any("group_keep AS" in target_query(t) for t in panel.get("targets", [])):
+                continue
+            found += 1
+            for category, expected in PALETTE.items():
+                if category == "Unknown/Other":
+                    continue
+                for label in (f"{category} - $other$", f"{category} - $other$ - $other$"):
+                    assert color_for(panel, label) == {"mode": "fixed", "fixedColor": expected}, \
+                        f"{path.name} panel {panel['id']}: {label}"
+    assert found >= 3
+
+
 def test_palette_documentation_matches_json():
     doc = (ROOT / "docs/COLOR_SCHEME.md").read_text()
     rows = dict(re.findall(r"^\| ([^|]+) \| `(#[0-9A-F]{6})` \|", doc, re.M))

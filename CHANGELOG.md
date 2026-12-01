@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring v4's grouped wait-event charts (dashboard 04 "Active session history by event type" and "... by event type and event", dashboard 03 "Active session history") show the 20 series with the most active sessions over the range and sum the rest per wait event type into `<type> - $other$` (a type with one series past the 20 keeps it). The stack keeps its height and colors, and on long ranges the charts keep more time detail. They used to fill every series at every time step first: on a node with about 3,400 query IDs a day, dashboard 04 at 24 hours and 7 days ran the SQL reader out of memory (`413 out_of_memory`) and restarted it, failing the queries beside it too (postgres-ai/postgresai#545).
+
 - Monitoring v4 stores the settings metric's `setting_normalized` and archive_lag's `wal_files_behind`. Both were NUMERIC columns, which pgai-mon does not store, so dashboard 05's "WAL-related settings" table had no normalized values (in bytes or seconds) and "Archive lag time and files" had no "WAL files behind" line. The normalized values also show their setting names now (postgres-ai/postgresai#340).
 
 - `postgresai mon update` now updates the stack to the CLI's version. Before, it kept the old `PGAI_TAG` and pulled the old images, while it refreshed `docker-compose.yml` to the new version. On a running stack it then said to run `mon start`, which refused there. Now it sets `PGAI_TAG` to the CLI's version, as `mon local-install` does (`--tag <tag>` runs another tag). On a running stack it runs `docker compose up -d` with the stack's profiles, so the containers run the new images; data volumes are kept. A stopped stack stays stopped. If the pull fails, the old compose file and tag are put back. If the new compose file cannot be fetched, the compose file and tag stay and nothing is pulled. On a git checkout or with `PGAI_SKIP_COMPOSE_REFRESH=1` the tag changes only with `--tag` (postgres-ai/postgresai#536).
@@ -23,7 +25,7 @@
 - Monitoring v4 sends every chart target as CSV and replaces repeated full label sets with compact series IDs, keeping legends and link labels; tables keep JSON (postgres-ai/postgresai#515).
 
 - Monitoring v4 skips an unused raw-sample boundary read when rollups cover a `last_over_time` window, reducing work in the table overview dashboard (postgres-ai/postgresai#516).
-- Monitoring v4's grouped wait-event charts keep every series and average consecutive time steps on long ranges to stay within the chart response limits (postgres-ai/postgresai#514).
+- Monitoring v4's grouped wait-event charts average consecutive time steps on long ranges to stay within the chart response limits (postgres-ai/postgresai#514; since postgres-ai/postgresai#545 they show the top 20 series and a per-type `$other$` instead of every series).
 
 - Monitoring v4 wait-event charts use CSV to load faster and avoid exhausting Grafana's memory on busy databases; `http.chart_max_bytes` now caps chart responses at 5 MiB (postgres-ai/postgresai#508).
 - A failed panel query names its cause in Grafana: pgai-mon sends an error's type and message in the HTTP status line too, which is all the Infinity datasource shows of a failed request.
