@@ -1,16 +1,17 @@
 {
   "name": "pgai",
   "version": "0.0.0-dev.0",
-  "description": "Thin wrapper for postgresai CLI (provides `npx pgai ...` or `bunx pgai ...`)",
+  "description": "Short CLI wrapper for postgresai: AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily checkups, and MCP server for humans and AI agents",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/postgres-ai/postgres_ai.git"
+    "url": "git+https://gitlab.com/postgres-ai/postgresai.git",
+    "directory": "pgai"
   },
-  "homepage": "https://gitlab.com/postgres-ai/postgres_ai",
+  "homepage": "https://postgres.ai/products/monitoring",
   "bugs": {
-    "url": "https://gitlab.com/postgres-ai/postgres_ai/-/issues"
+    "url": "https://gitlab.com/postgres-ai/postgresai/-/issues"
   },
   "bin": {
     "pgai": "./dist/bin/pgai.js"
@@ -28,5 +29,24 @@
   },
   "devDependencies": {
     "@types/bun": "^1.1.14"
-  }
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "monitoring",
+    "observability",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "supabase",
+    "ash",
+    "wait-events",
+    "cli"
+  ],
+  "files": [
+    "dist/",
+    "README.md"
+  ]
 }
