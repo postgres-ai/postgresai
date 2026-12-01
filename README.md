@@ -1,6 +1,6 @@
 <div align="center">
 
-# postgresai
+# PostgresAI
 
 ### AI-native PostgreSQL observability
 
@@ -12,7 +12,7 @@
 
 **Monitoring, health checks, and root cause analysis — built for humans and AI agents**
 
-[Live Demo](https://demo.postgres.ai) ·
+[PostgresAI Console](https://console.postgres.ai/addorg) ·
 [Documentation](https://postgres.ai/docs) ·
 [Get started](#get-started)
 
@@ -25,7 +25,7 @@
 
 Battle-tested in PostgresAI team's work with [companies like GitLab, Miro, Chewy, Suno, Supabase, Gadget, and more](https://postgres.ai) — now packaged for easy use by humans and AI agents.
 
-## Why postgresai?
+## Why PostgresAI?
 
 Traditional monitoring tools give you dashboards. **`postgresai` gives AI agents the context they need to actually fix problems.**
 
@@ -39,58 +39,38 @@ Part of [Self-Driving Postgres](https://postgres.ai/blog/20250725-self-driving-p
 
 ## Get started
 
-### 1. Sign up
+### 1. Open PostgresAI Console
 
-Create a free account at [postgres.ai](https://postgres.ai)
+Go to [PostgresAI Console](https://console.postgres.ai/addorg), create or select
+an organization, and choose **Set up with your AI agent**.
 
-### 2. Authenticate
+### 2. Give your AI agent the setup prompt
 
-```bash
-npx postgresai auth
-```
+Follow the Console's generated prompt with Claude Code, Codex, or another coding
+agent. The [PostgresAI SKILL.md](.claude/skills/postgresai/SKILL.md) guides database
+connection, monitoring setup, and diagnosis from PostgresAI's reports and Issues.
+The [agent documentation index](https://postgres.ai/llms.txt) provides additional
+context. See the [getting-started guide](https://postgres.ai/docs/monitoring/getting-started)
+for the full flow.
 
-This opens your browser to log in and saves your API key locally.
+### 3. Confirm your plan and price
 
-### 3. Run health checks
+[Cloud plans](https://postgres.ai/pricing) include **Starter at $16/cluster/month**
+and **Scale at $512/cluster/month**. Confirm the actual subscription quote,
+including any coupon, and provide a payment method before a billed deployment.
+The monitoring stack is also available for **self-hosting under Apache 2.0**;
+you operate and pay for your own infrastructure.
 
-```bash
-PGPASSWORD=secret npx postgresai checkup postgresql://user@host:5432/dbname
-```
+### 4. Review findings
 
-### 4. View results
+Your agent sets up monitoring and reports findings from PostgresAI. Use
+[PostgresAI Console](https://console.postgres.ai) for reports, prioritized Issues,
+and remediation tracking. Ask the agent to explain recommendations before
+approving changes to your database.
 
-Open [console.postgres.ai](https://console.postgres.ai) to see:
-- Detailed reports with suggested fixes
-- Issues workflow to track remediation
-- Historical data across all your projects
+For MCP integration, see [MCP setup](#mcp-server-claude-code-cursor-windsurf).
 
-> **Offline mode:** Add `--no-upload` to run locally without an account or sending report data to the PostgresAI API.
-
-<details open>
-<summary>See demo</summary>
-<div align="center">
-<img src="assets/demo-checkup.gif" alt="postgresai checkup demo" width="700">
-</div>
-</details>
-
-## Express Checkup
-
-Run specific checks or work offline:
-
-```bash
-# Run a specific check
-npx postgresai checkup --check-id H002 postgresql://...
-
-# Local JSON output only (no upload)
-npx postgresai checkup --no-upload --check-id H002 postgresql://...
-```
-
-Checkup reports are JSON. Use `--json` to print them or `--output <dir>` to save
-them; uploaded reports show up in the Console.
-
-> **Tips:** `npx pgai checkup` also works. `bunx postgresai` if you prefer Bun.
-
-## Full monitoring stack
+## Self-hosted monitoring stack
 
 For continuous monitoring with dashboards, install the full stack on a Linux machine with Docker:
 
@@ -122,7 +102,7 @@ The `prepare-db` step creates a read-only `postgres_ai_mon` user with minimal pe
 
 | Component | Purpose |
 |-----------|---------|
-| **Express checkup** | Instant health checks — no setup needed |
+| **Standalone checkup** | Instant health checks — no setup needed |
 | **Grafana dashboards** | 13+ expert views: Node Overview, Query Analysis, Wait Events, Indexes, Tables, Replication, and more |
 | **Scheduled reports** | 45+ metrics collected continuously via pgwatch |
 | **Metrics collection** | pgwatch v3 + VictoriaMetrics |
@@ -163,10 +143,19 @@ Work with Issues from [console.postgres.ai](https://console.postgres.ai):
 
 ### MCP server (Claude Code, Cursor, Windsurf)
 
+The CLI supports `npx postgresai mcp install` and `npx postgresai mcp start`.
+For persistent client configuration, install globally first so the client does
+not depend on a temporary npx cache path:
+
 ```bash
-# Install MCP server for your AI coding tool
-npx postgresai mcp install
+npm install -g postgresai
+postgresai mcp install claude-code
+# Or: postgresai mcp install cursor
 ```
+
+For a client with manual stdio configuration, use `postgresai mcp start` as the
+server command. Sign in with `npx postgresai auth login`. See the
+[CLI MCP setup guide](cli/README.md#mcp-setup) for client-specific commands.
 
 <details>
 <summary>See demo</summary>
@@ -177,33 +166,22 @@ npx postgresai mcp install
 
 This enables AI agents to work with Issues and Action Items from [console.postgres.ai](https://console.postgres.ai) directly within your IDE.
 
-### CLI + LLM
+### Optional: standalone CLI checkups
+
+For an ad hoc local report instead of the primary Console + AI agent setup:
 
 ```bash
-# Pipe checkup output to any LLM
-npx postgresai checkup --json postgresql://... | llm -s "analyze this Postgres health report"
-
-# Or use with Claude directly
-npx postgresai checkup --json postgresql://... | claude -p "find issues and suggest fixes"
+npx postgresai checkup --no-upload --json --check-id H002 postgresql://user@host:5432/dbname
 ```
 
-<details>
-<summary>See demo</summary>
-<div align="center">
-<img src="assets/demo-llm.gif" alt="CLI + LLM demo" width="700">
-</div>
-</details>
-
-### Sample AI workflow
-
-1. AI agent detects slow query from application logs
-2. Runs `postgresai checkup --check-id H002` → finds unused indexes
-3. Gets structured JSON with analysis
-4. Suggests `DROP INDEX` or creates PR
+This runs locally and uploads nothing. `--json` prints the JSON reports; add
+`--output <dir>` to save them as files. Without either option, the CLI prints
+a summary, not JSON reports. See the
+[CLI reference](cli/README.md) for advanced checkup usage.
 
 ## Requirements
 
-**For checkup (express mode):**
+**For standalone checkups:**
 - Node.js 18+ (includes npm/npx)
 - Network access to PostgreSQL 14-18
 
@@ -213,17 +191,19 @@ npx postgresai checkup --json postgresql://... | claude -p "find issues and sugg
 
 ## Tips
 
-- **Short alias:** `npx pgai checkup` works too
-- **Can I use it without registration on console.postgres.ai?** Yes, both express checkup and full-fledged monitoring are open-source and can be used without any connection to console.postgres.ai. In instructions above, just skip `npx postgresai auth` and:
-    - Express checkup: use `--no-upload`
+- **Short alias:** `pgai` is also provided by the `postgresai` package
+- **Can I use it without registration on console.postgres.ai?** Yes, both standalone checkups and self-hosted monitoring are open-source and can be used without any connection to console.postgres.ai. For offline use:
+    - Standalone checkup: use `--no-upload`
     - Full monitoring: omit `--api-key`
-- **Managed version:** Express checkup finds problems. The managed version at [console.postgres.ai](https://console.postgres.ai) also explains how to fix them and provides an Issues workflow to track fixes
+- **Managed version:** Standalone checkups find problems. The managed version at [console.postgres.ai](https://console.postgres.ai) also explains how to fix them and provides an Issues workflow to track fixes
 
 ## Links
 
 | | |
 |---|---|
-| **Demo** | [demo.postgres.ai](https://demo.postgres.ai) (login: `demo` / `demo`) |
+| **Console** | [Set up with your AI agent](https://console.postgres.ai/addorg) |
+| **Agent skill** | [SKILL.md](.claude/skills/postgresai/SKILL.md) · [llms.txt](https://postgres.ai/llms.txt) |
+| **Plans** | [Pricing](https://postgres.ai/pricing) |
 | **Docs** | [postgres.ai/docs](https://postgres.ai/docs) |
 | **Issues** | [GitLab](https://gitlab.com/postgres-ai/postgresai/-/issues) |
 | **Community** | [Postgres.FM](https://postgres.fm) · [Postgres.TV](https://postgres.tv) |
@@ -299,7 +279,7 @@ postgresai mon health
 > upgrade steps are below; see also the
 > [monitoring upgrade docs](https://postgres.ai/docs/monitoring/getting-started).
 
-To upgrade postgres_ai monitoring to a newer version:
+To upgrade PostgresAI monitoring to a newer version:
 
 ### Step 1: Update the CLI
 
@@ -371,7 +351,7 @@ Check Grafana dashboards at http://localhost:3000 to confirm metrics are being c
 
 ## ☸️ Kubernetes deployment
 
-Deploy postgres_ai monitoring to Kubernetes using helm:
+Deploy PostgresAI monitoring to Kubernetes using helm:
 
 ```bash
 # Install from the helm chart directory
@@ -421,7 +401,7 @@ This automatically:
 
 ## 📋 Checkup reports
 
-postgres_ai monitoring generates automated health check reports based on [postgres-checkup](https://gitlab.com/postgres-ai/postgres-checkup). Each report has a unique check ID and title:
+PostgresAI monitoring generates automated health check reports based on [postgres-checkup](https://gitlab.com/postgres-ai/postgres-checkup). Each report has a unique check ID and title:
 
 ### A. General / Infrastructural
 | Check ID | Title |
@@ -520,7 +500,7 @@ postgresai mon --help
 ```
 
 ## 🔑 PostgresAI access token
-Get your access token at [PostgresAI](https://postgres.ai) for automated report uploads and advanced analysis.
+Get your access token at [PostgresAI Console](https://console.postgres.ai) for automated report uploads and advanced analysis.
 
 ## 🛣️ Roadmap
 
@@ -591,7 +571,7 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 
 ## 🏢 About PostgresAI
 
-postgres_ai monitoring is developed by [PostgresAI](https://postgres.ai), bringing years of Postgres expertise into automated monitoring and analysis tools. We provide enterprise consulting and advanced Postgres solutions for fast-growing companies.
+PostgresAI monitoring is developed by [PostgresAI](https://postgres.ai), bringing years of Postgres expertise into automated monitoring and analysis tools. We provide enterprise consulting and advanced Postgres solutions for fast-growing companies.
 
 ## 📞 Support & community
 

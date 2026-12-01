@@ -30,11 +30,13 @@ Start: user pastes prompt (console → Create organization → "Set up with your
 1. [?] Where is your database?   ← asked first: the price can depend on it
         ├── Supabase ......... connect via OAuth
         ├── RDS / Aurora ..... public: login + password; private RDS: AWS PrivateLink (private Aurora: not yet)
-        ├── ClickHouse ....... (connection method TBD)
+        ├── ClickHouse ....... login + password (optional Cloud API key for host metrics)
         └── Generic Postgres . login + password
         │
-2. [?] Money question — the main gate (not ready to pay → stop here). Show the FINAL price (incl. coupons):
-        "Your PostgresAI subscription costs $512/month for one cluster. Answer YES, or enter a coupon if you have one."
+2. [?] Plan choice — present Starter ($16/cluster/month) and Scale ($512/cluster/month); ask which unless already specified.
+        [?] Money question — the main gate (not ready to pay → stop here). Show the FINAL quote (incl. coupons):
+        Use the returned price text, including plan and billing period when supplied; see step 2–3 for missing plan details.
+        Ask for confirmation (never assume Scale).
         ├── YES ............................................ price confirmed → 3
         └── coupon → validate
               ├── invalid → fail fast, say why → ask again
@@ -42,7 +44,7 @@ Start: user pastes prompt (console → Create organization → "Set up with your
                     ├── card on file → [?] ask again: confirm the new price (even if $0)
                     └── no card ...... [?] ask again TOGETHER with the link to add a payment method
                                          (show new price + link in one message; adding the card = confirmation — saves one "OK")
-                                         e.g. "Coupon applied — the price is now $256/month. Add your card here: <link>"
+                                         e.g. "Coupon applied — the price is now <final price>. Add your card here: <link>"
                                          (if the user replies "wait, wrong coupon" → agent handles it: back to the coupon question)
         │
 3. (auto) Payment method check (YES path)
@@ -60,7 +62,7 @@ Start: user pastes prompt (console → Create organization → "Set up with your
         │
 6. (auto) After deploy OK → clear success message, e.g.
         "Success, congrats — health data collection has started. Let's come back in a few minutes."
-        Then wait for a CLEAR "ready" signal so the agent knows exactly when it's time to discuss health — e.g. the "initial checkup" overview has arrived (it already contains everything, with links). Open: how the overview is delivered to the agent.
+        Then wait for a CLEAR "ready" signal so the agent knows exactly when it's time to discuss health — e.g. the "initial checkup" overview has arrived (it already contains everything, with links).
         Before that signal: do NOT interpret or explain any data, even if some arrived early (e.g. early checkup results).
         After the signal → report issues by severity (worst first)
 ```
@@ -296,6 +298,39 @@ docker-compose service name, or a private address (`10.*`, `172.16-31.*`,
 Database health link: give the user the Grafana link.
 
 ## 2–3. The price and the payment method
+
+Present [Starter ($16/cluster/month) and Scale ($512/cluster/month)](https://postgres.ai/pricing)
+before asking for payment. Ask which plan the user wants unless they already
+specified it. Self-hosted monitoring is Apache 2.0 software on the user's own
+infrastructure; do not describe it as a free cloud trial.
+
+`pgai mon deploy` has no plan-selection flag: its billing quote comes from the
+organization's backend configuration. Do not invent `--plan` or `--tier`, or
+assume that a Starter choice changes the CLI's quote.
+
+The deploy result supplies a `price` string, not separate plan or billing-period
+fields. For a billed quote, read the plan and interval from that text, for example
+`$512.00/month per database cluster (scale plan)`. Free or included quotes may
+name neither: quote them verbatim, do not treat a missing plan as a mismatch, and
+do not infer that "free" means Starter or promise a cloud trial. If the user
+requires a particular plan and the quote cannot establish it, resolve that with
+support before deployment.
+
+If a billed quote names a different plan from the user's choice, stop before
+`--yes`. Explain that the CLI cannot select their intended plan. Link to the
+[plan choices](https://postgres.ai/pricing) and the
+[Console setup guide](https://postgres.ai/docs/monitoring/getting-started)
+(Monitoring → Start setup → choose a plan) for the separate Console flow.
+Do not promise that choosing a plan there changes the CLI quote. For an existing
+organization whose intended plan cannot be confirmed, use support@postgres.ai
+rather than accepting a more expensive plan.
+
+This plan-mismatch handoff is an exception to "When the user leaves the
+terminal": do not start a watcher or poll deploy/quotes. Wait for the user's
+confirmation that the plan issue is resolved, then re-run the same deploy
+**once without `--yes`** to read the new quote. A run with `--coupon` consumes
+coupon-validation quota. If the quote still mismatches, stop and use support;
+never substitute the advertised list price for the returned final price.
 
 The price comes from the deploy run without `--yes`, which needs the database
 from step 1. Without `--yes` it creates nothing; it checks the connection
