@@ -242,6 +242,10 @@ _wsel = 'cluster="$cluster", node_name="$node", datname=~"$db_re"'
 # The reference values for the dashboards' own variables: a real subset, so the filters filter.
 D4_WET = "Client|IO|LWLock|Lock"
 D4_WE = "DataFileRead|ClientRead|WALWrite|WalSync|tuple"
+# ash_by.sql's max_groups: it keeps this many groups and sums the rest per wait event type
+# (#545). One of dashboard 02's $top_n choices, about two screens of the table legend. Not
+# named top_n: compile.py binds a top_n parameter to the $top_n variable these dashboards lack.
+ASH_MAX_GROUPS = 20
 
 # --- Dashboard_4_Wait_Sampling_Dashboard.json ---
 # 1 A/B/C: the Dashboard_1 panel 38 shapes (1A adds sort_by_label, which orders series only)
@@ -252,17 +256,20 @@ dash("D4", "1C_ash_server_activity", "sql/reports/d2/ash.sql",
      _ash % 'cluster="$cluster", node_name="$node", datname="server_process", wait_event_type="Activity"', variant="c")
 dash("D4", "2A_ash_by_event", "ash_by.sql",
      "sort_by_label(" + _ash_by(["wait_event_type", "wait_event"], _wsel + ', wait_event_type=~"$wet_re"') + ', "wait_event_type")',
-     by=["wait_event_type", "wait_event"], filter="wet", wet_re=D4_WET, we_re="", query_id="")
+     by=["wait_event_type", "wait_event"], filter="wet", wet_re=D4_WET, we_re="", query_id="",
+     max_groups=ASH_MAX_GROUPS)
 dash("D4", "3A_ash_by_event_query", "ash_by.sql",
      "sort_by_label(" + _ash_by(["wait_event_type", "wait_event", "query_id"],
                                 _wsel + ', wait_event_type=~"$wet_re", wait_event=~"$we_re"') + ', "wait_event_type", "query_id")',
-     by=["wait_event_type", "wait_event", "query_id"], filter="wet_we", wet_re=D4_WET, we_re=D4_WE, query_id="")
+     by=["wait_event_type", "wait_event", "query_id"], filter="wet_we", wet_re=D4_WET, we_re=D4_WE, query_id="",
+     max_groups=ASH_MAX_GROUPS)
 
 # --- Dashboard_3_Single_query_analysis.json ($query_id: a query present in the reference store) ---
 D3_QUERY_IDS = {"pgss": "5788417122087653992", "ash": "5788417122087653992"}  # a1: 7 wait-event series, 14 d of pgss
 dash("D3", "19A_ash_query", "ash_by.sql",
      _ash_by(["wait_event_type", "wait_event"], _wsel + ', query_id="$query_id", query_id!=""'),
-     by=["wait_event_type", "wait_event"], filter="query", wet_re="", we_re="", query_id=D3_QUERY_IDS["ash"])
+     by=["wait_event_type", "wait_event"], filter="query", wet_re="", we_re="", query_id=D3_QUERY_IDS["ash"],
+     max_groups=ASH_MAX_GROUPS)
 _qsel = '{cluster="$cluster", node_name="$node", datname=~"$db_re", queryid="$query_id"}'
 for ref, m, per_call in (("2A", "calls", False), ("3A", "exec_time_total", False), ("4A", "exec_time_total", True),
                          ("6A", "rows", False), ("7A", "rows", True), ("8A", "shared_bytes_hit_total", False),

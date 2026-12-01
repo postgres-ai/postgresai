@@ -122,10 +122,13 @@ def pgai_mon(tmp_path_factory, request):
                    check=True, capture_output=True, timeout=300)
     port = _free_port()
     log = open(store.parent / "serve.log", "wb")
+    # "small_memory": half the default reader limit (96MB). The ASH query without the cut fails at
+    # either; a fill moved back before the cut spills and succeeds at 96MB, but fails here (#545).
+    extra = ["--memory-limit", "48MB"] if getattr(request, "param", None) == "small_memory" else []
     proc = subprocess.Popen(
         [binary, "serve", "--store", str(store), "--listen", f"127.0.0.1:{port}", "--no-compact", "--no-auth",
          "--metrics-yml", str(REPO_ROOT / "mon" / "metrics.yml"),
-         "--macros-sql", str(REPO_ROOT / "mon" / "sql" / "macros.sql")],
+         "--macros-sql", str(REPO_ROOT / "mon" / "sql" / "macros.sql"), *extra],
         stdout=log, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}"
     deadline = time.time() + 60
@@ -419,9 +422,9 @@ def test_ash_group_names_preserve_sparse_instance_normalization(pgai_mon, budget
       SELECT map(['instance'], [instance]) AS labels, t, value
       FROM (VALUES ('a',0,2.0), ('a',10,2.0), ('a',20,0.0),
                    ('b',0,4.0), ('b',10,3.0), ('b',20,2.0)) v(instance,t,value)
-    ), w AS ("""
-    sql = sql.replace("WITH w AS (", inputs, 1)
-    sql = DC.inline(sql, dict(by=["wait_event_type", "wait_event", "query_id"],
+    ), sampled AS ("""
+    sql = sql.replace("WITH sampled AS (", inputs, 1)
+    sql = DC.inline(sql, dict(by=["wait_event_type", "wait_event", "query_id"], max_groups=ASH_ALL,
                               start_ms=start, end_ms=30, step_ms=10), None)
     result = CP.post(pgai_mon, DC.wrap(sql, ["labels", "t", "value"], "{{wait_event_type}}", [], ash=True))
     assert "error" not in result, result
@@ -448,14 +451,15 @@ def test_slow_bloat_chart_has_last_run_on_short_range(pgai_mon, dashboard, panel
 
 
 ASH_BUDGET = 32_000
+ASH_ALL = 2 ** 62  # max_groups that keeps every group: the query before #545
 
 
-def _ash_query(dashboard, panel_id, start, end, step, interval):
+def _ash_query(dashboard, panel_id, start, end, step, interval, max_groups=ASH_ALL):
     by = ["wait_event_type", "wait_event"] + (["query_id"] if panel_id == 3 else [])
     selection = "query" if dashboard == 3 else "wet_we" if panel_id == 3 else "wet"
     sql = DC.inline(DC.case_sql({"sql_file": "sql/reports/dash/ash_by.sql"}), dict(
         by=by, filter=selection, cluster="local", node="node-01",
-        db_re="target_database", wet_re=".*", we_re=".*", query_id=QUERY_ID,
+        db_re="target_database", wet_re=".*", we_re=".*", query_id=QUERY_ID, max_groups=max_groups,
         start_ms=start, end_ms=end, step_ms=step, interval_ms=interval,
     ), None)
     # The pre-budget query: the original per-step aggregation and names, without coarsening.
@@ -522,6 +526,283 @@ def test_ash_over_budget_preserves_series_and_bucket_means(pgai_mon, dashboard, 
     assert any(len(v) < factor for v in expected.values())  # Partial last bucket or telemetry gap.
 
 
+def _ash_rows(url, sql):
+    """{(legend, query_id): {time: value}} of a chart response."""
+    from collections import defaultdict
+    out = defaultdict(dict)
+    for r in csv.DictReader(io.StringIO(_csv_body(url, sql).decode())):
+        out[(r["__series"], r.get("query_id") or "")][int(r["time"])] = float(r["value"])
+    return out
+
+
+def _other(kind, with_query_id):
+    """The (legend, query_id) of a type's aggregate: every label but the type is '$other$'."""
+    return (f"{kind} - $other$" + (" - $other$" if with_query_id else ""), "$other$" if with_query_id else "")
+
+
+def _check_top_n(every, got, n, with_query_id, folded_types=None):
+    """`got` (max_groups = n) against `every` (every group): the n largest groups by their total,
+    point for point; the rest summed per wait event type into '<type> - $other$' groups, except a
+    type with one cut group, which keeps it as it is (#545). Returns the folded types."""
+    from collections import defaultdict
+    totals = sorted(((sum(v.values()), s) for s, v in every.items()), reverse=True)
+    assert totals[n - 1][0] > totals[n][0], "a tie at the boundary: choose another n"
+    top, rest = [s for _, s in totals[:n]], [s for _, s in totals[n:]]
+    by_kind = defaultdict(list)
+    for s in rest:
+        by_kind[s[0].split(" - ", 1)[0]].append(s)
+    kept = top + [ss[0] for ss in by_kind.values() if len(ss) == 1]
+    expected = defaultdict(lambda: defaultdict(float))
+    for kind, ss in by_kind.items():
+        for s in ss if len(ss) > 1 else ():
+            for t, v in every[s].items():
+                expected[_other(kind, with_query_id)][t] += v
+    assert expected, "nothing folded: choose another n"
+    if folded_types is not None:
+        assert {s[0].split(" - ", 1)[0] for s in expected} == folded_types
+    assert set(got) == set(kept) | set(expected)
+    for s in kept:
+        assert got[s] == every[s], s
+    for s, points in expected.items():
+        assert got[s].keys() == points.keys(), s
+        for t, v in points.items():
+            assert got[s][t] == pytest.approx(v), (s, t)
+    # The stack keeps its height at every step.
+    for t in {t for v in every.values() for t in v}:
+        assert sum(v.get(t, 0) for v in got.values()) == \
+            pytest.approx(sum(v.get(t, 0) for v in every.values())), t
+    return {s[0].split(" - ", 1)[0] for s in expected}
+
+
+def _ash_synthetic(by, inputs, max_groups, start, end, step, tail=None, budget=None):
+    """ash_by.sql over `inputs` (SQL defining relations `waits` and `up_rows`, labels/t/value) in
+    place of the store: the chart target (wrapped as compile.py does), or the SQL up to `tail`."""
+    sql = DC.case_sql({"sql_file": "sql/reports/dash/ash_by.sql"})
+    for metric, relation in (("pgwatch_wait_events_total", "waits"), ("up", "up_rows")):
+        sql, count = re.subn(rf"prom_sum_over_time\('{metric}',[\s\S]*?getvariable\('interval_ms'\)\)",
+                             f"(SELECT labels, t, value FROM {relation})", sql)
+        assert count == 1
+    sql = sql.replace("WITH sampled AS (", "WITH " + inputs + ", sampled AS (", 1)
+    if budget is not None:
+        sql = sql.replace("32000::BIGINT", f"{budget}::BIGINT")
+    sql = DC.inline(sql, dict(by=by, max_groups=max_groups, start_ms=start, end_ms=end, step_ms=step), None)
+    if tail is not None:
+        return sql.split("\nSELECT labels, t, value FROM r JOIN names USING (k)")[0] + "\n" + tail
+    legend = " - ".join("{{" + k + "}}" for k in by)
+    return DC.wrap(sql, ["labels", "t", "value"], legend, ["query_id"] if "query_id" in by else [], ash=True,
+                   legend_column="__series", series_id=False, by=by)
+
+
+def _values_inputs(waits, ups):
+    """`inputs` for _ash_synthetic from (instance, type, event, query_id, t, value) and
+    (instance, t, value) tuples."""
+    w = ", ".join(f"('{i}','{a}','{b}','{q}',{t},{v!r})" for i, a, b, q, t, v in waits)
+    u = ", ".join(f"('{i}',{t},{v!r})" for i, t, v in ups)
+    return (f"waits AS (SELECT map(['instance','wait_event_type','wait_event','query_id'], [instance,wet,we,qid]) "
+            f"AS labels, t, value FROM (VALUES {w}) v(instance,wet,we,qid,t,value)), "
+            f"up_rows AS (SELECT map(['instance'], [instance]) AS labels, t, value "
+            f"FROM (VALUES {u}) v(instance,t,value))")
+
+
+@pytest.mark.parametrize("dashboard,panel_id", [(3, 19), (4, 2), (4, 3)])
+def test_ash_top_n_on_the_store(pgai_mon, dashboard, panel_id):
+    # #545: the bounded query against the query that keeps every group (#514's), on the fixture store.
+    window = (FIXTURE_END_MS - 3_600_000, FIXTURE_END_MS, 30_000, 30_000)
+    every = _ash_rows(pgai_mon, _ash_query(dashboard, panel_id, *window)[0])
+    assert every
+    # max_groups at or above the group count keeps the result as it was.
+    assert _ash_rows(pgai_mon, _ash_query(dashboard, panel_id, *window, max_groups=len(every))[0]) == every
+    if (dashboard, panel_id) == (4, 3):
+        # 4 groups: CPU* with the empty query ID and with QUERY_ID (equal totals), two smaller ones.
+        assert len(every) == 4
+        # max_groups=2: the 2 cut ones are of 2 types, one each, so they keep their names and values.
+        assert _ash_rows(pgai_mon, _ash_query(dashboard, panel_id, *window, max_groups=2)[0]) == every
+        # max_groups=1: the tie goes to the smaller key (the empty query ID); the two cut CPU*
+        # groups fold, the single cut Client group stays (the real selector and filters, end to end).
+        got = _ash_rows(pgai_mon, _ash_query(dashboard, panel_id, *window, max_groups=1)[0])
+        cpu = [s for s in every if s[0].startswith("CPU* - ") and s[1]]
+        kept = {s for s in every if s not in cpu}
+        assert len(cpu) == 2 and ("CPU* - CPU* - ", "") in kept
+        assert set(got) == kept | {_other("CPU*", True)}
+        for s in kept:
+            assert got[s] == every[s], s
+        for t in every[cpu[0]]:
+            assert got[_other("CPU*", True)][t] == pytest.approx(every[cpu[0]][t] + every[cpu[1]][t])
+
+
+def _many_groups(with_query_id):
+    """60 groups with the query ID (5 without) of 4 wait event types, on 2 exporter instances with
+    different scrape counts and a step without scrapes (t=300), sparse points."""
+    import random
+    rnd = random.Random(545)
+    kinds = [("IO", "DataFileRead"), ("IO", "WALSync"), ("Lock", "tuple"), ("LWLock", "BufferMapping"),
+             ("CPU*", "CPU*")]
+    waits, steps = [], range(0, 600, 10)
+    for g in range(60):
+        wet, we = kinds[g % len(kinds)]
+        qid = str(1000 + g) if with_query_id else ""
+        weight = (g + 1) ** -1.2
+        for t in steps:
+            for instance in ("a", "b"):
+                if rnd.random() < 0.6 * weight + 0.02 or (t, instance) == (g * 10, "a"):
+                    waits.append((instance, wet, we, qid, t, float(rnd.randint(1, 6))))
+    ups = [(i, t, n_up) for t in steps for i, n_up in (("a", 4.0), ("b", 2.0)) if t != 300]
+    return _values_inputs(waits, ups), len(steps)
+
+
+@pytest.mark.parametrize("with_query_id,n,folded", [
+    (False, 1, set()), (False, 3, set()), (True, 1, {"IO", "Lock", "LWLock", "CPU*"}),
+    (True, 7, {"IO", "Lock", "LWLock", "CPU*"}), (True, 20, {"IO", "Lock", "LWLock", "CPU*"}),
+])
+def test_ash_top_n_on_many_groups(pgai_mon, with_query_id, n, folded):
+    # #545 at the shape of a busy node, against the query that keeps every group (#514's).
+    by = ["wait_event_type", "wait_event"] + (["query_id"] if with_query_id else [])
+    inputs, steps = _many_groups(with_query_id)
+    every = _ash_rows(pgai_mon, _ash_synthetic(by, inputs, ASH_ALL, 0, 590, 10))
+    assert len(every) == (60 if with_query_id else 5)
+    got = _ash_rows(pgai_mon, _ash_synthetic(by, inputs, n, 0, 590, 10))
+    if not folded:  # 5 groups; every type has at most one cut group, so nothing folds
+        assert got == every
+    else:
+        _check_top_n(every, got, n, with_query_id, folded)
+    # The cut comes before the zero fill: the fill holds only the kept groups and the aggregates.
+    def count(max_groups, tail):
+        rows = CP.post(pgai_mon, _ash_synthetic(by, inputs, max_groups, 0, 590, 10, tail=tail))
+        assert "error" not in rows, rows
+        return rows["rows"][0]["n"]
+    filled = count(n, "SELECT count(*) AS n FROM filled")
+    assert filled == count(n, "SELECT count(*) AS n FROM (SELECT DISTINCT k, instance FROM w)") * steps
+    assert filled <= (n + 4) * 2 * steps
+    assert count(ASH_ALL, "SELECT count(*) AS n FROM filled") == \
+        count(ASH_ALL, "SELECT count(*) AS n FROM (SELECT DISTINCT k, instance FROM sampled)") * steps
+
+
+@pytest.mark.parametrize("with_query_id", [False, True])
+def test_ash_top_n_ties_keep_the_smaller_key(pgai_mon, with_query_id):
+    # Five equal IO groups, one Lock group: the kept ones are the same on every run. Without the
+    # query ID (dashboard 04 panel 2, dashboard 03 panel 19) the IO groups are five events.
+    def io(x):
+        return ("a", "IO", "DataFileRead", str(x), 0, 1.0) if with_query_id else ("a", "IO", f"Ev{x}", "", 0, 1.0)
+    waits = [io(x) for x in (1005, 1003, 1001, 1004, 1002)] + [("a", "Lock", "tuple", "7", 10, 9.0)]
+    inputs = _values_inputs(waits, [("a", 0, 1.0), ("a", 10, 1.0)])
+    by = ["wait_event_type", "wait_event"] + (["query_id"] if with_query_id else [])
+    runs = [_ash_rows(pgai_mon, _ash_synthetic(by, inputs, 3, 0, 10, 10)) for _ in range(3)]
+    assert runs[0] == runs[1] == runs[2]
+    kept = ({("Lock - tuple - 7", "7"), ("IO - DataFileRead - 1001", "1001"), ("IO - DataFileRead - 1002", "1002")}
+            if with_query_id else {("Lock - tuple", ""), ("IO - Ev1001", ""), ("IO - Ev1002", "")})
+    assert set(runs[0]) == kept | {_other("IO", with_query_id)}
+    assert runs[0][_other("IO", with_query_id)] == {0: 3.0, 10: 0.0}
+
+
+def test_ash_top_n_single_cut_group_and_group_without_scrapes(pgai_mon):
+    # A type with one cut group keeps it under its own name. A group whose samples meet no
+    # scrape ranks last and is drawn as zeros, as before the cut.
+    waits = [("a", "IO", "DataFileRead", "1", 0, 5.0), ("a", "IO", "DataFileRead", "2", 0, 4.0),
+             ("a", "IO", "WALSync", "3", 10, 3.0), ("a", "Lock", "tuple", "4", 10, 1.0),
+             ("a", "LWLock", "WALWrite", "5", 20, 7.0)]  # t=20: no scrape
+    inputs = _values_inputs(waits, [("a", 0, 1.0), ("a", 10, 1.0)])
+    by = ["wait_event_type", "wait_event", "query_id"]
+    every = _ash_rows(pgai_mon, _ash_synthetic(by, inputs, ASH_ALL, 0, 20, 10))
+    assert every[("LWLock - WALWrite - 5", "5")] == {0: 0.0, 10: 0.0}
+    got = _ash_rows(pgai_mon, _ash_synthetic(by, inputs, 1, 0, 20, 10))
+    # IO: two cut groups fold; Lock and LWLock: one cut group each, kept as they are.
+    assert set(got) == {("IO - DataFileRead - 1", "1"), _other("IO", True),
+                        ("Lock - tuple - 4", "4"), ("LWLock - WALWrite - 5", "5")}
+    assert got[_other("IO", True)] == {0: 4.0, 10: 3.0}
+    for s in got:
+        if s != _other("IO", True):
+            assert got[s] == every[s], s
+    assert _ash_rows(pgai_mon, _ash_synthetic(by, inputs, 4, 0, 20, 10)) == every
+
+
+def _ash_max_groups():
+    """cases.ASH_MAX_GROUPS, the limit the dashboards ship with (one value for every ASH case)."""
+    limits = {c["params"]["max_groups"] for c in DC.load_cases()
+              if c.get("sql_file") == "sql/reports/dash/ash_by.sql"}
+    assert len(limits) == 1, limits
+    return limits.pop()
+
+
+# #545's size: 3,000 query IDs of 4 types over 2,880 steps (24 h at 30 s), generated in SQL: half the
+# samples go to 37 busy query IDs, half spread over all 3,000.
+THOUSANDS_STEPS, THOUSANDS_STEP = 2880, 30_000
+THOUSANDS = (
+    "waits AS (SELECT map(['instance','wait_event_type','wait_event','query_id'], "
+    "['a', ['IO','Lock','LWLock','CPU*'][1 + q % 4], 'ev' || CAST(q % 3 AS VARCHAR), CAST(q AS VARCHAR)]) "
+    f"AS labels, (i * 7919 % {THOUSANDS_STEPS}) * {THOUSANDS_STEP} AS t, 1.0 + i % 5 AS value "
+    "FROM (SELECT i, CASE WHEN i % 2 = 0 THEN i % 37 ELSE (i // 2) % 3000 END AS q FROM range(60000) r(i))), "
+    f"up_rows AS (SELECT map(['instance'], ['a']) AS labels, i * {THOUSANDS_STEP} AS t, 1.0 AS value "
+    f"FROM range({THOUSANDS_STEPS}) r(i))")
+
+
+def _thousands(max_groups, **kw):
+    return _ash_synthetic(["wait_event_type", "wait_event", "query_id"], THOUSANDS, max_groups,
+                          0, (THOUSANDS_STEPS - 1) * THOUSANDS_STEP, THOUSANDS_STEP, **kw)
+
+
+def test_ash_top_n_on_a_node_with_thousands_of_query_ids(pgai_mon):
+    # Without the cut the fill would hold 3,000 x 2,880 = 8.6 M rows; with the shipped limit n, at
+    # most (n + 4) x 2,880, which the 32,000-row budget then coarsens by whole buckets (#514),
+    # $other$ included.
+    from collections import defaultdict
+    from math import ceil
+    n, steps, step = _ash_max_groups(), THOUSANDS_STEPS, THOUSANDS_STEP
+    sampled = CP.post(pgai_mon, _thousands(n, tail="SELECT count(DISTINCT k) AS n FROM sampled"))
+    assert sampled["rows"][0]["n"] == 3000
+    filled = CP.post(pgai_mon, _thousands(n, tail="SELECT count(*) AS n FROM filled"))
+    assert filled["rows"][0]["n"] <= (n + 4) * steps
+    got = list(csv.DictReader(io.StringIO(_csv_body(pgai_mon, _thousands(n)).decode())))
+    fine = list(csv.DictReader(io.StringIO(_csv_body(pgai_mon, _thousands(n, budget=10 ** 9)).decode())))
+    series = {r["__series"] for r in fine}
+    assert len(series) == n + 4 and {_other(k, True)[0] for k in ("IO", "Lock", "LWLock", "CPU*")} <= series
+    assert {r["__series"] for r in got} == series
+    assert 0 < len(got) <= ASH_BUDGET < len(fine)
+    factor = ceil(steps / (ASH_BUDGET // len(series)))
+    expected = defaultdict(list)
+    for r in fine:
+        expected[(r["__series"], (int(r["time"]) // step // factor) * factor * step)].append(float(r["value"]))
+    actual = {(r["__series"], int(r["time"])): float(r["value"]) for r in got}
+    assert actual.keys() == expected.keys()
+    for key, values in expected.items():
+        assert actual[key] == pytest.approx(sum(values) / len(values)), key
+
+
+@pytest.mark.parametrize("pgai_mon", ["small_memory"], indirect=True)
+def test_ash_shipped_limit_fits_where_the_unbounded_fill_does_not(pgai_mon):
+    # The bound itself, at #545's size and half the default reader memory: the shipped limit
+    # answers; without the cut (the query before #545) the reader runs out of memory. A fill moved
+    # back before the cut under any CTE name fails here, and so does a limit of a few hundred
+    # groups (measured: 100 answers, 200 fails). The thousands test above fails from 31: its
+    # uncoarsened comparison query then passes http.max_rows (100,000). A limit of 21-30 passes
+    # every test; its fill is still (n + types) x steps.
+    n = _ash_max_groups()
+    assert len(_csv_body(pgai_mon, _thousands(n)).splitlines()) > 1
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        _csv_body(pgai_mon, _thousands(ASH_ALL))
+    assert exc.value.code == 413
+    assert b"out_of_memory" in exc.value.read()
+
+
+def test_ash_cases_bound_the_groups():
+    cases = [c for c in DC.load_cases() if c.get("sql_file") == "sql/reports/dash/ash_by.sql"]
+    assert sorted(c["id"] for c in cases) == ["D3/19A_ash_query", "D4/2A_ash_by_event", "D4/3A_ash_by_event_query"]
+    n = _ash_max_groups()  # cases.ASH_MAX_GROUPS; the thousands and memory tests above bound it
+    for path in ("Dashboard_3_Single_query_analysis_pgai_mon.json",
+                 "Dashboard_4_Wait_Sampling_Dashboard_pgai_mon.json"):
+        dashboard = json.loads((REPO_ROOT / "mon/grafana/dashboards" / path).read_text())
+        bodies = [t["url_options"]["data"] for p in CP.walk(dashboard["panels"]) for t in p.get("targets", [])
+                  if "pgwatch_wait_events_total" in t.get("url_options", {}).get("data", "")
+                  and "list_transform((['wait_event_type', 'wait_event'" in t["url_options"]["data"]]
+        assert bodies, path
+        for body in bodies:
+            # The groups are cut before the zero fill, not after it (the row counts are tested above).
+            assert f"rn <= ({n}::BIGINT)" in body
+            assert body.index("group_rank AS (") < body.index("group_keep AS (") < body.index(", w AS (") \
+                < body.index("filled AS (")
+            assert "FROM sampled s JOIN group_keep r USING (k)" in body
+            assert "FROM (SELECT DISTINCT k, instance FROM w) d" in body
+
+
 def test_ash_whole_buckets_fit_budget(pgai_mon):
     sql = DC.case_sql({"sql_file": "sql/reports/dash/ash_by.sql"})
     sizing = sql.split(", sizing AS (", 1)[1].split(", r AS (", 1)[0]
@@ -554,9 +835,10 @@ def test_ash_long_legend_csv_fits_budget(pgai_mon):
     assert b"result_too_large" in exc.value.read()
 
 
-def test_ash_empty_range_keeps_empty_result(pgai_mon):
-    sql, original = _ash_query(4, 3, FIXTURE_END_MS + 3_600_000,
-                               FIXTURE_END_MS + 7_200_000, 100, 30_000)
+@pytest.mark.parametrize("shipped", [False, True])
+def test_ash_empty_range_keeps_empty_result(pgai_mon, shipped):
+    sql, original = _ash_query(4, 3, FIXTURE_END_MS + 3_600_000, FIXTURE_END_MS + 7_200_000, 100, 30_000,
+                               max_groups=_ash_max_groups() if shipped else ASH_ALL)
     got = _csv_body(pgai_mon, sql)
     assert got == _csv_body(pgai_mon, original)
     assert len(got.splitlines()) == 1

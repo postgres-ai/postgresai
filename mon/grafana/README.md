@@ -69,15 +69,28 @@ Every time-series target, including stat panels and self-monitoring, uses Infini
 CSV parser with an empty root selector. Infinity keeps each response in frame metadata; a CSV
 string costs less memory than parsed JSON objects. Table targets still use JSON.
 
-The three grouped wait-event charts (dashboard 03 panel 19, dashboard 04 panels 2 and 3) keep every series and coarsen time when the series count times the step
-count exceeds 32,000 rows. Each bucket starts at its first grid step and shows the mean of
-the existing per-step average active sessions, including zero-filled values; steps without
-successful scrapes stay absent. Whole buckets must fit the budget, including a partial last
-bucket. Below the budget the rows and values are unchanged. The budget is lower than 80,000
-because panel 3 repeats the query ID in its legend and link label: a long PostgreSQL 17 event
-name makes a CSV row about 120 bytes, so 80,000 rows exceed the 5 MiB response limit.
-No Grafana setting change is needed. More than 32,000 distinct series cannot fit this row
-budget even at one point per series, and unusually long custom labels can still hit the byte limit.
+The three grouped wait-event charts (dashboard 03 panel 19, dashboard 04 panels 2 and 3) keep
+the 20 series with the largest total over the range (`max_groups` in `cases.py`; with one
+exporter instance and no time coarsening, the legend's Mean order; ties go to the smaller label
+values) and sum the rest per wait event type into one series whose other labels are `$other$`,
+as in the collector's own top-N aggregates: `IO - $other$`, and `IO - $other$ - $other$` on
+panel 3, whose Query Analysis link then opens dashboard 03 for no query. A type with a single
+series past the top 20 keeps it under its own name, at the same cost. The stack keeps its height
+and its colors (`docs/COLOR_SCHEME.md`), and the kept series keep their values. This happens
+before the zero fill, so on a node with thousands of query IDs the fill holds at most
+(20 + types) x steps rows per exporter instance instead of groups x steps; the full fill ran the
+SQL reader out of memory at 24 h and 7 d on the largest nodes (#545). Reading and ranking the
+sparse samples still grows with the number of groups. The panels keep the original's titles and
+descriptions (the compiler's contract) and these dashboards have no `$top_n` variable, so the
+cut is fixed; the original PromQL dashboards keep every series. The charts then coarsen time
+when the series count times the step count exceeds 32,000 rows. Each bucket starts at its first
+grid step and shows the mean of the existing per-step average active sessions, including
+zero-filled values; steps without successful scrapes stay absent. Whole buckets must fit the
+budget, including a partial last bucket. Below the budget the rows and values are unchanged.
+The budget is lower than 80,000 because panel 3 repeats the query ID in its legend and link
+label: a long PostgreSQL 17 event name makes a CSV row about 120 bytes, so 80,000 rows exceed
+the 5 MiB response limit. No Grafana setting change is needed. Unusually long custom labels can
+still hit the byte limit.
 
 The legend column is `__series`, and the display-name override reads that label. Targets that
 need a separate identity emit `__sid`: a dense integer rank of the full label-set text, computed

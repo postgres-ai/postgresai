@@ -13,7 +13,7 @@ range_ms is `$__range` (whole seconds, as Grafana's `${__range_s}`).
 | Dashboard / panel and ref | File | Params |
 |---|---|---|
 | D4 1 A/B/C Active session history | ../d2/ash.sql | variant a/b/c |
-| D4 2 A, D4 3 A, D3 19 A ASH by event (and query) | ash_by.sql | by, filter wet / wet_we / query |
+| D4 2 A, D4 3 A, D3 19 A ASH by event (and query) | ash_by.sql | by, filter wet / wet_we / query, max_groups |
 | D3 2-17 one query's pg_stat_statements rates | irate_query.sql | metric, per_call, query_id |
 | D7 54 A, 55 A, 91 A top-N by last_over_time | topk_last_over_time.sql | metric, matchers, window_ms, top_n |
 | D7 54 B/C, 55 B/C wraparound settings | ../d2/max_last_over_time.sql | metric, gt0 |
