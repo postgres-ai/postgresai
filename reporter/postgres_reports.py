@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.6.0"
+CONTRACT_VERSION = "1.7.0"
 
 import requests
 import json
@@ -327,6 +327,15 @@ class PostgresReportGenerator:
     F002_CRITICAL_AGE = 1_000_000_000
     F002_FAILSAFE_HIGH_PCT = 80
     F002_TABLE_LIMIT_PER_AGE = 50
+    # F002's window (CheckupLoop F002-O2, postgres-ai/postgresai#549): the queries CheckupLoop asked
+    # the monitoring box (7 days at a 1 h step), scoped to the node.
+    F002_WINDOW_SECONDS = 7 * 86400
+    F002_WINDOW_STEP_SECONDS = 3600
+    F002_WINDOW_SERIES = (
+        ("xid_age", "pgwatch_pg_database_wraparound_age_datfrozenxid"),
+        ("txid_current", "pgwatch_pg_txid_current"),
+        ("mxid_age", "pgwatch_pg_database_wraparound_age_datminmxid"),
+    )
 
     WAIT_EVENT_SAMPLING_NOTE = (
         "Counts stored active-session gauge observations. Values depend on the "
@@ -3023,8 +3032,58 @@ class PostgresReportGenerator:
                            "failsafe_high_pct": self.F002_FAILSAFE_HIGH_PCT,
                            "table_limit_per_age": self.F002_TABLE_LIMIT_PER_AGE},
             "conclusions": conclusions, "recommendations": recommendations,
+            **self._f002_wraparound_window(cluster, node_name),
         }
         return self.format_report_data("F002", data, node_name, postgres_version=pg_version)
+
+    def _f002_wraparound_window(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The node's oldest-database XID age, transaction ID counter and oldest-database MultiXact
+        age, hourly over the last 7 days (CheckupLoop F002-O2: the IDs used a day come from the
+        counter, the trend and falls from the age): `wraparound_window`, or `wraparound_window_error`
+        when a query failed (never a partial window). A series with no reading is an empty list."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=self.F002_WINDOW_SECONDS)
+        window: Dict[str, Any] = {"window_seconds": self.F002_WINDOW_SECONDS,
+                                  "step_seconds": self.F002_WINDOW_STEP_SECONDS}
+        for key, metric in self.F002_WINDOW_SERIES:
+            series = self._query_range_or_none(f"max({metric}{{{sel}}})", start, end,
+                                               step=f"{self.F002_WINDOW_STEP_SECONDS}s")
+            if series is None:
+                return {"wraparound_window_error": "the monitoring query failed"}
+            points: Dict[int, int] = {}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    if not (isinstance(pair, list) and len(pair) == 2):
+                        continue
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):  # a standby's counter is NaN
+                        points[int(ts)] = int(number)
+            window[key] = [[ts, points[ts]] for ts in sorted(points)]
+        return {"wraparound_window": window}
+
+    def _query_range_or_none(self, query: str, start_time: datetime, end_time: datetime,
+                             step: str) -> Optional[List[Dict[str, Any]]]:
+        """A range query's result, or None when it failed (query_range answers [] then too, which
+        would read as "no readings")."""
+        params = {'query': query, 'start': start_time.timestamp(), 'end': end_time.timestamp(), 'step': step}
+        try:
+            response = requests.get(f"{self.base_url}/query_range", params=params, auth=self.auth, timeout=30)
+            result = response.json() if response.status_code == 200 else {"status": response.status_code}
+        except Exception as e:
+            logger.error(f"Range query error: {e}")
+            return None
+        data = result.get('data') if isinstance(result, dict) else None
+        rows = data.get('result') if isinstance(data, dict) else None
+        if not isinstance(result, dict) or result.get('status') != 'success' or not isinstance(rows, list):
+            logger.error(f"Range query failed: {str(result)[:200]}")
+            return None
+        return rows
 
     def generate_f005_btree_bloat_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """

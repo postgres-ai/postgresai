@@ -97,8 +97,24 @@
         "severity": { "type": "string", "enum": ["info", "warning", "high", "critical"] },
         "thresholds": { "$ref": "#/$defs/thresholds" },
         "conclusions": { "type": "array", "items": { "type": "string" } },
-        "recommendations": { "type": "array", "items": { "type": "string" } }
+        "recommendations": { "type": "array", "items": { "type": "string" } },
+        "wraparound_window": { "$ref": "#/$defs/wraparoundWindow" },
+        "wraparound_window_error": { "type": "string" }
       }
+    },
+    "wraparoundWindow": {
+      "type": "object", "additionalProperties": false,
+      "required": ["window_seconds", "step_seconds", "xid_age", "txid_current", "mxid_age"],
+      "properties": {
+        "window_seconds": { "type": "integer" }, "step_seconds": { "type": "integer" },
+        "xid_age": { "$ref": "#/$defs/windowPoints" },
+        "txid_current": { "$ref": "#/$defs/windowPoints" },
+        "mxid_age": { "$ref": "#/$defs/windowPoints" }
+      }
+    },
+    "windowPoints": {
+      "type": "array",
+      "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "integer" }], "minItems": 2, "maxItems": 2 }
     },
     "nodeResult": {
       "type": "object", "additionalProperties": false, "required": ["data"],
