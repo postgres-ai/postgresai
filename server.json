@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.postgres-ai/postgresai",
+  "title": "PostgresAI",
+  "description": "PostgreSQL observability: monitoring, wait-event/ASH analysis, and database health checkups.",
+  "repository": {
+    "url": "https://github.com/postgres-ai/postgresai",
+    "source": "github",
+    "subfolder": "cli"
+  },
+  "websiteUrl": "https://postgres.ai",
+  "version": "0.0.0-dev.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "postgresai",
+      "version": "0.0.0-dev.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "positional",
+          "value": "start"
+        }
+      ]
+    }
+  ]
+}
