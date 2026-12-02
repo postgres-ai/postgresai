@@ -1,5 +1,6 @@
 {
   "name": "postgresai",
+  "mcpName": "io.github.postgres-ai/postgresai",
   "version": "0.0.0-dev.0",
   "description": "AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily checkups, and MCP server for humans and AI agents",
   "license": "Apache-2.0",

@@ -723,6 +723,7 @@ to expose this MCP server to such an agent, run the agent (and this server) in a
 container or restricted user account that doesn't have access to anything
 sensitive.
 
+
 ### Issues management (`issues` group)
 
 ```bash
@@ -1128,6 +1129,43 @@ H00x/F00x results list each database with empty lists when nothing is found. I00
 also has `data.available: false` (no `pg_stat_io`); that field describes the data, not the node.
 
 ## Development
+
+### Publishing to the official MCP Registry
+
+The root `server.json` describes the npm-backed stdio server. Its checked-in
+`0.0.0-dev.0` versions are development placeholders, like `cli/package.json`;
+they are not publishable release coordinates. npm release CI derives the package
+version from the Git tag and does not update `server.json`.
+
+After publishing an npm release containing `mcpName`, prepare the manifest from
+the repository root (replace `X.Y.Z` with that exact published npm version):
+
+```bash
+export MCP_RELEASE_VERSION=X.Y.Z
+node --input-type=module -e '
+import fs from "node:fs";
+const server = JSON.parse(fs.readFileSync("server.json", "utf8"));
+server.version = process.env.MCP_RELEASE_VERSION;
+server.packages[0].version = process.env.MCP_RELEASE_VERSION;
+fs.writeFileSync("server.json", JSON.stringify(server, null, 2) + "\n");
+'
+npm view "postgresai@$MCP_RELEASE_VERSION" mcpName
+mcp-publisher validate
+mcp-publisher login github --token "$GITHUB_TOKEN"
+mcp-publisher publish
+```
+
+Verify that `npm view` returns `io.github.postgres-ai/postgresai` before publishing.
+Set `GITHUB_TOKEN` to a personal access token belonging to a GitHub **Owner** of
+`postgres-ai`: a classic PAT needs `read:org`; a fine-grained PAT must target
+`postgres-ai` and have Organization permissions → Members → Read-only. The bare
+interactive GitHub login does not grant organization namespaces; use the token
+flow above. See [registry authentication](https://modelcontextprotocol.io/registry/authentication).
+
+npm publication alone does not register the server: `mcp-publisher publish` is a
+separate step. After publishing, revert only the two release-version edits in
+`server.json` so the checked-in development placeholders are preserved.
+See the [official publishing guide](https://modelcontextprotocol.io/registry/quickstart).
 
 ### Testing
 
