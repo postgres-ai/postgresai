@@ -243,6 +243,10 @@ func Run(ctx context.Context, c *Client, kind string, args []byte, now time.Time
 		// A query, not a collection: its args are their own shape and its
 		// result is read back by a human rather than applied to anything.
 		return runSQL(ctx, c, args)
+	case KindSQLBatch:
+		// Several queries in one job (the Console's dashboard panels): each
+		// answered on its own, in order, within one result budget.
+		return runSQLBatch(ctx, c, args)
 	case KindPromQLInstant, KindPromQLRange:
 		// Known, and refused by name: the store answers SQL only.
 		return Outcome{}, fmt.Errorf("%w (%s)", ErrPromQLNotSupported, kind)

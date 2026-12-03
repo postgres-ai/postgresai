@@ -84,6 +84,7 @@ func (c *Client) postSQL(ctx context.Context, sql string) (*sqlResponse, error) 
 			StatusCode:   resp.StatusCode,
 			Message:      fmt.Sprintf("metric store returned status %d", resp.StatusCode),
 			StoreMessage: body.Error.Message,
+			StoreType:    body.Error.Type,
 		}
 	}
 

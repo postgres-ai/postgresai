@@ -56,6 +56,11 @@ type UpstreamError struct {
 	// a query -- so runSQL forwards it rather than replacing it with a constant
 	// (#378).
 	StoreMessage string
+	// StoreType is the store's own error type (out_of_memory, result_too_large,
+	// timeout, parse_error, ...), when it sent one. A sql_batch result passes it
+	// on per statement, so the reader can tell "ran out of memory" from "too
+	// much data", which share the HTTP status 413.
+	StoreType string
 }
 
 func (e *UpstreamError) Error() string {
