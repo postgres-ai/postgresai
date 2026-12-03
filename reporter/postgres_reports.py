@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.9.0"
+CONTRACT_VERSION = "1.10.0"
 
 import requests
 import json
@@ -3155,6 +3155,11 @@ class PostgresReportGenerator:
                 database_sizes[db_name] = size_bytes
 
         bloated_indexes_by_db = {}
+        # The bloat window's end, the run's (_run_window_end: the same for every node and database), on a
+        # multiple of the step: every entry gets the same stamps (VictoriaMetrics aligns them itself, Prometheus
+        # does not), and CheckupLoop ranks them together at each step.
+        step = self.F005_WINDOW_STEP_SECONDS
+        window_end = self._run_window_end() // step * step
         for db_name in databases:
             # Fetch last vacuum timestamp per table (from pg_stat_all_tables) so we can attach it to indexes.
             last_vacuum_query = (
@@ -3334,6 +3339,7 @@ class PostgresReportGenerator:
             history = self._f004_history(cluster, node_name, db_name, metric="pgwatch_pg_btree_bloat_bloat_size")
             if history:
                 bloated_indexes_by_db[db_name]["history"] = history
+            bloated_indexes_by_db[db_name].update(self._f005_bloat_window(cluster, node_name, db_name, window_end))
             traffic = self._f005_traffic_by_hour(cluster, node_name, db_name)
             if traffic:
                 bloated_indexes_by_db[db_name]["traffic_by_hour_utc"] = traffic
@@ -3348,6 +3354,49 @@ class PostgresReportGenerator:
     #: The tables F005 carries facts for: those of the indexes with the most estimated bloat.
     F005_FACT_INDEXES = 10
     F005_TRAFFIC_DAYS = 7
+    #: F005-S1: the top indexes by estimated bloat at each step over F004_WINDOW, ranked per database
+    #: (CheckupLoop ranks databases and nodes together again for its chart; postgres-ai/postgresai#559).
+    F005_WINDOW_TOP = 5
+    F005_WINDOW_STEP_SECONDS = 3 * 3600
+
+    def _f005_bloat_window(self, cluster: str, node_name: str, db_name: str, end_s: int) -> Dict[str, Any]:
+        """The database's F005_WINDOW_TOP indexes with the most estimated bloat at each step of
+        F005_WINDOW_STEP_SECONDS over F004_WINDOW (protocols F005-S1), as ``bloat_window``: per index
+        its ``[unix_seconds, bytes]`` points, only at the steps where it was in the top; or
+        ``bloat_window_error`` when the query failed (never a partial window). Label variants of one
+        index (such as sys_id) are merged first; catalog indexes (F006) and pgwatch's ``$other$`` row
+        are left out, as in CheckupLoop's query."""
+        _esc = self._escape_promql_label
+        sel = (f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", datname="{_esc(db_name)}", '
+               'schemaname!~"[$]other[$]|pg_catalog|information_schema|pg_toast"')
+        query = (f'topk({self.F005_WINDOW_TOP}, max by (schemaname, tblname, idxname) '
+                 f'(last_over_time(pgwatch_pg_btree_bloat_bloat_size{{{sel}}}[3h])))')
+        end = datetime.fromtimestamp(end_s, timezone.utc)  # on a step (generate_f005_btree_bloat_report)
+        rows = self._query_range_or_none(query, end - timedelta(seconds=self.F004_WINDOW_SECONDS), end,
+                                         step=f"{self.F005_WINDOW_STEP_SECONDS}s")
+        if rows is None:
+            return {"bloat_window_error": "the monitoring query failed"}
+        indexes: Dict[tuple, Dict[int, int]] = {}
+        for row in rows:
+            metric = (row.get('metric') if isinstance(row, dict) else None) or {}
+            values = row.get('values') if isinstance(row, dict) else None
+            points = indexes.setdefault(
+                (metric.get('schemaname', ''), metric.get('tblname', ''), metric.get('idxname', '')), {})
+            for pair in values if isinstance(values, list) else []:
+                if not (isinstance(pair, list) and len(pair) == 2):
+                    continue
+                try:
+                    ts, number = float(pair[0]), float(pair[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(ts) and math.isfinite(number):
+                    points[int(ts)] = int(round(number))
+        return {"bloat_window": {
+            "window_seconds": self.F004_WINDOW_SECONDS, "step_seconds": self.F005_WINDOW_STEP_SECONDS,
+            "top": self.F005_WINDOW_TOP,
+            "indexes": [{"schema_name": key[0], "table_name": key[1], "index_name": key[2],
+                         "points": [[ts, points[ts]] for ts in sorted(points)]}
+                        for key, points in sorted(indexes.items()) if points]}}
 
     def _f005_index_series(self, query: str) -> Optional[Dict[tuple, float]]:
         """One value per (schema, table, index) of a btree bloat query; None when it failed."""

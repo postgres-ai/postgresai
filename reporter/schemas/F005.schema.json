@@ -134,6 +134,33 @@
         "window_seconds": { "type": "integer" }
       }
     },
+    "bloatWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["window_seconds", "step_seconds", "top", "indexes"],
+      "properties": {
+        "window_seconds": { "type": "integer" },
+        "step_seconds": { "type": "integer" },
+        "top": { "type": "integer" },
+        "indexes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["schema_name", "table_name", "index_name", "points"],
+            "properties": {
+              "schema_name": { "type": "string" },
+              "table_name": { "type": "string" },
+              "index_name": { "type": "string" },
+              "points": {
+                "type": "array",
+                "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "integer" }], "minItems": 2, "maxItems": 2 }
+              }
+            }
+          }
+        }
+      }
+    },
     "dbEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -154,6 +181,8 @@
         "database_size_bytes": { "type": "number" },
         "database_size_pretty": { "type": "string" },
         "history": { "$ref": "#/$defs/history" },
+        "bloat_window": { "$ref": "#/$defs/bloatWindow" },
+        "bloat_window_error": { "type": "string" },
         "table_facts": { "type": "array", "items": { "$ref": "#/$defs/tableFact" } },
         "traffic_by_hour_utc": {
           "type": "array",

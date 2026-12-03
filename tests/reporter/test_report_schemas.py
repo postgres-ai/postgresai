@@ -373,6 +373,7 @@ def test_schema_f005(
 ) -> None:
     monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args, **kwargs: fixed_pg_version)
     monkeypatch.setattr(generator, "get_all_databases", lambda *args, **kwargs: ["db1"])
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *a, **k: [])  # F005's bloat window: no readings, no network
 
     responses = {
         "pgwatch_db_size_size_b": prom_result([{"metric": {"datname": "db1"}, "value": [0, "2048"]}]),
