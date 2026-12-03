@@ -700,6 +700,7 @@ def test_generate_f001_autovacuum_settings_report(
     generator: PostgresReportGenerator,
     prom_result,
 ) -> None:
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     responses = {
         "pgwatch_settings_configured": prom_result(
             [

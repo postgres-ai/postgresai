@@ -251,6 +251,7 @@ def _all_reports(monkeypatch, nodes: Dict[str, Any]) -> tuple:
     fake = FakeMonitoring()
     gen = _generator(monkeypatch, fake)
     monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: nodes)
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # F001's hourly worker pool: no readings, no network
     keep = {"generate_a005_extensions_report", "generate_k006_shared_read_report",
             "generate_k007_shared_hit_report", "generate_k008_shared_hit_read_report"}
     for name in dir(gen):

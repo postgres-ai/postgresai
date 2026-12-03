@@ -65,6 +65,7 @@ def test_generate_h004_with_single_database(generator, mock_success_result) -> N
 @pytest.mark.unit
 def test_generate_f001_with_default_parameters(generator, mock_success_result) -> None:
     """Test F001 with default parameters."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     with patch.object(generator, 'query_instant', return_value=mock_success_result):
         report = generator.generate_f001_autovacuum_settings_report()
 

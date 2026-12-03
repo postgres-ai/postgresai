@@ -358,6 +358,7 @@ def test_a_real_server_gives_the_role_value_and_the_routines(server):
 def test_g003_failing_costs_no_other_report(monkeypatch):
     gen = PostgresReportGenerator(prometheus_url="http://unused")
     monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: {"primary": "node-01", "standbys": []})
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # F001's hourly worker pool: no readings, no network
 
     def boom(*a, **k):
         raise RuntimeError("postgresql://mon:pw@h/db exploded")

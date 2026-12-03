@@ -200,6 +200,7 @@ def test_a005_failing_costs_no_other_report(monkeypatch):
     """S9: the A005 generator raises; generate_all_reports still returns the other reports."""
     gen = PostgresReportGenerator(prometheus_url="http://unused")
     monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: {"primary": "node-01", "standbys": []})
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # F001's hourly worker pool: no readings, no network
 
     def boom(*a, **k):
         raise RuntimeError("postgresql://mon:pw@h/db exploded")
