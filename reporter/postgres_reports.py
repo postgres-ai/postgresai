@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.11.0"
+CONTRACT_VERSION = "1.12.0"
 
 import requests
 import json
@@ -1077,6 +1077,45 @@ class PostgresReportGenerator:
             node_result["postgres_version"] = version
         return self.format_report_data("D001", {node_name: node_result}, node_name)
 
+    #: G003-S2's series, as CheckupLoop asked the box for it: the blocked/blocking session pairs
+    #: (lock-wait series) with a sample in the hour before each point; 0 when there were none.
+    G003_HOURLY_QUERY = 'count(max_over_time(pgwatch_lock_waits_blocked_ms{{{where}}}[1h])) or vector(0)'
+    G003_HOURLY_STEP_SECONDS = 3600
+
+    def _g003_lock_waits_hourly(self, where: str, end: datetime) -> Dict[str, Any]:
+        """The session pairs (lock-wait series, not lock_waits.pairs' statement pairs) in the hour before
+        each point, every whole hour of the G003 window up to ``end`` rounded down to the hour, as
+        ``[unix_seconds, pairs]`` points: ``hourly``, or ``hourly_error`` when a query failed or answered
+        part of the window (never a partial window). One range query a day, (end - (n+1)d, end - nd] of
+        the rounded end, as the pairs themselves (#530): one lock-wait series per blocked/blocker pair
+        is too many for one 7-day query."""
+        query = self.G003_HOURLY_QUERY.format(where=where)
+        step = self.G003_HOURLY_STEP_SECONDS
+        # Whole hours, as the box answers the 7-day question: VictoriaMetrics (and pgai-mon, which copies
+        # it) aligns a range of 50 or more points to the step, but leaves a shorter one, such as a day of
+        # hours, where it was asked.
+        end = datetime.fromtimestamp(int(end.timestamp()) // step * step, timezone.utc)
+        points: Dict[int, int] = {}
+        for n in range(self.G003_WINDOW_DAYS):
+            day_end = end - timedelta(days=n)
+            series = self._query_range_or_none(query, day_end - timedelta(days=1) + timedelta(seconds=step),
+                                               day_end, step=f"{step}s")
+            if series is None:
+                return {"hourly_error": "the monitoring query failed"}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError, IndexError, KeyError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):
+                        points[int(ts)] = max(points.get(int(ts), 0), int(number))
+        if len(points) != self.G003_WINDOW_DAYS * 86400 // step:  # a day answered without some of its hours
+            return {"hourly_error": "monitoring answered part of the window"}
+        return {"hourly": {"window_seconds": self.G003_WINDOW_DAYS * 86400, "step_seconds": step,
+                           "pairs": [[ts, points[ts]] for ts in sorted(points)]}}
+
     def generate_g003_timeouts_report(self, a003_report: Dict[str, Any], cluster: str = "local",
                                       node_name: str = "node-01") -> Dict[str, Any]:
         """
@@ -1123,21 +1162,55 @@ class PostgresReportGenerator:
             data["deadlock_window_error"] = "monitoring has fewer than two readings of the counter"
         else:
             data["deadlock_window"] = window
-            metric = f'pgwatch_lock_waits_blocked_ms{{{where}}}[{self.G003_WINDOW_DAYS}d]'
-            longest = None
-            if major.isdigit() and int(major) < 14:  # the metric has SQL from 14 (metrics.yml lock_waits)
-                data["lock_waits_error"] = f"the lock-wait metric needs PostgreSQL 14; this is {major}"
-            else:
-                longest = latest(f'max_over_time({metric})')
-                if longest is None:
-                    data["lock_waits_error"] = "the monitoring query failed"
-            if longest is not None:
-                texts: Dict[str, str] = {}
-                if longest:
-                    for queries in self.get_queryid_queries_from_sink().values():
-                        texts.update(queries)
-                data["lock_waits"] = g003_facts.lock_waits(
-                    longest, latest(f'tmax_over_time({metric})') or [], window=window, query_text=texts.get)
+
+        def per_day() -> Tuple[Optional[List[List[Dict[str, Any]]]], Optional[List[List[Dict[str, Any]]]]]:
+            """max_over_time and tmax_over_time over each day of the window, (t - (n+1)d, t - nd]:
+            one series per blocked/blocker pair, too many for one 7-day query (#530). A day's two
+            queries run back to back, so both see (nearly) the same day: each query is evaluated
+            at its own "now". The maxima are None if a day failed, the times None if a day's
+            tmax failed."""
+            maxima: List[List[Dict[str, Any]]] = []
+            times: Optional[List[List[Dict[str, Any]]]] = []
+            for n in range(self.G003_WINDOW_DAYS):
+                sel = f'pgwatch_lock_waits_blocked_ms{{{where}}}[1d]{f" offset {n}d" if n else ""}'
+                rows = latest(f'max_over_time({sel})')
+                if rows is None:
+                    return None, None
+                maxima.append(rows)
+                if times is not None:
+                    at_rows = latest(f'tmax_over_time({sel})')
+                    times = None if at_rows is None else times + [at_rows]
+            return maxima, times
+
+        # Lock waits do not wait for the deadlock counter's window: a box's first upload (one reading, or
+        # readings inside the current hour that an hourly grid does not show) has lock waits too, and they
+        # are then over the window asked. With no reading at all, monitoring has nothing yet, and "no lock
+        # waits" would be written as none. An instant query decides it: a failed range query reads as no
+        # readings, and CheckupLoop takes "no readings yet" as final (it then asks the box nothing).
+        longest_days, at_days = None, None
+        readings = None
+        if not (major.isdigit() and int(major) < 14):
+            readings = latest(f'count(last_over_time(pgwatch_db_stats_deadlocks{{{where}}}[{self.G003_WINDOW_DAYS}d]))')
+        if major.isdigit() and int(major) < 14:  # the metric has SQL from 14 (metrics.yml lock_waits)
+            data["lock_waits_error"] = f"the lock-wait metric needs PostgreSQL 14; this is {major}"
+        elif readings is None:
+            data["lock_waits_error"] = "the monitoring query failed"
+        elif not readings:
+            data["lock_waits_error"] = "monitoring has no readings yet"
+        else:
+            longest_days, at_days = per_day()
+            if longest_days is None:
+                data["lock_waits_error"] = "the monitoring query failed"
+        if longest_days is not None:
+            longest, at = g003_facts.combine_days(longest_days, at_days)
+            texts: Dict[str, str] = {}
+            if longest:
+                for queries in self.get_queryid_queries_from_sink().values():
+                    texts.update(queries)
+            asked = {"start": g003_facts._iso(start.timestamp()), "end": g003_facts._iso(end.timestamp()),
+                     "days": float(self.G003_WINDOW_DAYS)}
+            data["lock_waits"] = g003_facts.lock_waits(longest, at, window=window or asked, query_text=texts.get)
+            data["lock_waits"].update(self._g003_lock_waits_hourly(where, end))
 
         conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
                          if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)

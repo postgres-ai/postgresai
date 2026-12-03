@@ -139,6 +139,20 @@
         "days": { "type": ["number", "null"] },
         "pairs_total": { "type": "integer" },
         "session_pairs_total": { "type": "integer" },
+        "hourly": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["window_seconds", "step_seconds", "pairs"],
+          "properties": {
+            "window_seconds": { "type": "integer" },
+            "step_seconds": { "type": "integer" },
+            "pairs": {
+              "type": "array",
+              "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "integer" }], "minItems": 2, "maxItems": 2 }
+            }
+          }
+        },
+        "hourly_error": { "type": "string" },
         "pairs": {
           "type": "array",
           "items": {

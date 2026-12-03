@@ -56,6 +56,7 @@
 
 ### Changed
 
+- JSON contract 1.12.0: in full (monitoring) mode, G003 nodes carry `lock_waits.hourly` (the blocked/blocking session pairs in the hour before each point, every whole hour of the last 7 days) or `lock_waits.hourly_error`; `lock_waits` no longer requires `deadlock_window` (without one its start/end/days are the 7 days asked), and with no monitoring reading at all `lock_waits_error` is "monitoring has no readings yet" (https://gitlab.com/postgres-ai/postgresai/-/work_items/530). Express mode does not emit them.
 - JSON contract 1.11.0: in full (monitoring) mode, K005 nodes carry `wal.rate_10m` (the WAL position's rise per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/560). Express mode does not emit them.
 - JSON contract 1.10.0: in full (monitoring) mode, F005 database entries carry `bloat_window` (the 5 indexes with the most estimated bloat every 3 hours over the last 7 days) or `bloat_window_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/559). Express mode does not emit them.
 - JSON contract 1.9.0: in full (monitoring) mode, K004 database entries carry `summary.database_temp.bytes.rate_10m` (temporary bytes per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/555). Express mode does not emit them.
