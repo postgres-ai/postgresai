@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.8.0"
+CONTRACT_VERSION = "1.9.0"
 
 import requests
 import json
@@ -4927,7 +4927,8 @@ class PostgresReportGenerator:
     def _k004_database_spill(self, cluster: str, node_name: str, db_name: str,
                              timeline: List[int]) -> Dict[str, Any]:
         """pg_stat_database's temporary files and bytes of one database over the hourly window
-        (reporter/k004.counter_hours): total, per hour, busiest five minutes. Empty when monitoring
+        (reporter/k004.counter_hours): total, per hour, busiest five minutes; the bytes also per second every
+        10 minutes (``rate_10m``). Empty when monitoring
         has fewer than two readings (not known, never zero)."""
         if not timeline:
             return {}
@@ -4941,7 +4942,8 @@ class PostgresReportGenerator:
             except Exception as e:  # one failed metric must not lose the report
                 logger.warning(f"K004 database {key} failed ({db_name}): {e}")
                 continue
-            window = k004_facts.counter_hours(series, timeline)
+            # The bytes also every 10 minutes: CheckupLoop draws its K004-S2 chart from them (platform-all#1361).
+            window = k004_facts.counter_hours(series, timeline, per_10m=key == "bytes")
             if window:
                 out[key] = window
             else:  # query_range answers [] on an error too: not known, never zero

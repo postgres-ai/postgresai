@@ -56,6 +56,7 @@
 
 ### Changed
 
+- JSON contract 1.9.0: in full (monitoring) mode, K004 database entries carry `summary.database_temp.bytes.rate_10m` (temporary bytes per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/555). Express mode does not emit them.
 - JSON contract 1.8.0: in full (monitoring) mode, F001 nodes carry `autovacuum_workers_hourly` (the busy autovacuum workers' hourly peak and mean and the limit over the last 7 days) or `autovacuum_workers_hourly_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/556). Express mode does not emit them.
 - JSON contract 1.7.0: in full (monitoring) mode, F002 nodes carry `wraparound_window` (the oldest database's XID age, the transaction ID counter and the oldest database's MultiXact age, hourly over the last 7 days) or `wraparound_window_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/549). Express mode does not emit them.
 - JSON contract 1.6.0: in full (monitoring) mode, A002 nodes carry `server_version_nums_in_window` (the `server_version_num` values seen over the last 7 days) and `versions_window_seconds`, or `versions_window_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/544). Express mode does not emit them.
