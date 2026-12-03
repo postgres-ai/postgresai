@@ -89,6 +89,12 @@ func isCallerFault(status int) bool {
 // from every string (the CLI renders them on a terminal), and drops trailing
 // rows until the result's JSONB text fits maxSQLResultBytes.
 func buildSQLResult(res *sqlResponse) SQLResult {
+	return buildSQLResultCapped(res, maxSQLResultBytes)
+}
+
+// buildSQLResultCapped is buildSQLResult within budget bytes of JSONB text; a
+// sql_batch entry gets what the batch has left.
+func buildSQLResultCapped(res *sqlResponse, budget int) SQLResult {
 	out := SQLResult{Columns: []string{}, Types: []string{}, Rows: [][]any{}, Truncated: res.Truncated}
 	for _, col := range res.Columns {
 		out.Columns = append(out.Columns, StripControls(col))
@@ -112,7 +118,7 @@ func buildSQLResult(res *sqlResponse) SQLResult {
 		}
 		// +2 for the ", " between rows
 		n := jsonbTextBound(b) + 2
-		if size+n > maxSQLResultBytes {
+		if size+n > budget {
 			out.Truncated = true
 			break
 		}

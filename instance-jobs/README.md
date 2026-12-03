@@ -49,6 +49,26 @@ is not in the platform's `c_collection_kinds`, so
 | kind | args | result |
 |---|---|---|
 | `sql` | `{"query": "<one SELECT>"}` | `{columns, types, rows, truncated}` |
+| `sql_batch` | `{"statements": [{"id", "query"}, …]}` (1–16) | `{results: [{id, outcome, …}]}` |
+
+`sql_batch` is the Console's dashboard screen: several statements in one job, so
+a screen of panels pays one pickup instead of one per panel. Each statement is
+answered on its own, in order, under its id:
+
+- `ok`: `columns`, `types`, `rows`, `truncated`, as for `sql`;
+- `error`: `error_class` (pgai-mon's own error type where it sent one —
+  `out_of_memory`, `result_too_large`, `timeout`, `parse_error`, … — else
+  `response_too_large`, `store_error` or `store_unreachable`), `status`,
+  `message`. Not retried: the caller decides;
+- `deferred`: not answered in this job — the batch's result budget (the same
+  1,000,000 bytes as one `sql` result) or the job's time ran out. Ask it again.
+  Only the first answer of a batch is ever cut and marked `truncated`; a later
+  one that no longer fits is deferred whole.
+
+Only malformed args (no statements, more than 16, a missing or repeated id, an
+empty or oversized statement) fail the whole job, as `invalid_args`. A box
+without `sql_batch` answers `unknown_kind`; the platform asks such a box one
+`sql` job per statement instead.
 
 The box sends the statement as the request body to one fixed path with the
 bearer token; the caller never supplies a path or a host. pgai-mon refuses
