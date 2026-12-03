@@ -97,6 +97,7 @@ def test_generate_h001_invalid_indexes(generator) -> None:
 @pytest.mark.unit
 def test_generate_f001_with_mock_sink(generator) -> None:
     """Test F001 autovacuum settings with mocked data."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     mock_result = {
         "status": "success",
         "data": {
@@ -167,6 +168,7 @@ def test_generate_d004_with_pgstat_data(generator) -> None:
 @pytest.mark.unit
 def test_generate_all_reports_with_single_check(generator) -> None:
     """Test generate_all_reports with single check ID."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     mock_a002 = {"checkId": "A002", "results": {}}
 
     with patch.object(generator, 'get_all_clusters', return_value=["test-cluster"]):
@@ -179,6 +181,7 @@ def test_generate_all_reports_with_single_check(generator) -> None:
 @pytest.mark.unit
 def test_generate_all_reports_with_multiple_checks(generator) -> None:
     """Test generate_all_reports with multiple check IDs."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     mock_a002 = {"checkId": "A002", "results": {}}
     mock_h002 = {"checkId": "H002", "results": {}}
 
@@ -193,6 +196,7 @@ def test_generate_all_reports_with_multiple_checks(generator) -> None:
 @pytest.mark.unit
 def test_generate_all_reports_with_no_clusters(generator) -> None:
     """Test generate_all_reports when no clusters are found."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     with patch.object(generator, 'get_all_clusters', return_value=[]):
         reports = generator.generate_all_reports(["A002"])
 

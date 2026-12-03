@@ -117,6 +117,7 @@ def test_the_report_reads_the_matching_node_with_its_conn_str_and_logs_no_passwo
 def test_a005_covers_every_node_of_a_multi_node_cluster(monkeypatch):
     gen = PostgresReportGenerator(prometheus_url="http://unused")
     monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: {"primary": "p", "standbys": ["s"]})
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # F001's hourly worker pool: no readings, no network
     for name in dir(gen):
         if name.startswith("generate_") and name.endswith("_report") and name != "generate_a005_extensions_report":
             monkeypatch.setattr(gen, name, lambda *a, **k: {"results": {}})

@@ -185,6 +185,7 @@ def test_schema_f001(
     fixed_pg_version,
     prom_result,
 ) -> None:
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args, **kwargs: fixed_pg_version)
 
     resp = prom_result(

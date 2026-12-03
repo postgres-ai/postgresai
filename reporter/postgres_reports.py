@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.7.0"
+CONTRACT_VERSION = "1.8.0"
 
 import requests
 import json
@@ -2671,11 +2671,52 @@ class PostgresReportGenerator:
             node.update(self._f001_window_facts(cluster, node_name))
             if "autovacuum_tables" in node or "autovacuum_runs_top" in node:
                 node["autovacuum_runs_window_seconds"] = self.F001_WINDOW_SECONDS
+            node.update(self._f001_workers_hourly(cluster, node_name))
         return report
 
     #: F001 window for worker history, runs and settings stability (protocols F001-O1, O3).
     F001_WINDOW = "7d"
     F001_WINDOW_SECONDS = 7 * 86400
+    #: The worker pool over the window, per hour (protocols F001-S2 "Autovacuum worker pool — active
+    #: vs max", F001-O4 "a low mean does not exclude peaks"; postgres-ai/platform-all#1303):
+    #: key -> the hourly query of the node's series.
+    F001_HOURLY_STEP_SECONDS = 3600
+    F001_HOURLY_SERIES = (
+        ("active_peak", "max(max_over_time(pgwatch_pg_autovacuum_workers_active_workers{{{sel}}}[1h]))"),
+        ("active_mean", "avg(avg_over_time(pgwatch_pg_autovacuum_workers_active_workers{{{sel}}}[1h]))"),
+        ("max_workers", "max(max_over_time(pgwatch_pg_autovacuum_workers_max_workers{{{sel}}}[1h]))"),
+    )
+
+    def _f001_workers_hourly(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The node's busy autovacuum workers per hour over F001_WINDOW (the hour's peak and mean)
+        and the limit (``max_workers``), as ``[unix_seconds, value]`` points, each point the end of its
+        hour: ``autovacuum_workers_hourly``, or ``autovacuum_workers_hourly_error`` when a query
+        failed (never a partial window). A series with no reading is an empty list."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=self.F001_WINDOW_SECONDS)
+        hourly: Dict[str, Any] = {"window_seconds": self.F001_WINDOW_SECONDS,
+                                  "step_seconds": self.F001_HOURLY_STEP_SECONDS}
+        for key, query in self.F001_HOURLY_SERIES:
+            series = self._query_range_or_none(query.format(sel=sel), start, end,
+                                               step=f"{self.F001_HOURLY_STEP_SECONDS}s")
+            if series is None:
+                return {"autovacuum_workers_hourly_error": "the monitoring query failed"}
+            points: Dict[int, float] = {}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    if not (isinstance(pair, list) and len(pair) == 2):
+                        continue
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):
+                        points[int(ts)] = int(number) if number.is_integer() else round(number, 4)
+            hourly[key] = [[ts, points[ts]] for ts in sorted(points)]
+        return {"autovacuum_workers_hourly": hourly}
     #: Per-table rows kept: tables of 1 GiB or more (F001 assessed scope) and
     #: tables with dead tuples, the most overdue first. autovacuum_scope has the
     #: full counts.
