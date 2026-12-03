@@ -56,6 +56,7 @@
 
 ### Changed
 
+- JSON contract 1.11.0: in full (monitoring) mode, K005 nodes carry `wal.rate_10m` (the WAL position's rise per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/560). Express mode does not emit them.
 - JSON contract 1.10.0: in full (monitoring) mode, F005 database entries carry `bloat_window` (the 5 indexes with the most estimated bloat every 3 hours over the last 7 days) or `bloat_window_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/559). Express mode does not emit them.
 - JSON contract 1.9.0: in full (monitoring) mode, K004 database entries carry `summary.database_temp.bytes.rate_10m` (temporary bytes per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/555). Express mode does not emit them.
 - JSON contract 1.8.0: in full (monitoring) mode, F001 nodes carry `autovacuum_workers_hourly` (the busy autovacuum workers' hourly peak and mean and the limit over the last 7 days) or `autovacuum_workers_hourly_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/556). Express mode does not emit them.

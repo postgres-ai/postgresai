@@ -99,6 +99,10 @@
           "additionalProperties": false,
           "required": ["bytes", "seconds", "end"],
           "properties": { "bytes": { "type": "number" }, "seconds": { "type": "integer" }, "end": { "type": "string" } }
+        },
+        "rate_10m": {
+          "type": "array",
+          "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "number" }], "minItems": 2, "maxItems": 2 }
         }
       }
     },
