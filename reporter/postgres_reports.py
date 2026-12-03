@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.10.0"
+CONTRACT_VERSION = "1.11.0"
 
 import requests
 import json
@@ -5180,10 +5180,11 @@ class PostgresReportGenerator:
                 out[f"{key}_error"] = str(e)[:200]
                 return None
 
-        # The server's WAL: the rise of the WAL position (K005-O1).
+        # The server's WAL: the rise of the WAL position (K005-O1), also per second every 10 minutes: CheckupLoop
+        # draws its K005-S2 chart from it (the live query max by node of rate()[10m], platform-all#1364).
         series = _range(f"pgwatch_wal_xlog_location_b{{{node}}}", "wal")
         if series is not None:
-            wal = k005_facts.window_counter(series, timeline)
+            wal = k005_facts.window_counter(series, timeline, per_10m=True)
             if wal:
                 peak = k005_facts.peak_span(series)
                 if peak:
