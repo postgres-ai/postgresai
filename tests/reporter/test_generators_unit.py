@@ -733,6 +733,7 @@ def test_generate_f005_btree_bloat_report(
     prom_result,
 ) -> None:
     monkeypatch.setattr(generator, "get_all_databases", lambda *args, **kwargs: ["db1"])
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *a, **k: [])  # F005's bloat window: no readings, no network
 
     responses = {
         "pgwatch_pg_stat_all_tables_last_vacuum": prom_result(

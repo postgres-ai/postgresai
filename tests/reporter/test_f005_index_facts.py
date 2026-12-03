@@ -94,6 +94,7 @@ def _gen(monkeypatch: pytest.MonkeyPatch, responses: Dict[str, Any], traffic: Li
 
     monkeypatch.setattr(gen, "query_instant", fake)
     monkeypatch.setattr(gen, "query_range", lambda *a, **k: traffic)
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # the bloat window: no readings, no network
     return gen
 
 
