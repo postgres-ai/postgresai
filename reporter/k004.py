@@ -25,18 +25,25 @@ SETTING_PATTERN = r"^(work_mem|hash_mem_multiplier|log_temp_files|temp_file_limi
 OVERRIDE_PATTERN = r"^(work_mem|hash_mem_multiplier|log_temp_files|temp_file_limit|statement_timeout)$"
 #: Readings of the database counters every five minutes: the busiest five minutes (K004-O1).
 STEP_S = 300
+#: The temporary-bytes chart's step (CheckupLoop K004-S2: MiB/s per database every 10 minutes, platform-all#1361).
+RATE_STEP_S = 600
 
 
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
 
-def counter_hours(series: Sequence[Dict[str, Any]], timeline: Sequence[int]) -> Optional[Dict[str, Any]]:
+def counter_hours(series: Sequence[Dict[str, Any]], timeline: Sequence[int],
+                  per_10m: bool = False) -> Optional[Dict[str, Any]]:
     """A counter's rise over the hourly window `timeline` (each stamp the end of its hour), from
     five-minute readings: the total, the rise in each hour, and the largest rise per second between
     two readings STEP_S apart with the time it ended. A series' first reading never counts; after a fall
     (a reset) the next reading is the rise; series are merged by their highest reading per stamp (a label change goes on with
-    the same counter). None without two readings."""
+    the same counter). None without two readings.
+    With ``per_10m``, also ``rate_10m``: ``[end, rise per second]`` for each RATE_STEP_S step of the window (the
+    rise of the readings that end in the step over the seconds they span), as PromQL rate()[10m] every 10 minutes:
+    a step with no two readings at most 2 * STEP_S apart is left out (not known, never 0), so a rise across a longer
+    gap counts in the total and its hour but in no step; no step known at all, no ``rate_10m``."""
     points: Dict[float, float] = {}
     for item in series or []:
         for epoch, value in item.get("values") or []:
@@ -50,6 +57,8 @@ def counter_hours(series: Sequence[Dict[str, Any]], timeline: Sequence[int]) -> 
         return None
     hourly = [0.0] * len(timeline)
     total, peak, peak_at = 0.0, None, None
+    first = timeline[0] - 3600  # the window's start: the first hour's start
+    steps: Dict[int, List[float]] = {}  # step index -> [rise, seconds]
     for (t0, before), (t1, after) in zip(ordered, ordered[1:]):
         # A fall to under half is a reset: the counter started again from zero, so the reading after it is its
         # rise (as PromQL increase() counts it). A smaller dip is two merged series of one counter (one missed a
@@ -64,11 +73,18 @@ def counter_hours(series: Sequence[Dict[str, Any]], timeline: Sequence[int]) -> 
             rate = rise / (t1 - t0)
             if peak is None or rate > peak:
                 peak, peak_at = rate, t1
+            if first < t1 <= timeline[-1]:  # the step (first + k * RATE_STEP_S, first + (k + 1) * RATE_STEP_S]
+                step = steps.setdefault(int((t1 - first - 1e-9) // RATE_STEP_S), [0.0, 0.0])
+                step[0] += rise
+                step[1] += t1 - t0
     out: Dict[str, Any] = {"start": _iso(ordered[0][0]), "end": _iso(ordered[-1][0]), "total": total,
                            "hourly": hourly}
     if peak is not None:
         out["peak_per_s"] = peak
         out["peak_at"] = _iso(peak_at)
+    if per_10m and steps:  # no step known: left out, as peak_per_s
+        out["rate_10m"] = [[int(first + (k + 1) * RATE_STEP_S), round(rise / seconds, 3)]
+                           for k, (rise, seconds) in sorted(steps.items())]
     return out
 
 

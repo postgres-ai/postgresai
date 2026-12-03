@@ -57,6 +57,39 @@ def test_counter_hours_gives_no_rate_across_a_gap_and_none_without_two_readings(
 
 
 @pytest.mark.unit
+def test_counter_hours_per_10m_gives_each_steps_rate_and_leaves_a_step_without_readings_out() -> None:
+    # Readings every five minutes over the three hours; +600 in one step of the second hour; readings 16, 17, 19 missing.
+    values, total, stamps = [], 1000.0, []
+    for i in range(37):
+        if i:
+            total += 600 if i == 18 else 10
+        if not 16 <= i <= 19 or i == 18:  # 18 follows 15 after 15 minutes: a gap, no rate
+            values.append(total)
+            stamps.append(TIMELINE[0] - H + i * k004.STEP_S)
+    series = [{"metric": {}, "values": [[t, str(v)] for t, v in zip(stamps, values)]}]
+    out = k004.counter_hours(series, TIMELINE, per_10m=True)
+    rates = dict((t, r) for t, r in out["rate_10m"])
+    start = TIMELINE[0] - H
+    assert list(rates) == sorted(rates) and len(rates) == 17  # 18 steps; the one readings 17 and 18 end in is left out
+    assert rates[start + 600] == round(20 / 600, 3)  # two five-minute rises of 10
+    assert start + 9 * 600 not in rates  # its only pair (15 → 18) spans 15 minutes: no rate there, never 0
+    assert rates[start + 10 * 600] == round(20 / 600, 3)  # 18 → 20: ten minutes
+    assert all(isinstance(t, int) for t in rates)
+    assert out["total"] == 35 * 10 + 600  # the gap's rise still counts in the total and its hour
+    assert "rate_10m" not in k004.counter_hours(series, TIMELINE)
+    gap = [[TIMELINE[0] - H, "0"], [TIMELINE[0] - H + 1800, "900"]]  # readings, but none 10 minutes apart
+    assert "rate_10m" not in k004.counter_hours([{"metric": {}, "values": gap}], TIMELINE, per_10m=True)
+
+
+@pytest.mark.unit
+def test_counter_hours_per_10m_counts_a_reset_as_its_rise() -> None:
+    first = {"metric": {}, "values": _readings([5000, 5100, 5200])}
+    after = {"metric": {}, "values": _readings([10, 70], start=TIMELINE[0] - H + 3 * k004.STEP_S)}
+    rates = [r for _, r in k004.counter_hours([first, after], TIMELINE, per_10m=True)["rate_10m"]]
+    assert rates == [round(200 / 600, 3), round((10 + 60) / 600, 3)]  # 10 after 5200: a rise of 10, never -5190
+
+
+@pytest.mark.unit
 def test_counter_hours_with_no_files_is_measured_zero_not_unknown() -> None:
     out = k004.counter_hours([{"metric": {}, "values": _readings([7] * 37)}], TIMELINE)
     assert out["total"] == 0 and out["hourly"] == [0.0, 0.0, 0.0] and out["peak_per_s"] == 0
@@ -226,6 +259,9 @@ def test_k004_rows_carry_window_facts_and_the_database_counters(generator) -> No
     assert s["database_temp"]["bytes"]["total"] == 36 * (1 << 20)
     assert s["database_temp"]["files"]["total"] == 36
     assert s["database_temp"]["bytes"]["hourly"] == [12 * (1 << 20)] * 3
+    rate = s["database_temp"]["bytes"]["rate_10m"]  # the chart's series: every 10 minutes, bytes per second
+    assert len(rate) == 18 and rate[0] == [TIMELINE[0] - H + 600, round(2 * (1 << 20) / 600, 3)]
+    assert "rate_10m" not in s["database_temp"]["files"]
 
 
 @pytest.mark.unit

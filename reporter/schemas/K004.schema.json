@@ -92,7 +92,11 @@
         "total": { "type": "number" },
         "hourly": { "$ref": "#/$defs/hourlyNumbers" },
         "peak_per_s": { "type": "number" },
-        "peak_at": { "type": "string" }
+        "peak_at": { "type": "string" },
+        "rate_10m": {
+          "type": "array",
+          "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "number" }], "minItems": 2, "maxItems": 2 }
+        }
       }
     },
     "setting": {

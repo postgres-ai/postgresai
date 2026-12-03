@@ -19,8 +19,8 @@ PGPASSWORD=... postgresai checkup \
 
   ```json
   {
-    "H002": { "contract_version": "1.8.0", "checkId": "H002", "...": "..." },
-    "F003": { "contract_version": "1.8.0", "checkId": "F003", "...": "..." }
+    "H002": { "contract_version": "1.9.0", "checkId": "H002", "...": "..." },
+    "F003": { "contract_version": "1.9.0", "checkId": "F003", "...": "..." }
   }
   ```
 
@@ -145,7 +145,7 @@ A consumer should accept any report whose `contract_version` shares its **major*
 and has a **minor ≥** the minimum it was built against. Pin the major, tolerate
 additive minors, and treat a major bump as a required review.
 
-The current contract version is **`1.8.0`** (1.1.0: A014 `observed_size`; 1.2.0: A005 and K006–K008 facts and chart data, box only; 1.3.0: in full mode, a node result without data carries `available` and `reason`; 1.4.0: F004 `bloat_size_at_window_start_bytes` / `_at` per table, box only; 1.5.0: A005 `database_sizes`, and A005/K006–K008 `hourly_timestamps` per node, box only; 1.6.0: A002 `server_version_nums_in_window` / `versions_window_seconds` per node, box only; 1.7.0: F002 `wraparound_window` per node, box only; 1.8.0: F001 `autovacuum_workers_hourly` per node, box only).
+The current contract version is **`1.9.0`** (1.1.0: A014 `observed_size`; 1.2.0: A005 and K006–K008 facts and chart data, box only; 1.3.0: in full mode, a node result without data carries `available` and `reason`; 1.4.0: F004 `bloat_size_at_window_start_bytes` / `_at` per table, box only; 1.5.0: A005 `database_sizes`, and A005/K006–K008 `hourly_timestamps` per node, box only; 1.6.0: A002 `server_version_nums_in_window` / `versions_window_seconds` per node, box only; 1.7.0: F002 `wraparound_window` per node, box only; 1.8.0: F001 `autovacuum_workers_hourly` per node, box only; 1.9.0: K004 `database_temp.bytes.rate_10m` per database, box only).
 
 ### Envelope fields
 
