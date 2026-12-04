@@ -256,6 +256,51 @@ def synthetic(base, t0, t1):
         put("container_network_transmit_bytes_total", counter(20_000), {**c, "interface": "eth0"})
         put("container_fs_reads_bytes_total", counter(1 << 16), {**c, "device": "/dev/vda"})
         put("container_fs_writes_bytes_total", counter(1 << 18), {**c, "device": "/dev/vda"})
+    # PostgreSQL 19 dashboard: synthetic values, not a live PG19 capture.
+    for field, slope in (("fastpath_exceeded", 3), ("waits", 6), ("wait_time", 9)):
+        add("pgwatch_pg_stat_lock_" + field, {"locktype": "relation"}, [100 + i * slope for i in range(n)])
+    for field, slope in (("generic_plan_calls", 6), ("custom_plan_calls", 9), ("parallel_workers_to_launch", 3),
+                         ("parallel_workers_launched", 2), ("wal_buffers_full", 1)):
+        add("pgwatch_pg_stat_statements_" + field, {"queryid": QUERY_ID}, [200 + i * slope for i in range(n)])
+        add("pgwatch_pg_stat_statements_" + field, {"queryid": QUERY_ID, "datname": "other_database"},
+            [200 + i * 30 for i in range(n)])
+    add("pgwatch_wal_wal_bytes", {}, [1024 * (100 + i) for i in range(n)])
+    add("pgwatch_wal_wal_fpi_bytes", {}, [50000 + 256 * i for i in range(n)])
+    # A second identity at the same timestamps catches accidental time-only ratio joins.
+    secondary = {"instance": "pgwatch-secondary:9091"}
+    add("pgwatch_wal_wal_bytes", secondary, [512 * (100 + i) for i in range(n)])
+    add("pgwatch_wal_wal_fpi_bytes", secondary, [50000 + 256 * i for i in range(n)])
+    for field, value in {"score": 3, "xid_score": 1, "mxid_score": 0.2, "vacuum_score": 3,
+                         "vacuum_insert_score": 0.1, "analyze_score": 2, "do_vacuum": 1,
+                         "do_analyze": 1, "for_wraparound": 0}.items():
+        add("pgwatch_pg_stat_autovacuum_scores_" + field, {"schemaname": "app", "relname": "t119"}, [value] * n)
+        add("pgwatch_pg_stat_autovacuum_scores_" + field, {"schemaname": "app", "relname": "t120"},
+            [7 if field == "score" else value] * n)
+    for field, value in {"heap_blks_total": 1000, "heap_blks_scanned": 500, "heap_tuples_scanned": 5000,
+                         "heap_tuples_inserted": 10, "heap_tuples_updated": 5, "heap_tuples_deleted": 2,
+                         "index_rebuild_count": 1}.items():
+        add("pgwatch_pg_stat_progress_repack_" + field,
+            {"relname": "app.t119", "schema_name": "app", "table_name": "t119",
+             "phase": "seq scanning heap", "command": "REPACK"}, [value] * n)
+        add("pgwatch_pg_stat_progress_repack_" + field,
+            {"relname": "app.t120", "schema_name": "app", "table_name": "t120",
+             "phase": "seq scanning heap", "command": "VACUUM FULL"},
+            [0 if field == "heap_blks_total" else value * 2] * n)
+    # Recovery is instance-level: deliberately omit datname to catch DB-filter mistakes.
+    for field, values in {"promote_triggered": [0] * n,
+                          "last_replayed_end_lsn": [100000 + i * 10 for i in range(n)],
+                          "replay_end_lsn": [100100 + i * 10 for i in range(n)],
+                          "last_replayed_tli": [2] * n,
+                          "recovery_last_xact_time": [t / 1000 for t in ts]}.items():
+        out.append({"metric": {"__name__": "pgwatch_pg_stat_recovery_" + field,
+                               **{k: v for k, v in base.items() if k != "datname"}, "pause_state": "not paused"},
+                    "values": values, "timestamps": ts})
+    for field in ("mem_exceeded_count", "slotsync_skip_count"):
+        add("pgwatch_replication_slots_" + field, {"slot_name": "logical_test", "plugin": "pgoutput"},
+            [100 + i for i in range(n)])
+    for field in ("apply_error_count", "sync_seq_error_count", "sync_table_error_count", "confl_update_deleted"):
+        add("pgwatch_pg_stat_subscription_stats_" + field, {"subname": "sub_test"}, [10 + i for i in range(n)])
+    add("pgwatch_pg_stat_database_conflicts_confl_active_logicalslot", {}, [10 + i for i in range(n)])
     return out
 
 

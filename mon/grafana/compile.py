@@ -868,6 +868,8 @@ def main():
     # the self-monitoring dashboard has no PromQL original to compile (self_monitoring.py)
     import self_monitoring
     print(f"{self_monitoring.write(args.out)}: written from self_monitoring.py")
+    import pg19
+    print(f"{pg19.write(args.out, args.target_url)}: written from pg19.py")
     if not args.check:
         return
     # default end: the newest `up` sample (other metrics may run later than the dashboards' data)

@@ -54,6 +54,7 @@ instance; the thematic tags give topical navigation.
 
 | Tag | Meaning |
 |-----|---------|
+| `postgresql-19` | Native PostgreSQL 19 observability |
 | `overview` | High-level / landing-page dashboards |
 | `node` | Per-node performance |
 | `queries` | Query analysis (pg_stat_statements, etc.) |
@@ -248,3 +249,5 @@ variable query), or `All` when offered first; with no objects, the selector is
 empty. URL variable selections still take precedence.
 
 `tests/grafana_dashboards/test_variable_defaults.py` checks these rules.
+
+Dashboard 15 is standalone: `mon/grafana/pg19.py` is its source of truth, not a legacy dashboard.

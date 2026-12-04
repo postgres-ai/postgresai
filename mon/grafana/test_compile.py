@@ -358,6 +358,83 @@ class SelfMonitoring(unittest.TestCase):
                               p["fieldConfig"]["overrides"])
 
 
+class PostgreSQL19(unittest.TestCase):
+    def setUp(self):
+        import pg19
+        self.P = pg19
+        self.out = load(os.path.join(C.HERE, "dashboards", pg19.OUT))
+
+    def test_standalone_identity_and_reproducibility(self):
+        self.assertEqual(self.out["uid"], "postgresql-19-observability")
+        self.assertEqual(self.out["title"], "15. PostgreSQL 19 Observability")
+        self.assertEqual(self.out["tags"], ["postgres-ai", "postgresql-19"])
+        self.assertNotIn(self.P.OUT, {s["out"] for s in C.DASHBOARDS})
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self.out, load(self.P.write(out)))
+        self.assertEqual(sum(p["type"] == "row" for p in self.out["panels"]), 6)
+        ids = [p["id"] for p in self.out["panels"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual([v["name"] for v in self.out["templating"]["list"]],
+                         ["cluster_name", "node_name", "db_name"])
+
+    def test_custom_target_url(self):
+        with tempfile.TemporaryDirectory() as out:
+            dashboard = load(self.P.write(out, "http://custom:8765/sql?tenant=demo&format=objects"))
+        targets = [t for p in dashboard["panels"] for t in p.get("targets", [])]
+        targets += [v["query"]["infinityQuery"] for v in dashboard["templating"]["list"]]
+        for target in targets:
+            self.assertTrue(target["url"].startswith("http://custom:8765/sql?tenant=demo&format="))
+            self.assertTrue(target["url"].endswith("csv" if target["type"] == "csv" else "objects"))
+
+    def test_targets_and_visual_contract(self):
+        for panel in self.out["panels"]:
+            if panel["type"] == "row":
+                continue
+            defaults = panel["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["min"], 0)
+            self.assertEqual(defaults["noValue"], "No data")
+            if panel["type"] == "timeseries":
+                self.assertEqual(defaults["custom"]["scaleDistribution"], {"type": "linear"})
+                self.assertFalse(defaults["custom"]["axisBorderShow"])
+            for t in panel["targets"]:
+                self.assertEqual(t["datasource"], C.INFINITY)
+                body = t["url_options"]["data"]
+                self.assertTrue(body.startswith("-- pgai-window-v1 "))
+                self.assertNotIn("getvariable(", body)
+                self.assertTrue(set(re.findall(r"\$\{[^}]+\}", body)) <= ALLOWED_VARS)
+                self.assertIn("${cluster_name:sqlstring}", body)
+                self.assertIn("${node_name:sqlstring}", body)
+                self.assertEqual(t["type"], "json" if panel["type"] == "table" else "csv")
+        self.assertEqual(panels(self.out)[301]["fieldConfig"]["defaults"]["unit"], "binBps")
+
+    def test_stored_aliases_gauges_and_safe_ratios(self):
+        ps = panels(self.out)
+        sql = lambda pid: " ".join(t["url_options"]["data"] for t in ps[pid]["targets"])
+        self.assertIn("pgwatch_replication_slots_slotsync_skip_count", sql(602))
+        self.assertNotIn("pgwatch_replication_slots_standby", sql(602))
+        self.assertIn("labels['pause_state']", sql(601))
+        self.assertIn("pgwatch_pg_stat_recovery_promote_triggered", sql(601))
+        self.assertIn("prom_last(", sql(501))
+        self.assertNotIn("prom_rate(", sql(501))
+        self.assertIn("a.labels = b.labels", sql(302))
+        self.assertIn("b.value > 0", sql(302))
+        self.assertIn("120000", sql(101))
+        self.assertIn('ORDER BY "score" DESC NULLS LAST', sql(401))
+        self.assertIn("LIMIT 100", sql(401))
+        self.assertIn("GROUP BY labels, t", sql(501))
+        self.assertIn('ORDER BY "datname", "relname", "phase", "command" LIMIT 100', sql(501))
+        self.assertIn("nullif(heap_blks_total, 0)", sql(501))
+        self.assertIn("CAST(600000 AS BIGINT)", sql(401))
+        self.assertNotIn("${db_name:regex}", sql(601))
+        for pid in (602, 603, 604):
+            self.assertIn("prom_increase(", sql(pid))
+            self.assertNotIn("prom_rate(", sql(pid))
+            self.assertEqual(ps[pid]["fieldConfig"]["defaults"]["unit"], "short")
+        self.assertIn("pgwatch_pg_stat_subscription_stats_apply_error_count", sql(603))
+        self.assertEqual(ps[401]["transformations"][0]["options"]["indexByName"]["datname"], 0)
+        self.assertEqual(ps[501]["transformations"][0]["options"]["indexByName"]["relname"], 1)
+
+
 class Pieces(unittest.TestCase):
     def test_step_is_pinned_to_the_rollup_tier(self):
         h, d = 3_600_000, 86_400_000
