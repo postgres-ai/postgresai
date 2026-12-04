@@ -306,3 +306,23 @@ def test_generate_n001_groups_wait_events(monkeypatch: pytest.MonkeyPatch, gener
     assert io["queries_list"][0]["hourly_occurrences"] == [3, 0, 2]
     assert io["queries_list"][1]["query_id"] == "456"
     assert io["queries_list"][1]["hourly_occurrences"] == [0, 4, 0]
+
+
+@pytest.mark.unit
+def test_generate_n001_leaves_out_series_that_are_all_zero(monkeypatch: pytest.MonkeyPatch, generator: PostgresReportGenerator, fixed_pg_version) -> None:
+    """The sampler's own row is CPU*:CPU* at 0 with no query_id at every scrape (#565). It is no wait event and no
+    query: a database with only that row has no wait events, and beside real rows it adds no type or query."""
+    monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args, **kwargs: fixed_pg_version)
+    monkeypatch.setattr(generator, "get_all_databases", lambda *args, **kwargs: ["busy", "idle"])
+    monkeypatch.setattr(generator, "_floor_hour", lambda *_: 7200)
+    zero = {"metric": {"wait_event_type": "CPU*", "wait_event": "CPU*"}, "values": [[0, "0"], [3600, "0"], [7200, "0"]]}
+    io = {"metric": {"wait_event_type": "IO", "wait_event": "DataFileRead", "query_id": "123"}, "values": [[0, "3"]]}
+
+    def fake_query_range(query: str, start, end, step: str = "3600s") -> list[dict[str, Any]]:
+        return [zero, io] if 'datname="busy"' in query else [zero]
+
+    monkeypatch.setattr(generator, "query_range", fake_query_range)
+    data = generator.generate_n001_wait_events_report("local", "node-1", hours=3)["results"]["node-1"]["data"]
+    assert list(data) == ["busy"]
+    assert list(data["busy"]["wait_event_types"]) == ["IO"]
+    assert data["busy"]["summary"]["total_occurrences"] == 3
