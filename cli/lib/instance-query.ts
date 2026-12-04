@@ -353,8 +353,8 @@ export async function runLocalSql(
   if (!res.ok) {
     let message = "";
     try {
-      const body = JSON.parse(text) as { error?: { kind?: string; message?: string } };
-      message = [body.error?.kind, body.error?.message].filter((v) => typeof v === "string" && v).join(": ");
+      const body = JSON.parse(text) as { error?: { type?: string; kind?: string; message?: string } };
+      message = [body.error?.type ?? body.error?.kind, body.error?.message].filter((v) => typeof v === "string" && v).join(": ");
     } catch {
       // not JSON: report the status only
     }

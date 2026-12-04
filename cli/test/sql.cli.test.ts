@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { resolve } from "path";
-import { mkdtempSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 
 // Async spawn, not spawnSync: the fake API below is an in-process Bun.serve,
@@ -288,6 +288,43 @@ describe("pgai mon sql --local", () => {
     }
   });
 
+  test("a saved global token needs no org for --local, but remote queries still do", async () => {
+    const mon = startFakeMon(() => Response.json(ROWS));
+    const api = startFakeApi();
+    const env = { ...project(), PGAI_ORG: "", PGAI_ORG_ID: "" };
+    const configDir = resolve(env.XDG_CONFIG_HOME, "postgresai");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(resolve(configDir, "config.json"), JSON.stringify({ apiKey: "pai_global_test_saved_token" }));
+    try {
+      const local = await runLocal(["mon", "sql", "--local", "--json", "select 1"], env, { PGAI_MON_URL: mon.url });
+      expect(local.status).toBe(0);
+      expect(JSON.parse(local.stdout)).toEqual(ROWS);
+      expect(mon.seen).toEqual([{ auth: `Bearer ${TOKEN}`, path: "/sql", body: "select 1" }]);
+      const remote = await runLocal(["--api-base-url", api.baseUrl, "mon", "sql", "--instance", ONE, "select 1"], env);
+      expect(remote.status).toBe(1);
+      expect(remote.stderr).toContain("This command needs an organization");
+      expect(api.requests).toEqual([]);
+    } finally {
+      mon.stop();
+      api.stop();
+    }
+  });
+
+  test.each([
+    { kind: "legacy_error", message: "legacy message" },
+    { type: "current_error", kind: "legacy_error", message: "current message" },
+  ])("local errors support kind fallback and prefer type: %j", async (error) => {
+    const mon = startFakeMon(() => Response.json({ error }, { status: 400 }));
+    try {
+      const r = await runLocal(["mon", "sql", "--local", "bad"], project(), { PGAI_MON_URL: mon.url });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`Query failed (HTTP 400): ${error.type ?? error.kind}: ${error.message}`);
+      expect(r.stdout + r.stderr).not.toContain(TOKEN);
+    } finally {
+      mon.stop();
+    }
+  });
+
   test("64-bit integers keep every digit in the table and in --json", async () => {
     const mon = startFakeMon(() => new Response(BIG_ROWS, { headers: { "Content-Type": "application/json" } }));
     try {
@@ -303,7 +340,7 @@ describe("pgai mon sql --local", () => {
   test("the store's error message is shown; a rejected token says so; neither prints the token", async () => {
     const mon = startFakeMon((body) =>
       body === "bad"
-        ? Response.json({ error: { kind: "parse_error", message: "syntax error at or near bad" } }, { status: 400 })
+        ? Response.json({ error: { type: "parse_error", message: "syntax error at or near bad" } }, { status: 400 })
         : new Response("", { status: 401 }),
     );
     try {
@@ -321,7 +358,7 @@ describe("pgai mon sql --local", () => {
 
   test("a refused query (HTTP 403) shows pgai-mon's reason, not a token problem", async () => {
     const mon = startFakeMon(() =>
-      Response.json({ error: { kind: "not_read_only", message: "only one read-only statement is allowed" } }, { status: 403 }),
+      Response.json({ error: { type: "not_read_only", message: "only one read-only statement is allowed" } }, { status: 403 }),
     );
     try {
       const r = await runLocal(["mon", "sql", "--local", "show tables"], project(), { PGAI_MON_URL: mon.url });

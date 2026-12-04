@@ -73,7 +73,7 @@ This creates the monitoring role, the `postgres_ai` schema and helper
 function(s), and grants the required read-only privileges (`pg_monitor`
 membership, `SELECT` on the relevant catalogs/views, and the appropriate
 `search_path`). Host applications then run checkup as that role. See
-[prepare-db](../README.md#prepare-db-create-monitoring-user-in-postgres) for details and
+[prepare-db](prepare-db.md) for details and
 provider-specific behavior.
 
 A005 (Extensions) also opens one connection to each other database of the server
@@ -169,7 +169,7 @@ Beyond the check-specific `results`, every report includes:
 |-------|---------|
 | `data` | The check's findings, usually keyed by database. `{}` when there are none. |
 | `postgres_version` | `{ version, server_version_num, server_major_ver, server_minor_ver }` (most checks). |
-| `available` | Full mode only, and only when `data` is empty (contract 1.3.0). `false`: the report cannot say — not collected yet, the query failed, or a metric that records only findings has none. `true`: the check's metric had rows for the node and none was a finding. |
+| `available` | Full mode only, and only when `data` is empty (contract 1.3.0). `false`: the report cannot say — not collected yet, the query failed, or a metric that records only findings has none. `true`: the check's metric returned rows for every covered database on the node and none was a finding. |
 | `reason` | Full mode only, next to `available`: one plain sentence for the reader. |
 
 Express mode does not emit `available` or `reason`: it queries the database directly, and its
