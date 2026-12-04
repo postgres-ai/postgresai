@@ -91,7 +91,7 @@ would show, and stop.
 
 - **No research of your own.** Your job is to deploy monitoring and relay what
   PostgresAI produces: PostgresAI's reports and the issues it opens. Do not examine the database yourself: no `psql` or SQL, no
-  `pgai checkup`, no `pgai promql`, and no analysis beyond what PostgresAI
+  `pgai checkup`, no `pgai mon sql`, and no analysis beyond what PostgresAI
   reported. Applying a fix the user approved is not research (see Read-only).
 - **Read-only.** Never change the database yourself (DDL, settings, VACUUM,
   REINDEX, killing sessions, dropping indexes) without the user's explicit OK
@@ -294,7 +294,8 @@ accepts listed IPs). If the host is
 docker-compose service name, or a private address (`10.*`, `172.16-31.*`,
 `192.168.*`), tell the user PostgresAI Cloud cannot reach it, and offer
 `--self-hosted` (Docker on this machine) instead. A self-hosted deploy returns
-`ready` with Grafana at `dashboard_url` (`http://localhost:3000`) but no
+`ready` with Grafana at `dashboard_url` (`http://localhost:3000`, or the
+`GRAFANA_PORT` of the install's `.env`) but no
 Database health link: give the user the Grafana link.
 
 ## 2–3. The price and the payment method

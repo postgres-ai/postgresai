@@ -27,16 +27,23 @@ type GrafanaDatasourceConfig = {
 };
 
 type DockerComposeConfig = {
-  services?: Record<string, { restart?: unknown }>;
+  services?: Record<
+    string,
+    { restart?: unknown; environment?: Record<string, string> | string[] }
+  >;
 };
 
 // These UIDs are referenced by provisioned Grafana dashboards.
 // Changing them without updating dashboard JSON silently breaks panels.
-const expectedGrafanaDatasourceUids = new Map([
-  ["PGWatch-PostgreSQL", "P031DD592934B2F1F"],
-  ["PGWatch-Prometheus", "P7A0D6631BB10B34F"],
-  ["Infinity", "aerffb0z8rjlsc"],
-]);
+const expectedGrafanaDatasourceUids = new Map([["pgai-mon", "pgai-mon"]]);
+
+// Datasources the old pgwatch + VictoriaMetrics stack provisioned
+// (old/config/grafana/provisioning/datasources/datasources.yml). pgai-mon.yml
+// deletes them so an in-place upgrade does not keep dead datasources.
+const oldStackDatasourcesPath = resolve(
+  import.meta.dir,
+  "../../old/config/grafana/provisioning/datasources/datasources.yml"
+);
 
 /**
  * Normalizes raw Grafana datasource orgId values to a positive integer.
@@ -67,18 +74,14 @@ const datasourceKey = (name: unknown, orgId: unknown) =>
   `${name}:${normalizeGrafanaOrgId(orgId)}`;
 
 const configDir = resolve(import.meta.dir, "../../config");
-const metricsPath = resolve(configDir, "pgwatch-prometheus/metrics.yml");
-const datasourcePath = resolve(
+const metricsPath = resolve(import.meta.dir, "../../mon/metrics.yml");
+const pgaiMonDatasourcePath = resolve(
   configDir,
-  "grafana/provisioning/datasources/datasources.yml"
+  "grafana/provisioning/datasources/pgai-mon.yml"
 );
 const composePath = resolve(import.meta.dir, "../../docker-compose.yml");
 const envExamplePath = resolve(import.meta.dir, "../../.env.example");
-const dashboardDir = resolve(configDir, "grafana/dashboards");
-const dashboardGeneratedMetricRefs = new Set([
-  // Exported by monitoring_flask_backend/app.py and joined into query dashboards.
-  "query_info",
-]);
+const dashboardDir = resolve(import.meta.dir, "../../mon/grafana/dashboards");
 const pgwatchMetricRefPattern = /\bpgwatch_([a-zA-Z_:][a-zA-Z0-9_:]*)\b/g;
 
 const loadPgwatchConfig = () =>
@@ -179,9 +182,9 @@ describe("Config consistency", () => {
     }
   });
 
-  test("datasources.yml delete entries match stable non-editable datasources", () => {
+  test("pgai-mon.yml deletes its own stable non-editable datasources and the old stack's", () => {
     const datasourceConfig = parseGrafanaDatasourceConfig(
-      readFileSync(datasourcePath, "utf8")
+      readFileSync(pgaiMonDatasourcePath, "utf8")
     );
     const deleteDatasources = datasourceConfig.deleteDatasources ?? [];
     const datasources = datasourceConfig.datasources ?? [];
@@ -197,11 +200,26 @@ describe("Config consistency", () => {
       ])
     );
 
-    expect(deleteDatasources.length).toBeGreaterThan(0);
-    expect(deleteDatasources.length).toBe(datasources.length);
+    const retiredKeys = new Set(
+      (
+        parseGrafanaDatasourceConfig(readFileSync(oldStackDatasourcesPath, "utf8"))
+          .datasources ?? []
+      ).map((datasource) => datasourceKey(datasource.name, datasource.orgId))
+    );
+
+    expect(retiredKeys.size).toBeGreaterThan(0);
     expect(datasourceByNameAndOrg.size).toBe(datasources.length);
+    // Every old-stack datasource is deleted on upgrade, and no name is both.
+    for (const key of retiredKeys) {
+      expect(deletedKeys.has(key)).toBe(true);
+      expect(datasourceByNameAndOrg.has(key)).toBe(false);
+    }
+    expect(deleteDatasources.length).toBe(datasources.length + retiredKeys.size);
 
     for (const deletedDatasource of deleteDatasources) {
+      if (retiredKeys.has(datasourceKey(deletedDatasource.name, deletedDatasource.orgId))) {
+        continue;
+      }
       const datasource = datasourceByNameAndOrg.get(
         datasourceKey(deletedDatasource.name, deletedDatasource.orgId)
       );
@@ -227,61 +245,81 @@ describe("Config consistency", () => {
     }
   });
 
-  test("Grafana Postgres datasource pins connection database in jsonData", () => {
-    // The Postgres datasource plugin's SQL query editor reads the connection
-    // database from jsonData.database (its move of `database` into jsonData
-    // predates Grafana 10 and is specific to that plugin, not Grafana broadly).
-    // Without it every panel on this datasource fails client-side with "no
-    // default database configured" (postgresai#314, F-1). The top-level
-    // `database` key is retained for the backend/backward-compat.
-    const datasourceConfig = parseGrafanaDatasourceConfig(
-      readFileSync(datasourcePath, "utf8")
+  test("dashboards use only provisioned datasource uids", () => {
+    const dashboardFiles = readdirSync(dashboardDir).filter((file) =>
+      file.endsWith(".json")
     );
-    const postgresDatasource = (datasourceConfig.datasources ?? []).find(
-      (datasource) => datasource.name === "PGWatch-PostgreSQL"
-    );
-    expect(postgresDatasource).toBeDefined();
-    expect(postgresDatasource?.jsonData?.database).toBe("measurements");
-    // Keep the top-level key in sync for the backend/older Grafana API readers.
-    expect(postgresDatasource?.database).toBe("measurements");
+    const unknownUids = new Set<string>();
+    expect(dashboardFiles.length).toBeGreaterThan(0);
+
+    for (const dashboardFile of dashboardFiles) {
+      const visit = (node: unknown) => {
+        if (Array.isArray(node)) {
+          node.forEach(visit);
+          return;
+        }
+        if (!node || typeof node !== "object") return;
+        const record = node as Record<string, unknown>;
+        const datasource = record.datasource as { uid?: unknown } | undefined;
+        if (datasource && typeof datasource === "object" && typeof datasource.uid === "string") {
+          const uid = datasource.uid;
+          // Grafana's built-in annotation datasource and template variables are not provisioned.
+          if (uid !== "-- Grafana --" && !uid.startsWith("$") &&
+              ![...expectedGrafanaDatasourceUids.values()].includes(uid)) {
+            unknownUids.add(`${dashboardFile}: ${uid}`);
+          }
+        }
+        Object.values(record).forEach(visit);
+      };
+      visit(JSON.parse(readFileSync(resolve(dashboardDir, dashboardFile), "utf8")));
+    }
+
+    expect([...unknownUids].sort()).toEqual([]);
   });
 
-  test("Grafana Prometheus datasource requires VM auth environment", () => {
+  test("Grafana pgai-mon datasource sends the bearer token from PGAI_MON_TOKEN", () => {
     const datasourceConfig = parseGrafanaDatasourceConfig(
-      readFileSync(datasourcePath, "utf8")
+      readFileSync(pgaiMonDatasourcePath, "utf8")
     );
-    const composeYml = readFileSync(composePath, "utf8");
-    const prometheusDatasource = datasourceConfig.datasources?.find(
-      (datasource) => datasource.name === "PGWatch-Prometheus"
+    const composeConfig = Bun.YAML.parse(
+      readFileSync(composePath, "utf8")
+    ) as DockerComposeConfig;
+    const pgaiMonDatasource = datasourceConfig.datasources?.find(
+      (datasource) => datasource.name === "pgai-mon"
     ) as
-      | {
-          basicAuth?: unknown;
-          basicAuthUser?: unknown;
-          secureJsonData?: { basicAuthPassword?: unknown };
-        }
+      | (GrafanaDatasource & { type?: unknown; secureJsonData?: { bearerToken?: unknown } })
       | undefined;
 
-    expect(prometheusDatasource?.basicAuth).toBe(true);
-    expect(prometheusDatasource?.basicAuthUser).toBe("${VM_AUTH_USERNAME}");
-    expect(prometheusDatasource?.secureJsonData?.basicAuthPassword).toBe(
-      "${VM_AUTH_PASSWORD}"
-    );
-    expect(composeYml).toContain(
-      "VM_AUTH_USERNAME: ${VM_AUTH_USERNAME:?VM_AUTH_USERNAME is required for Grafana datasource provisioning}"
-    );
-    expect(composeYml).toContain(
-      "VM_AUTH_PASSWORD: ${VM_AUTH_PASSWORD:?VM_AUTH_PASSWORD is required for Grafana datasource provisioning}"
-    );
+    expect(pgaiMonDatasource?.type).toBe("yesoreyeram-infinity-datasource");
+    expect(pgaiMonDatasource?.jsonData?.auth_method).toBe("bearerToken");
+    // Infinity sends the token only to these hosts.
+    expect(pgaiMonDatasource?.jsonData?.allowedHosts).toEqual(["http://pgai-mon:8765"]);
+    expect(pgaiMonDatasource?.secureJsonData?.bearerToken).toBe("${PGAI_MON_TOKEN}");
+
+    // pgai-mon gets the full token and compose refuses to start without it.
+    // The readers (Grafana, the reporter, instance-jobs) get the read-only
+    // token, which cannot write, and the full one only when no read-only token
+    // is set.
+    const tokenOf = (service: string) => {
+      const env = composeConfig.services?.[service]?.environment;
+      return Array.isArray(env)
+        ? env.find((entry) => entry.startsWith("PGAI_MON_TOKEN="))?.slice("PGAI_MON_TOKEN=".length)
+        : env?.PGAI_MON_TOKEN;
+    };
+    expect(tokenOf("pgai-mon")).toMatch(/^\$\{PGAI_MON_TOKEN:\?.+\}$/);
+    for (const service of ["grafana", "postgres-reports", "instance-jobs"]) {
+      expect(tokenOf(service), service).toMatch(/^\$\{PGAI_MON_READ_TOKEN:-\$\{PGAI_MON_TOKEN:\?.+\}\}$/);
+    }
   });
 
   test(".env.example documents direct Docker Compose credentials", () => {
     const envExample = readFileSync(envExamplePath, "utf8");
 
-    expect(envExample).toContain("REPLICATOR_PASSWORD=");
-    expect(envExample).toContain("VM_AUTH_USERNAME=vmauth");
-    expect(envExample).toContain("VM_AUTH_PASSWORD=");
+    expect(envExample).toMatch(/^REPLICATOR_PASSWORD=$/m);
+    expect(envExample).toMatch(/^PGAI_MON_TOKEN=$/m);
     expect(envExample).toContain("openssl rand -hex 32");
-    expect(envExample).toContain("openssl rand -base64 18");
+    // The old stack's VictoriaMetrics credentials are gone.
+    expect(envExample).not.toContain("VM_AUTH_");
   });
 
   test("long-running Docker Compose services survive host reboot", () => {
@@ -291,10 +329,12 @@ describe("Config consistency", () => {
     const services = composeConfig.services ?? {};
 
     // All services should survive host reboot unless they are one-shot setup jobs.
-    const oneShotServices = new Set(["config-init", "sources-generator"]);
+    const oneShotServices = new Set(["config-init"]);
     const serviceEntries = Object.entries(services);
 
-    expect(serviceEntries.length).toBeGreaterThan(0);
+    for (const serviceName of ["pgai-mon", "grafana", "postgres-reports", "instance-jobs"]) {
+      expect(services[serviceName], serviceName).toBeDefined();
+    }
 
     for (const serviceName of oneShotServices) {
       expect(services[serviceName]).toBeDefined();
@@ -306,7 +346,7 @@ describe("Config consistency", () => {
         continue;
       }
 
-      expect(serviceConfig.restart).toBe("unless-stopped");
+      expect(serviceConfig.restart, serviceName).toBe("unless-stopped");
     }
   });
 
@@ -356,10 +396,6 @@ describe("Config consistency", () => {
         for (const match of queryString.matchAll(pgwatchMetricRefPattern)) {
           observedDashboardMetricRefs += 1;
           const metricRef = match[1];
-          if (dashboardGeneratedMetricRefs.has(metricRef)) {
-            continue;
-          }
-
           if (!resolveMetricReference(metricRef, metricNamesByLength)) {
             unknownDashboardMetrics.add(`${dashboardFile}: pgwatch_${metricRef}`);
           }

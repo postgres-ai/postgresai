@@ -213,8 +213,8 @@ works (it can list Postgres services and read `/prometheus`, and cannot change a
 The CLI does not need an Admin key.
 
 The key secret is stored in plaintext in `host-metrics/clickhouse-<name>.secret` in the monitoring
-project directory (file 0600, directory 0700), because VictoriaMetrics reads it from a file for basic
-auth. It is never printed or logged. `mon targets remove <name>` deletes it. To rotate the key, re-run
+project directory (file 0600, directory 0700), because pgai-mon's scraper reads it from a file
+(`password_file`) for basic auth. It is never printed or logged. `mon targets remove <name>` deletes it. To rotate the key, re-run
 `mon targets add` with the new key.
 
 ### Verify and password reset
@@ -320,8 +320,8 @@ object a line, each with `event`. Besides the steps, any other text is
 argument or a bad option; an unknown option is named without its value), a warning (`warn`: a line
 with `Warning:`, also after a `[F001] ` prefix), the `--debug` request log (`debug`), and with
 `--self-hosted` each line of `mon local-install`
-(`"source":"mon local-install"`; `info` from its stdout, `error` from its stderr; the Grafana and
-VictoriaMetrics logins it prints at its end are masked: `pgai mon show-grafana-credentials` shows them).
+(`"source":"mon local-install"`; `info` from its stdout, `error` from its stderr; the logins it
+prints at its end are masked: `pgai mon show-grafana-credentials` shows them).
 
 `pgai init` is the same for a person at a terminal: it signs in, asks for the database URL (and,
 for ClickHouse, the API key; neither is shown as typed), then runs `pgai mon deploy`. Without a
@@ -577,7 +577,7 @@ postgresai mon local-install -y                               # Auto-accept all 
 # Service management
 postgresai mon start                  # Start monitoring services
 postgresai mon stop                   # Stop monitoring services
-postgresai mon restart [service]      # Restart all or specific monitoring service
+postgresai mon restart [service]      # Restart all services, or re-create one (applies new settings)
 postgresai mon status                 # Show monitoring services status
 postgresai mon health [--wait <sec>]  # Check monitoring services health
 ```
@@ -591,12 +591,60 @@ postgresai mon health [--wait <sec>]  # Check monitoring services health
 
 When `--instance-id <uuid>` (or `PGAI_INSTANCE_ID`) is set, `local-install` forwards the id to the platform, which **adopts** the already-provisioned monitoring instance instead of self-registering a duplicate under an auto-created `postgres-ai-monitoring` project. The CLI then persists the adopted instance's real project to `.pgwatch-config`, so checkup reports upload alongside the rest of that instance's health data. Adoption is awaited (with one automatic retry); if it fails, the CLI warns and reports fall back to the default project until you re-run `local-install`. Without the flag, the legacy self-registration path is byte-for-byte unchanged.
 
-`local-install` writes `.env` in the monitoring directory. It preserves existing `REPLICATOR_PASSWORD`, `VM_AUTH_*` and the VictoriaMetrics admin-endpoint keys (`VM_DELETE_AUTH_KEY`, `VM_SNAPSHOT_AUTH_KEY`, `VM_FORCE_MERGE_AUTH_KEY`, `VM_PPROF_AUTH_KEY`, added in 0.17) or generates new random ones when missing. The admin keys live on the `sink-prometheus` command line, so `mon update` and `mon update-config` also recreate that container to apply them; `mon restart` (`docker compose restart`) does not; `VM_AUTH_USERNAME` defaults to `vmauth` when absent. The replication password is used by the demo PostgreSQL standby replication user, and the VM auth credentials are required before Docker Compose can provision Grafana datasources. If you run `docker compose` directly or maintain `.env` yourself, set both VM auth values before upgrading. For rotation, run `VM_AUTH_PASSWORD="$(openssl rand -base64 18)" ./scripts/rotate-vm-auth.sh` from the monitoring directory so `.env`, `sink-prometheus`, and `grafana` update together.
+`local-install` writes `.env` in the monitoring directory. It preserves existing `REPLICATOR_PASSWORD`, `PGAI_MON_TOKEN` (the bearer token pgai-mon requires) and `PGAI_MON_READ_TOKEN` (the read-only token Grafana, the reporter and instance-jobs send) or generates new random ones when missing, and drops the old stack's `VM_AUTH_*` and `VM_*_AUTH_KEY` keys, which nothing reads any more (`mon update` leaves them in place). The replication password is used by the demo PostgreSQL standby replication user. If you run `docker compose` directly or maintain `.env` yourself, run `postgresai mon update-config` once to add `PGAI_MON_TOKEN`.
+
+##### Project name and ports
+
+Compose names the containers after the project: `<project>-<service>-1`. The project is
+`COMPOSE_PROJECT_NAME` in `.env`, or else the name of the monitoring directory. Every `mon`
+command finds the containers through that project, so another stack on the same host is
+never touched. Grafana's host port is `GRAFANA_PORT` (3000) and pgai-mon's is
+`PGAI_MON_PORT` (8765), both on 127.0.0.1. `local-install` keeps these keys, and the CLI
+reads them for `mon health`, `mon sql --local` and the Grafana URL it prints. To run a second
+stack on one host (for example monitoring v4 beside the old stack), give it its own directory,
+project name and Grafana port; see "Monitoring v4 beside the old stack on one host" in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+##### Metrics store (`PGAI_MON_STORE`)
+
+pgai-mon keeps metric history in the Docker volume `pgai_mon_data` unless
+`PGAI_MON_STORE` is set in the monitoring directory's `.env`:
+
+```bash
+PGAI_MON_STORE=s3://<bucket>/<prefix>
+AWS_REGION=<region>
+```
+
+`local-install` prints where history goes (the store URL, no credentials).
+pgai-mon reads S3 credentials through the AWS SDK's default chain. On EC2
+with an instance role, containers reach the instance metadata service only with
+an IMDS hop limit of 2 (`aws ec2 modify-instance-metadata-options --instance-id <id>
+--http-put-response-hop-limit 2`); with the hardened limit of 1, set
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for
+temporary credentials) in `.env` instead, which compose passes to pgai-mon.
+Without either, pgai-mon cannot reach the bucket and the install fails with
+pgai-mon unhealthy.
+
+##### Retention (`PGAI_MON_RETENTION_DAYS`)
+
+pgai-mon keeps 14 days of metrics and 30 days of query texts, as the previous
+stack did. Change it in the monitoring directory's `.env` (`0` keeps everything):
+
+```bash
+PGAI_MON_RETENTION_DAYS=60
+PGAI_MON_TEXTS_RETENTION_DAYS=90
+```
+
+Files older than that are deleted from the store, in the bucket too. Monthly
+rollup files are deleted once their whole month is older, so coarse (1 h and
+1 d) history can outlive the setting by up to a month. An install upgraded from
+the previous stack keeps its `VM_RETENTION_PERIOD` and `QUERYID_RETENTION_HOURS`
+(rounded up to days) until the variables above are set.
 
 #### Monitoring target databases (`mon targets` subgroup)
 ```bash
 postgresai mon targets list                       # List databases to monitor
-postgresai mon targets add <conn-string> <name>   # Add database to monitor
+postgresai mon targets add <conn-string> <name> [--cluster <name>] # Default cluster: default
 # Same, URL kept out of argv and out of the sudo log (read from stdin, not exported),
 # unless sudoers enables I/O logging (log_input), which records stdin:
 printf '%s\n' "$URL" | sudo sh -c 'IFS= read -r PGAI_DB_URL; export PGAI_DB_URL; exec postgresai mon targets add <name>'
@@ -606,45 +654,162 @@ postgresai mon targets remove <name>              # Remove monitoring target
 postgresai mon targets test <name>                # Test target connectivity
 ```
 
+The first report after startup ends its window at run time; later reports end at the previous full hour.
+Failed attempts keep the current-time window until a report succeeds.
+Targets in one replication cluster should share `--cluster`; use different names for unrelated servers.
+Adding a new target to a cluster that already has targets prints a note naming up to three of them.
+For existing targets, edit `custom_tags.cluster` in `instances.yml`. An add with a different cluster
+is refused; an add without `--cluster` preserves an existing target's cluster.
+When a label contains several confirmed primaries, monitoring v4 generates a separate report for each.
+Standbys join the primary with the same PostgreSQL system identifier (`sys_id`), if exactly one matches.
+Unassignable standbys and nodes with unknown roles stay with the first primary by node name; a warning names them.
+Split units use `<cluster>/<primary node>` in per-query `cluster_id`, with URL-encoded file prefixes
+(for example, `default%2Fnode-01_A002.json`), and each gets a separate platform report.
+Ordinary cluster prefixes stay unchanged. If a split prefix collides, it gets a deterministic
+numeric suffix (`_2`, `_3`, ...), shared by its report files, query files, and upload filenames.
+A label with one primary keeps its existing names and node grouping. With no confirmed primary,
+the first unknown-role node fills the primary slot and the rest are listed as standbys.
+
+An empty check result includes `available` and `reason`. Without source rows, it says what could be
+missing rather than claiming there are no issues. Index checks say `available: true` with "nothing
+found" only when their source returned rows for every covered database and all were excluded as
+system indexes. A failed, missing, or empty source result for any database keeps it unavailable.
+
 #### Configuration and maintenance
 ```bash
 postgresai mon config                         # Show monitoring configuration
 postgresai mon update-config                  # Apply configuration changes
 postgresai mon update                         # Update monitoring stack
-postgresai mon reset [service]                # Reset service data
-postgresai mon clean                          # Cleanup artifacts
+postgresai mon reset [service]                # Remove all data, or re-create one service (its named volumes are kept)
+postgresai mon clean                          # Remove this install's containers and data
 postgresai mon check                          # System readiness check
 postgresai mon shell <service>                # Open shell to monitoring service
 ```
 
-### PromQL queries (`promql`)
+`mon clean` removes this project's containers, volumes and unused networks. Use
+`--keep-volumes` to keep its data. Of images, only dangling ones are removed. With either default
+project name (`monitoring` or `postgres_ai_configs`), it also removes listed historical
+volumes from both names. With a custom `COMPOSE_PROJECT_NAME`, it keeps all those
+historical volumes and prints a `docker volume rm` command for deliberate removal.
+Use a custom project name and different `GRAFANA_PORT` / `PGAI_MON_PORT` values in `.env`
+when running beside another install.
 
-Ask a monitoring instance a PromQL question through the platform. The platform
-never connects to the instance: it queues the query as a job, the instance picks
-it up on its next poll, runs it against its own metric store, and posts the
-answer back.
+### SQL queries (`mon sql`)
+
+Ask a monitoring instance a read-only SQL question about its own metric store
+(pgai-mon) through the platform. The platform never connects to the instance: it
+queues the query as a job, the instance picks it up on its next poll, runs it
+against its own store, and posts the answer back.
 
 ```bash
-# instant query
-pgai promql 'up' --instance <instance-uuid>
+pgai mon sql "select metric, count(*) from series group by 1 order by 2 desc limit 10" \
+  --instance <instance-uuid>
 
-# range query
-pgai promql 'sum(rate(pgwatch_db_stats_xact_commit[5m]))' \
-  --instance <instance-uuid> \
-  --range --start 2026-09-21T00:00:00Z --end 2026-09-21T01:00:00Z --step 60
+# by project id, alias or name instead of the instance id; one metric's last hour
+pgai mon sql "select ts, labels['dbname'] as dbname, value
+  from pgai_samples('pgwatch_db_size_size_b', [], epoch_ms(now() - interval 1 hour), epoch_ms(now()))
+  order by ts desc limit 20" --project my-db
 
 # on the box itself, --instance is read from .pgwatch-config
-pgai promql 'up'
+pgai mon sql "select 1"
+
+# on the box itself, straight to pgai-mon (127.0.0.1:8765 or PGAI_MON_PORT, token from .env):
+# no API key, no platform, no instance-jobs needed
+pgai mon sql --local "select metric, count(*) from series group by 1 order by 2 desc limit 10"
 ```
 
-`--at <time>` evaluates an instant query at a given moment (ignored with
-`--range`). `--json` prints every point instead of the first and last per series.
-The wait is sized from the instance's poll pacing; `--timeout` overrides it. A
-result too large for the byte budget is trimmed and flagged `truncated`.
+The views (`series`, `query_texts`, ...) are defined in
+`mon/schema/views.sql`; `GET /schema` on pgai-mon lists them. Read raw samples
+with `pgai_samples(metric, matchers, start_ms, end_ms)` (columns `series_id`,
+`labels`, `ts`, `value`, `stale`): it works on every store, while the `samples`
+and `metrics` views raise an error on an S3 store. `--json` prints
+the raw result payload. The wait is sized from the instance's
+poll pacing; `--timeout` overrides it. A query error is printed as the instance
+reported it and the command exits 1.
 
-Requires platform-all !809
-(https://gitlab.com/postgres-ai/platform-all/-/merge_requests/809); until it is
-deployed the command returns a PGRST202 404.
+When writing queries:
+
+- `pgai_samples` returns `ts` as a timestamp; the `prom_*` functions return `t` in Unix
+  milliseconds (`to_timestamp(t / 1000)`). The time arguments of both are milliseconds and
+  take an expression such as `epoch_ms(now() - interval 1 hour)`, not a subquery.
+- A series that ended (a dropped index, a closed session) ends with a staleness marker: a
+  row with `stale = true` and `value = NaN`. Filter raw samples with `WHERE NOT stale`
+  before aggregating: `max()` and `avg()` over a NaN return NaN, and `NaN > 0` is true.
+- `queryid` is BIGINT in `query_texts` and text in a series' labels, so a join needs a cast
+  (`labels['queryid'] = queryid::varchar`). Wait-event series carry it as `query_id`.
+- In the labels, `dbname` is the monitored source (the node) and `datname` the database.
+  The collector also supplies `real_dbname`; redundant-index metrics use this database label.
+- `information_schema.columns` lists the views and their columns; `metric_dict` lists the
+  metrics.
+- `objects` is a snapshot of definitions every `collector.objects_interval_s` (600 s by
+  default): `valid_from` and `valid_to` are snapshot times, and an object that existed for
+  less than that may be missing.
+- `logs`, `plans` and `plan_events` are empty unless Postgres logs are collected.
+
+`--local` and the platform path print the result as a text table with the row count under
+it; `--json` prints the result as JSON (`columns`, `rows`, `truncated`, ...). There is no
+other output format.
+
+Limits, set in pgai-mon's config (defaults shown):
+
+| Limit | Default | What happens |
+|---|---|---|
+| Query time (`http.timeout_ms`) | 15 s | The query fails with `timeout`. |
+| Rows (`http.max_rows`) | 100,000 | The result is cut and marked truncated. |
+| Bytes (`http.max_bytes`) | 16 MiB | The result is cut and marked truncated. |
+
+A truncated result has `"truncated": true` in the JSON, and the table output ends with a
+`TRUNCATED` line. Through the platform the result is also cut to the job channel's size
+budget, which is smaller. Add `LIMIT` or narrow the time range.
+
+pgai-mon refuses:
+
+- anything but one `SELECT` (or `WITH ... SELECT`): no DDL, no writes, no `SET`, no second
+  statement (`not_read_only`);
+- table functions outside its allowlist, such as `read_csv`, `read_text`, `glob` and `query`
+  (`forbidden`). Functions named `prom_*` and `pgai_*`, `range`, `generate_series`, `unnest`,
+  `read_parquet` (inside the store only), `parquet_*`, `json_each`, `json_tree` and the
+  `duckdb_*` catalog functions are allowed.
+
+With `--local` a refused query is printed as `Query refused (HTTP 403)` with the reason.
+
+#### PromQL to SQL
+
+Conventions of the `prom_*` functions:
+
+- Times (`start`, `end`, `step`, `window`) are Unix milliseconds. `epoch_ms(now())` gives the
+  current time. Below, `S` and `E` stand for the start and end of the range.
+- Matchers are a list of `[label, operator, value]` triples; operators are `=`, `!=`, `=~`,
+  `!~`. `[]` selects every series of the metric. Regular expressions are anchored, as in
+  PromQL.
+- The result columns are `series_id`, `labels` (a map: `labels['datname']`), `t` (the step
+  time, ms) and `value`. `prom_agg` returns `labels`, `t`, `value`.
+- An instant query at time `T` is a range query with `start = end = T` and `step = 300000`.
+
+| PromQL | SQL |
+|---|---|
+| `m{cluster="c"}` at time T | `SELECT labels, value FROM prom_last('m', [['cluster','=','c']], T, T, 300000)` |
+| `m` as a range query, step 1m | `SELECT labels, t, value FROM prom_last('m', [], S, E, 60000)` |
+| `m{datname=~"a\|b", mode!="idle"}` | matchers `[['datname','=~','a\|b'], ['mode','!=','idle']]` |
+| `rate(m[5m])`, step 1m | `SELECT labels, t, value FROM prom_rate('m', [], S, E, 60000, 300000)` |
+| `irate(m[5m])`, `increase(m[1h])`, `delta(m[1h])` | `prom_irate`, `prom_increase`, `prom_delta`, same arguments as `prom_rate` |
+| `max_over_time(m[1h])` | `SELECT labels, t, value FROM prom_max_over_time('m', [], S, E, 60000, 3600000)` |
+| `avg_`, `min_`, `sum_`, `count_`, `stddev_`, `last_`, `first_over_time` | `prom_avg_over_time`, ... same arguments |
+| `quantile_over_time(0.95, m[1h])` | `SELECT labels, t, value FROM prom_quantile_over_time(0.95, 'm', [], S, E, 60000, 3600000)` |
+| `sum by (datname) (rate(m[5m]))` | `SELECT labels['datname'] AS datname, t, value FROM prom_agg('sum', 'rate', 'm', [], S, E, 60000, 300000, p_by := ['datname'])` |
+| `avg`, `min`, `max`, `count by (...)` | `prom_agg` with `'avg'`, `'min'`, `'max'`, `'count'` |
+| `topk(10, rate(m[5m]))` | `SELECT labels, t, value FROM prom_topk(10, 'rate', 'm', [], S, E, 60000, 300000)` |
+| `bottomk(10, ...)` | `prom_topk(..., p_bottom := true)` |
+| last value of every series now | `SELECT labels, value FROM prom_last('m', [], epoch_ms(now()), epoch_ms(now()), 300000)` |
+| raw samples (no PromQL equivalent) | `SELECT ts, labels, value FROM pgai_samples('m', [], S, E) ORDER BY ts` |
+| label values: `label_values(m, datname)` | `SELECT DISTINCT labels['datname'] FROM series WHERE metric = 'm'` |
+| metric names with type and interval | `SELECT metric, type, interval_s FROM metric_dict` |
+| `histogram_quantile(...)` | Not available. |
+
+A window of `0` means no `[d]` was given. Expressions over several series (a ratio of two
+rates, for example) are written as an SQL join of two calls on `labels` and `t`.
+
+`pgai promql` was removed with VictoriaMetrics; it exits 1 and points here.
 
 ### MCP server (`mcp` group)
 
@@ -820,7 +985,7 @@ postgresai issues view <issueId> > issue.json
 
 #### Grafana management
 ```bash
-postgresai mon generate-grafana-password      # Generate new Grafana password
+postgresai mon generate-grafana-password      # New Grafana password; a running Grafana gets it at once
 postgresai mon show-grafana-credentials       # Show Grafana credentials
 ```
 
@@ -955,6 +1120,21 @@ Notes:
 Embed Express checkup in your application using the CLI's JSON output.
 Use the versioned report schemas to parse findings and render results locally.
 See [Embedding PostgresAI checkup](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/embedding-checkup.md) for the full integration guide.
+
+### Node result fields
+
+`results` maps each node name to a node result:
+
+| Field | Meaning |
+|-------|---------|
+| `data` | The check's findings, usually keyed by database. `{}` when there are none. |
+| `postgres_version` | `{ version, server_version_num, server_major_ver, server_minor_ver }` (most checks). |
+| `available` | Full mode only, and only when `data` is empty (contract 1.3.0). `false`: the report cannot say — not collected yet, the query failed, or a metric that records only findings has none. `true`: the check's metric returned rows for every covered database on the node and none was a finding. |
+| `reason` | Full mode only, next to `available`: one plain sentence for the reader. |
+
+Express mode does not emit `available` or `reason`: it queries the database directly, and its
+H00x/F00x results list each database with empty lists when nothing is found. I001 on PostgreSQL < 16
+also has `data.available: false` (no `pg_stat_io`); that field describes the data, not the node.
 
 ## Development
 

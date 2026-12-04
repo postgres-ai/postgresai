@@ -100,11 +100,19 @@ def timing_on(settings: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
-def scrape_targets(result: Dict[str, Any], cluster: Optional[str] = None
-                   ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+def scrape_targets(result: Dict[str, Any], cluster: Optional[str] = None,
+                   other_instances: Sequence[str] = ()) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
     """The monitoring stack's scrape targets with `up` (1 = scraped, 0 = not), sorted by job and
-    instance, from an instant `up` reply; a target labelled with another `cluster` is left out.
-    `up` of the pgwatch job means its exporter was scraped, not that the database was reached.
+    instance, from an instant `up` reply; a target labelled with another `cluster`, or whose
+    instance is in `other_instances`, is left out.
+
+    With VictoriaMetrics, `up` of the pgwatch job means its exporter was scraped, not that the
+    database was reached. pgai-mon (monitoring v4) writes one `up{job="pgwatch-prometheus",
+    instance=<source name>}` per source (by default: a source with `scrape_labels` keeps its own),
+    with no cluster label: 1 when the source's collector query last succeeded within 1.5 of its
+    intervals, so it does say the database was reached; the caller passes the sources of other
+    clusters as `other_instances`, by name, so a source of another cluster with its own
+    `scrape_labels` instance is not left out (the CLI writes none).
     (targets, None) or (None, reason)."""
     if not isinstance(result, dict) or result.get("status") != "success":
         return None, "the monitoring query failed"
@@ -112,6 +120,8 @@ def scrape_targets(result: Dict[str, Any], cluster: Optional[str] = None
     for item in (result.get("data") or {}).get("result") or []:
         metric = item.get("metric") or {}
         if cluster is not None and metric.get("cluster") not in (None, "", cluster):
+            continue
+        if str(metric.get("instance") or "") in other_instances:
             continue
         try:
             up = int(float((item.get("value") or [None, None])[1]))

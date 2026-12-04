@@ -126,7 +126,7 @@ def _generator(monkeypatch: pytest.MonkeyPatch, fake: FakeMonitoring) -> Postgre
 
     monkeypatch.setattr(gen, "_get_hourly_topk_pgss_data", hourly)
     monkeypatch.setattr(gen, "_get_hourly_topk_pgss_data_sum2", hourly)
-    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", lambda limit=655360, db_names=None: TEXTS)
+    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", lambda limit=655360, db_names=None, cluster=None, node_name=None: TEXTS)
     monkeypatch.setattr(gen, "query_instant", fake.query_instant)
     monkeypatch.setattr(gen, "query_range", fake.query_range)
     monkeypatch.setattr("reporter.postgres_reports.read_sources", lambda path: [])
@@ -519,6 +519,118 @@ def test_a_database_with_no_ranked_statement_has_no_hourly_calls_error(monkeypat
     monkeypatch.setattr(gen, "_get_hourly_topk_pgss_data", lambda *a, **k: ({}, [5.0, 5.0, 5.0], TIMELINE))
     s = _report(gen, "K007")["results"]["node-1"]["data"]["app"]
     assert s["top_queries"] == [] and "hourly_calls_error" not in s["summary"]
+
+
+@pytest.mark.unit
+def test_queries_at_the_window_end_reach_pgai_mon_without_the_at_modifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pgai-mon's PromQL subset has no `@`: the queries main writes with `@ <window end>` (K005's
+    table ranking, K006-K008's settings, database size and stats reset, the scrape targets) are
+    evaluated at that time instead, and VictoriaMetrics still gets them with `@`."""
+    gen = PostgresReportGenerator(prometheus_url="http://prom.test", postgres_sink_url="", mon_url="http://mon.test")
+    gen._window_end_s = 7200
+    seen = []
+
+    def mon_instant(query, at=None):
+        seen.append((query, at))
+        return {"status": "success", "data": {"result": []}}
+
+    monkeypatch.setattr(gen.mon, "query_instant", mon_instant)
+    monkeypatch.setattr(gen, "query_instant", lambda q: pytest.fail(f"not through pgai-mon at a time: {q}"))
+    monkeypatch.setattr(gen, "query_range", lambda *a, **k: [])
+    gen._k005_tables("local", "n1", [3600, 7200], None, None, {})
+    gen._kblocks_settings("local", "n1", [3600, 7200])
+    gen._kblocks_database("local", "n1", "app", [3600, 7200])
+    gen._attach_scrape_targets({}, "local")
+    assert seen and all("@" not in q and at == 7200 for q, at in seen), seen
+    assert any(q.startswith("topk(") for q, _ in seen) and ("up", 7200) in seen
+
+    gen.mon = None
+    vm = []
+    monkeypatch.setattr(gen, "query_instant", lambda q: vm.append(q) or {"status": "success", "data": {"result": []}})
+    gen._k005_tables("local", "n1", [3600, 7200], None, None, {})
+    gen._kblocks_settings("local", "n1", [3600, 7200])
+    gen._attach_scrape_targets({}, "other")
+    assert "[7200s] @ 7200)) > 0)" in vm[0]
+    assert vm[1].count(") @ 7200") == 2 and vm[-1] == "up @ 7200"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("check_id", ["K006", "K007", "K008"])
+def test_rows_take_the_texts_of_their_own_node(monkeypatch, check_id) -> None:
+    """v4 reads statement texts per cluster and node (#406). generate_all_reports runs K003 for every
+    node of a unit before K004-K008, so these reports must ask for their own node's texts, not the
+    last node K003 read (a primary's statements have no text under its standby)."""
+    gen = _generator(monkeypatch, FakeMonitoring())
+    asked = []
+
+    def texts(limit=655360, db_names=None, cluster=None, node_name=None):
+        asked.append((cluster, node_name))
+        return TEXTS if node_name == "node-1" else {}
+
+    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", texts)
+    gen._k003_text_scope = ("local", "standby-1")  # what K003 of the unit's last node left before the fix
+    rows = {q["queryid"]: q for q in _report(gen, check_id)["results"]["node-1"]["data"]["app"]["top_queries"]}
+    assert rows["111"]["query_text"].startswith("select * from orders")
+    assert set(asked) == {("local", "node-1")}
+
+
+@pytest.mark.unit
+def test_pgai_mon_scrape_targets_leave_out_the_sources_of_other_clusters(monkeypatch, tmp_path) -> None:
+    """pgai-mon writes one `up{job="pgwatch-prometheus", instance=<source name>}` per source, with no
+    cluster label: the sources file says which sources belong to another cluster (seen on a v4 box,
+    where cluster A's files listed cluster B's source)."""
+    sources = tmp_path / "instances.yml"
+    sources.write_text(
+        "- name: a-primary\n  conn_str: postgresql://a\n  is_enabled: true\n  custom_tags:\n    cluster: a\n    node_name: a1\n"
+        "- name: b-primary\n  conn_str: postgresql://b\n  is_enabled: true\n  custom_tags:\n    cluster: b\n    node_name: b1\n"
+        "- name: untagged\n  conn_str: postgresql://c\n  is_enabled: true\n")
+    gen = PostgresReportGenerator(prometheus_url="http://prom.test", postgres_sink_url="", mon_url="http://mon.test",
+                                  sources_path=str(sources))
+    gen._window_end_s = 7200
+    up = [{"metric": {"__name__": "up", "job": job, "instance": inst}, "value": [7200, v]}
+          for job, inst, v in (("pgwatch-prometheus", "a-primary", "1"), ("pgwatch-prometheus", "b-primary", "1"),
+                               ("pgwatch-prometheus", "untagged", "0"), ("self-node-exporter", "self-node-exporter:9100", "1"))]
+    monkeypatch.setattr(gen.mon, "query_instant",
+                        lambda q, at=None: {"status": "success", "data": {"resultType": "vector", "result": up}})
+    report = gen._attach_scrape_targets({}, "a")
+    assert report["scrape_targets"] == [
+        {"job": "pgwatch-prometheus", "instance": "a-primary", "up": 1},
+        {"job": "self-node-exporter", "instance": "self-node-exporter:9100", "up": 1},  # the stack's own job
+    ]
+    # read_sources puts a source without a cluster tag in "default" (pgai-mon writes no cluster label for it)
+    assert [t["instance"] for t in gen._attach_scrape_targets({}, "default")["scrape_targets"]] == [
+        "untagged", "self-node-exporter:9100"]
+    assert [t["up"] for t in gen._attach_scrape_targets({}, "default")["scrape_targets"]] == [0, 1]
+
+
+@pytest.mark.unit
+def test_a_run_gives_each_node_its_own_statement_texts(monkeypatch) -> None:
+    """The run that broke (REV r1 on !605): generate_all_reports runs K003 for the primary and the
+    standby, then K004-K008. Each node's rows carry that node's texts, not the last node's."""
+    monkeypatch.setattr(PostgresReportGenerator, "_run_window_end", lambda self: END)
+    fake = FakeMonitoring()
+    gen = _generator(monkeypatch, fake)
+    monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: {"primary": "p", "standbys": ["s"]})
+    keep = {"generate_k003_top_queries_report", "generate_k004_temp_bytes_report", "generate_k005_wal_bytes_report",
+            "generate_k006_shared_read_report", "generate_k007_shared_hit_report", "generate_k008_shared_hit_read_report"}
+    for name in dir(gen):
+        if name.startswith("generate_") and name.endswith("_report") and name not in keep:
+            monkeypatch.setattr(gen, name, lambda *a, **k: {"results": {}})
+
+    def texts(limit=655360, db_names=None, cluster=None, node_name=None):
+        return {"app": {q: f"select * from orders /* {node_name} */" for q in ("111", "-222")}}
+
+    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", texts)
+    reports = gen.generate_all_reports("local")
+    checked = {}
+    for cid in ("K003", "K004", "K005", "K006", "K007", "K008"):
+        assert set(reports[cid]["results"]) == {"p", "s"}, cid
+        for node, result in reports[cid]["results"].items():
+            rows = ((result.get("data") or {}).get("app") or {}).get("top_queries") or []
+            for q in rows:  # every row has its text: a missing one is as wrong as another node's
+                assert q["query_text"].endswith(f"/* {node} */"), (cid, node, q.get("query_text"))
+            checked[(cid, node)] = len(rows)
+    assert checked == {(cid, node): 2 for cid in ("K003", "K004", "K005", "K006", "K007", "K008") for node in "ps"}
 
 
 # ── A005 database sizes (platform-all#1306) ───────────────────────────────────────

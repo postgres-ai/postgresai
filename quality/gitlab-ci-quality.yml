@@ -16,36 +16,27 @@
 #   - Duplicate targets within a panel (legend duplicates)
 #   - Default time ranges wider than 1 hour (empty-looking graphs on demo)
 #   - Grafana auto-update / "new version available" banner not disabled
-# The tests live under tests/grafana_dashboards/ and run on every MR.
+# The tests live under tests/grafana_dashboards/ and run on every MR, with
+# mon/grafana/test_compile.py (the SQL dashboards compile.py emitted).
+# test_sql_panels_run.py runs every panel's SQL on pgai-mon (the mon:build
+# binary) over a recorded store; with CI set it fails, not skips, without it.
 quality:grafana-dashboards-lint:
   stage: test
   image: python:3.11-bookworm
+  needs:
+    - job: mon:build
+      artifacts: true
   variables:
     GIT_STRATEGY: fetch
     PIP_DISABLE_PIP_VERSION_CHECK: "1"
     PIP_NO_CACHE_DIR: "1"
+    PGAI_MON_BIN: ${CI_PROJECT_DIR}/bin/pgai-mon
   before_script:
     - pip install pytest pyyaml
   script:
     - python -m pytest tests/grafana_dashboards -v --tb=short
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH == "main"'
-
-# --- Host metrics recording rules ---
-# Evaluates config/prometheus/host_rules.yml against the golden inputs in
-# tests/host_rules/ with the vmalert-tool of the stack's VictoriaMetrics release.
-quality:host-rules:
-  stage: test
-  image:
-    name: victoriametrics/vmalert-tool:v1.140.0
-    entrypoint: [""]
-  variables:
-    GIT_STRATEGY: fetch
-  script:
-    - cd tests/host_rules && /vmalert-tool-prod unittest --files=host_rules.test.yml
-    - /vmalert-tool-prod unittest --files=dashboard_memory.test.json
-    - /vmalert-tool-prod unittest --files=dashboard_cpu.test.json
+    # The pgai-mon dashboards and their compiler (offline: no pgai-mon, no Grafana).
+    - cd mon/grafana && python -m unittest -v test_compile
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "main"'
@@ -144,7 +135,6 @@ quality:sql-safety:
           ('cli/lib/*.ts', 'TypeScript'),
           ('cli/bin/*.ts', 'TypeScript'),
           ('reporter/*.py', 'Python'),
-          ('monitoring_flask_backend/*.py', 'Python'),
       ]
 
       issues = []
@@ -187,7 +177,6 @@ quality:sql-safety:
         - cli/lib/**/*
         - cli/bin/**/*
         - reporter/**/*
-        - monitoring_flask_backend/**/*
     - if: '$CI_COMMIT_BRANCH == "main"'
   allow_failure: true  # Advisory for now; promote to blocking once baseline is clean
 
@@ -263,6 +252,11 @@ quality:pg-version-matrix:
     GIT_STRATEGY: fetch
     PIP_DISABLE_PIP_VERSION_CHECK: "1"
     PIP_NO_CACHE_DIR: "1"
+  # tests/reporter/test_mon_equivalence.py needs pgai-mon (fails without it in CI).
+  needs:
+    - job: mon:build
+      artifacts: true
+      optional: true
   parallel:
     matrix:
       - PG_VERSION: ["14", "15", "16"]
@@ -287,7 +281,7 @@ quality:pg-version-matrix:
       echo "Running tests against PostgreSQL $PG_VERSION"
       export PATH="/usr/lib/postgresql/$PG_VERSION/bin:$PATH"
       chown -R postgres:postgres "$CI_PROJECT_DIR"
-      su - postgres -c "cd \"$CI_PROJECT_DIR\" && python -m pytest --run-integration tests/reporter -v --tb=short"
+      su - postgres -c "cd \"$CI_PROJECT_DIR\" && CI=true PGAI_MON_BIN=\"$CI_PROJECT_DIR/bin/pgai-mon\" python -m pytest --run-integration tests/reporter -v --tb=short"
   rules:
     # Nightly scheduled pipeline
     - if: '$CI_PIPELINE_SOURCE == "schedule"'

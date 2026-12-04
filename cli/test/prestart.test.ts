@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { buildLocalInstallEnv, instancesUseDemoTarget } from "../bin/postgres-ai";
+import { DEMO_INSTANCES } from "./build-inputs";
 
 // Pre-baked monitoring images (postgres_ai-ansible#43): `--prestart` starts
 // the infrastructure at first boot, `--continue-prestarted` finishes the
@@ -15,11 +16,14 @@ const FAKE_DOCKER = `#!/bin/sh
 echo "$*" >> "$DOCKER_LOG"
 case "$*" in
   "info"|"compose version") exit 0 ;;
-  "ps --filter name=grafana-with-datasources --filter name=pgwatch --format {{.Names}}")
+  "ps --filter"*)
     [ -n "$RUNNING" ] && printf '%s\\n' $RUNNING; exit 0 ;;
   compose*" ps -a --format {{.Service}}") [ -n "$DEMO_CONTAINERS" ] && printf '%s\\n' $DEMO_CONTAINERS; exit 0 ;;
   compose*" ps --status running --services") [ -n "$READERS_RUNNING" ] && printf '%s\\n' $READERS_RUNNING; exit 0 ;;
   compose*" ps -q "*) svc="\${*##* }"; case " $READERS_RUNNING " in *" $svc "*) echo "id-$svc" ;; esac; exit 0 ;;
+  compose*" config --services") [ -n "$SERVICES" ] && printf '%s\\n' $SERVICES; exit 0 ;;
+  compose*" ps -a --format json") [ -n "$PS_JSON" ] && printf '%s\\n' "$PS_JSON"; exit 0 ;;
+  compose*" logs --tail 20 --no-color "*) for a; do last=$a; done; echo "last log line of $last"; exit 0 ;;
   inspect*) exit 1 ;;
   *) exit 0 ;;
 esac
@@ -67,18 +71,16 @@ describe("mon local-install --prestart", () => {
     const ups = composeCalls("up");
     expect(ups.length).toBe(1);
     const services = ups[0].split(" up -d ")[1].split(" ");
-    expect(services).toEqual([
-      "sink-postgres", "sink-prometheus", "grafana", "monitoring_flask_backend",
-      "self-cadvisor", "self-node-exporter", "self-postgres-exporter",
-    ]);
-    // Nothing that reads the target, and no demo database.
-    for (const s of ["pgwatch-postgres", "pgwatch-prometheus", "postgres-reports", "target-db", "sources-generator"]) {
+    // pgai-mon reloads instances.yml, so it starts with no target.
+    expect(services).toEqual(["pgai-mon", "grafana"]);
+    // Nothing that reads the target only at start, and no demo database.
+    for (const s of ["postgres-reports", "target-db"]) {
       expect(services).not.toContain(s);
     }
 
     expect(env()).toMatch(/^BIND_HOST=127\.0\.0\.1:$/m);
     expect(env()).toMatch(/^GRAFANA_BIND_HOST=127\.0\.0\.1:$/m);
-    expect(env()).toMatch(/^VM_AUTH_PASSWORD=.+$/m);
+    expect(env()).toMatch(/^PGAI_MON_TOKEN=[0-9a-f]{64}$/m);
     expect(env()).toMatch(/^REPLICATOR_PASSWORD=[0-9a-f]{64}$/m);
 
     // The bind-mount sources exist as files, so compose cannot make them directories.
@@ -101,7 +103,7 @@ describe("mon local-install --prestart", () => {
     rmSync(`${projectDir}/.prestarted`);
     run(["mon", "local-install", "--prestart"]);
     const pick = (s: string, k: string) => s.match(new RegExp(`^${k}=(.*)$`, "m"))?.[1];
-    expect(pick(env(), "VM_AUTH_PASSWORD")).not.toBe(pick(first.env, "VM_AUTH_PASSWORD"));
+    expect(pick(env(), "PGAI_MON_TOKEN")).not.toBe(pick(first.env, "PGAI_MON_TOKEN"));
     expect(pick(readFileSync(`${projectDir}/.pgwatch-config`, "utf8"), "grafana_password"))
       .not.toBe(pick(first.cfg, "grafana_password"));
   });
@@ -113,12 +115,14 @@ describe("mon local-install --prestart", () => {
     expect(env()).toMatch(/^GRAFANA_BIND_HOST=127\.0\.0\.1:$/m);
   });
 
-  test("refuses on a configured running stack, and changes nothing there", () => {
+  test("refuses on a configured running stack (the reporter, or the old stack's pgwatch), and changes nothing there", () => {
     writeFileSync(`${projectDir}/.env`, "PGAI_TAG=0.9.0\nCOMPOSE_PROFILES=demo\n");
-    const r = run(["mon", "local-install", "--prestart"], { RUNNING: "grafana-with-datasources pgwatch-postgres" });
-    expect(r.exitCode).toBe(1);
-    expect(r.stderr).toContain("A configured monitoring stack is already running");
-    expect(r.stderr).toContain("Nothing was changed.");
+    for (const running of ["grafana-with-datasources pgai-mon postgres-reports", "grafana-with-datasources pgwatch-postgres"]) {
+      const r = run(["mon", "local-install", "--prestart"], { RUNNING: running });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("A configured monitoring stack is already running");
+      expect(r.stderr).toContain("Nothing was changed.");
+    }
     expect(composeCalls("up")).toEqual([]);
     expect(env()).toBe("PGAI_TAG=0.9.0\nCOMPOSE_PROFILES=demo\n");
     expect(existsSync(`${projectDir}/.prestarted`)).toBe(false);
@@ -135,8 +139,8 @@ describe("mon local-install --prestart", () => {
     expect(composeCalls("up")).toEqual([]);
   });
 
-  test("a partly started prestart (Grafana up, no pgwatch, no marker) can be retried", () => {
-    const r = run(["mon", "local-install", "--prestart"], { RUNNING: "grafana-with-datasources" });
+  test("a partly started prestart (Grafana and pgai-mon up, no reporter, no marker) can be retried", () => {
+    const r = run(["mon", "local-install", "--prestart"], { RUNNING: "grafana-with-datasources pgai-mon" });
     expect(r.exitCode).toBe(0);
     expect(existsSync(`${projectDir}/.prestarted`)).toBe(true);
   });
@@ -187,13 +191,14 @@ describe("mon local-install --continue-prestarted", () => {
     const ups = composeCalls("up");
     expect(ups.some((c) => c.endsWith(" up -d"))).toBe(true);
     expect(ups.some((c) => c.includes("--force-recreate"))).toBe(false);
-    expect(composeCalls("run").some((c) => c.includes("sources-generator"))).toBe(true);
+    // pgai-mon reads instances.yml and host-metrics/ itself: nothing is generated or signalled.
+    expect(calls().filter((c) => / (run|exec) /.test(c))).toEqual([]);
     // Configured: the marker is retired, so a later run refuses as on any running stack.
     expect(existsSync(`${projectDir}/.prestarted`)).toBe(false);
     expect(existsSync(`${projectDir}/.prestarted.done`)).toBe(true);
     writeFileSync(log, "");
     const again = run(["mon", "local-install", "--continue-prestarted", "--db-url", DB_URL, "-y"],
-      { RUNNING: "grafana-with-datasources pgwatch-postgres" });
+      { RUNNING: "grafana-with-datasources pgai-mon postgres-reports" });
     expect(again.stderr).toContain("already running");
     expect(composeCalls("up").filter((c) => !c.includes("instance-jobs"))).toEqual([]);
   });
@@ -202,26 +207,16 @@ describe("mon local-install --continue-prestarted", () => {
     prestart();
     writeFileSync(log, "");
     run(["mon", "local-install", "--continue-prestarted", "--db-url", DB_URL, "-y"], {
-      RUNNING: "grafana-with-datasources pgwatch-postgres",
-      READERS_RUNNING: "pgwatch-postgres postgres-reports",
+      RUNNING: "grafana-with-datasources pgai-mon",
+      READERS_RUNNING: "pgai-mon postgres-reports",
     });
     const ups = composeCalls("up");
     const recreate = ups.filter((c) => c.includes("--force-recreate"));
     expect(recreate.length).toBe(1);
-    expect(recreate[0]).toMatch(/up -d --force-recreate --no-deps pgwatch-postgres postgres-reports$/);
+    // Only the reporter: pgai-mon reloads instances.yml without a restart.
+    expect(recreate[0]).toMatch(/up -d --force-recreate --no-deps postgres-reports$/);
     // Recreated first, so the plain `up -d` after finds them current (no double recreate).
     expect(ups.indexOf(recreate[0])).toBeLessThan(ups.findIndex((c) => c.endsWith(" up -d")));
-  });
-
-  test("reloads host metrics when the target brought scrape files", () => {
-    prestart();
-    mkdirSync(`${projectDir}/host-metrics`, { recursive: true });
-    writeFileSync(`${projectDir}/host-metrics/clickhouse-x.yml`, "[]\n");
-    writeFileSync(log, "");
-    run(["mon", "local-install", "--continue-prestarted", "--db-url", DB_URL, "-y"], { RUNNING: "grafana-with-datasources" });
-    expect(calls().some((c) => c.startsWith("compose ") && c.endsWith("exec -T sink-prometheus kill -HUP 1"))).toBe(true);
-    // Never through the daemon: `docker kill` turns off the restart policy (#473).
-    expect(calls().some((c) => / kill -s /.test(c))).toBe(false);
   });
 
   test("without the marker it is today's install, and a running stack still refuses", () => {
@@ -234,7 +229,7 @@ describe("mon local-install --continue-prestarted", () => {
 
   test("without the marker on a stopped stack it installs as today (--force-recreate)", () => {
     run(["mon", "local-install", "--continue-prestarted", "--db-url", DB_URL, "-y"]);
-    expect(composeCalls("up").some((c) => c.endsWith(" up -d --force-recreate"))).toBe(true);
+    expect(composeCalls("up").some((c) => c.endsWith(" up -d --force-recreate --remove-orphans"))).toBe(true);
   });
 
   test("the marker alone does not open a running stack to a plain re-run", () => {
@@ -260,7 +255,7 @@ describe("the demo profile", () => {
 
   test("instancesUseDemoTarget recognises the demo target only", () => {
     const f = `${dir}/i.yml`;
-    writeFileSync(f, readFileSync(resolve(import.meta.dir, "../../instances.demo.yml"), "utf8"));
+    writeFileSync(f, readFileSync(DEMO_INSTANCES, "utf8"));
     expect(instancesUseDemoTarget(f)).toBe(true);
     writeFileSync(f, "- name: x\n  conn_str: postgresql://u:p@db.example.com:5432/target-db\n");
     expect(instancesUseDemoTarget(f)).toBe(false);
@@ -279,7 +274,7 @@ describe("the demo profile", () => {
   });
 
   test("mon start on a demo stack installed before the profile turns it on", () => {
-    writeFileSync(`${projectDir}/instances.yml`, readFileSync(resolve(import.meta.dir, "../../instances.demo.yml"), "utf8"));
+    writeFileSync(`${projectDir}/instances.yml`, readFileSync(DEMO_INSTANCES, "utf8"));
     writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\n");
     run(["mon", "start"]);
     expect(env()).toMatch(/^COMPOSE_PROFILES=demo$/m);
@@ -314,5 +309,117 @@ describe("the demo profile", () => {
     writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nCOMPOSE_PROFILES=instance-jobs,demo\n");
     run(["mon", "local-install", "--db-url", DB_URL, "-y"]);
     expect(env()).toMatch(/^COMPOSE_PROFILES=instance-jobs$/m);
+  });
+});
+
+// A stack is "already running" only when every service compose would start
+// is running and healthy; anything else is brought up again (F7). A failed
+// `up` names the failed service and prints its last log lines (F2c).
+describe("recovering a partly running stack", () => {
+  const ps = (...entries: [string, string, string?, number?][]) =>
+    entries.map(([Service, State, Health = "", ExitCode = 0]) => JSON.stringify({ Service, State, Health, ExitCode })).join("\n");
+  const SERVICES = "config-init pgai-mon grafana postgres-reports";
+  const RUNNING = "grafana-with-datasources pgai-mon";
+  const healthy = ps(["config-init", "exited"], ["pgai-mon", "running", "healthy"], ["grafana", "running", "healthy"], ["postgres-reports", "running"]);
+  const broken = ps(["config-init", "exited"], ["pgai-mon", "restarting"], ["grafana", "running", "healthy"], ["postgres-reports", "created"]);
+  const ups = () => composeCalls("up").filter((c) => !c.includes("instance-jobs"));
+
+  test("local-install over a crash-looping pgai-mon installs instead of refusing", () => {
+    const r = run(["mon", "local-install", "--demo", "-y"], { RUNNING, SERVICES, PS_JSON: broken });
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("not all running and healthy (pgai-mon: restarting, postgres-reports: created)");
+    expect(r.stderr).not.toContain("already running");
+    expect(ups().some((c) => c.endsWith(" up -d --force-recreate --remove-orphans"))).toBe(true);
+  });
+
+  test("local-install on a fully healthy stack still refuses and starts nothing", () => {
+    const r = run(["mon", "local-install", "--demo", "-y"], { RUNNING, SERVICES, PS_JSON: healthy });
+    expect(r.stderr).toContain("already running");
+    expect(ups()).toEqual([]);
+  });
+
+  // The choice went into .env before the refusal: it must reach the stack too.
+  test("--no-grafana on a fully healthy stack removes Grafana and starts nothing else", () => {
+    const r = run(["mon", "local-install", "--demo", "-y", "--no-grafana"], { RUNNING, SERVICES, PS_JSON: healthy });
+    expect(r.stderr).toContain("already running");
+    expect(env()).toMatch(/^GRAFANA_SCALE=0$/m);
+    expect(ups().length).toBe(1);
+    expect(ups()[0]).toMatch(/ up -d --no-deps grafana$/);
+    expect(r.stdout).toContain("Grafana is removed");
+    expect(r.stdout).not.toContain("mon restart");
+  });
+
+  // Grafana is missing only because GRAFANA_SCALE was 0: that is no reason to recreate the rest.
+  test("--grafana on a healthy stack without Grafana starts Grafana and nothing else", () => {
+    const noGrafana = ps(["config-init", "exited"], ["pgai-mon", "running", "healthy"], ["postgres-reports", "running"]);
+    writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nPGAI_MON_TOKEN=x\nGRAFANA_SCALE=0\n");
+    const r = run(["mon", "local-install", "--demo", "-y", "--grafana"], { RUNNING, SERVICES, PS_JSON: noGrafana });
+    expect(r.stderr).toContain("already running");
+    expect(env()).not.toMatch(/^GRAFANA_SCALE=0$/m);
+    expect(ups().length).toBe(1);
+    expect(ups()[0]).toMatch(/ up -d --no-deps grafana$/);
+    expect(r.stdout).toContain("Grafana is running");
+    expect(r.stdout).not.toContain("mon restart");
+    expect(r.stdout).not.toContain("Local install completed");
+  });
+
+  test("a missing service counts: Grafana left out by GRAFANA_SCALE=0 does not", () => {
+    const noGrafana = ps(["config-init", "exited"], ["pgai-mon", "running", "healthy"], ["postgres-reports", "running"]);
+    writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nPGAI_MON_TOKEN=x\n");
+    let r = run(["mon", "start"], { RUNNING, SERVICES, PS_JSON: noGrafana });
+    expect(r.stdout).toContain("grafana: missing");
+    expect(ups().some((c) => c.endsWith(" up -d"))).toBe(true);
+    writeFileSync(log, "");
+    writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nPGAI_MON_TOKEN=x\nGRAFANA_SCALE=0\n");
+    r = run(["mon", "start"], { RUNNING, SERVICES, PS_JSON: noGrafana });
+    expect(r.stdout).toContain("already running");
+    expect(ups()).toEqual([]);
+  });
+
+  test("mon start brings up a reporter left in Created; a healthy stack is left alone", () => {
+    let r = run(["mon", "start"], { RUNNING, SERVICES, PS_JSON: broken });
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("postgres-reports: created");
+    expect(ups().some((c) => c.endsWith(" up -d"))).toBe(true);
+    writeFileSync(log, "");
+    r = run(["mon", "start"], { RUNNING, SERVICES, PS_JSON: healthy });
+    expect(r.stdout).toContain("already running");
+    expect(ups()).toEqual([]);
+  });
+
+  test("a failed up names the unhealthy service and prints its last log lines, never the token", () => {
+    writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nPGAI_MON_TOKEN=tok-should-not-print\n");
+    const unhealthy = ps(["config-init", "exited"], ["pgai-mon", "running", "unhealthy"], ["grafana", "created"]);
+    writeFileSync(`${dir}/bin/docker`, FAKE_DOCKER.replace('  *) exit 0 ;;', '  compose*" up "*) exit 1 ;;\n  *) exit 0 ;;'));
+    for (const args of [["mon", "start"], ["mon", "local-install", "--demo", "-y"]]) {
+      writeFileSync(log, "");
+      const r = run(args, { PS_JSON: unhealthy });
+      expect(r.exitCode).not.toBe(0);
+      expect(r.stderr).toContain("Service pgai-mon failed (unhealthy). Its last 20 log lines:");
+      expect(r.stderr).toContain("last log line of pgai-mon");
+      // Created is not a failure: no logs for it.
+      expect(r.stderr).not.toContain("Service grafana failed");
+      expect(r.stdout + r.stderr).not.toContain("tok-should-not-print");
+      expect(calls().some((c) => / logs --tail 20 --no-color pgai-mon$/.test(c))).toBe(true);
+    }
+  });
+});
+
+describe("install output", () => {
+  test("--no-grafana: no Grafana step; the demo banner names no published port", () => {
+    const r = run(["mon", "local-install", "--demo", "-y", "--no-grafana"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).not.toContain("Configuring Grafana security");
+    expect(r.stdout).not.toContain("55432");
+    // The container is named by compose after the project directory ("project").
+    expect(r.stdout).toContain("docker exec -it project-target-db-1 psql -U postgres target_database");
+    const withGrafana = run(["mon", "local-install", "--demo", "-y", "--grafana"]);
+    expect(withGrafana.stdout).toContain("Step 3: Configuring Grafana security");
+  });
+
+  test("a store in .env is named once, without credentials", () => {
+    writeFileSync(`${projectDir}/.env`, "PGAI_TAG=1.0.0\nPGAI_MON_STORE=s3://bucket/prefix\n");
+    const r = run(["mon", "local-install", "--demo", "-y"]);
+    expect(r.stdout.split("Metrics history goes to s3://bucket/prefix").length - 1).toBe(1);
   });
 });

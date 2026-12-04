@@ -13,6 +13,9 @@
  *      v1.monitoring_instance_aas_register, which encrypts the token and stores
  *      the AAS state keys (it makes no outbound Grafana call of its own).
  *
+ * On a pgai-mon stack steps 1-2 are skipped: it is armed for the instance job
+ * channel (see aasArmingPath), which the RPC selects when no token is sent.
+ *
  * Best-effort, exactly like registerMonitoringInstance: never throws, returns a
  * result the caller logs. The plaintext SA token only ever lives in locals.
  */
@@ -25,12 +28,13 @@ import {
   whitespaceTolerantSecretPattern,
 } from "./util";
 import { orgScopeHeaders, type OrgScope } from "./org-scope";
+import { composeDefinesService, DEFAULT_GRAFANA_PORT, hostPort, PGAI_MON_SERVICE } from "./stack";
 
 const SA_NAME = "pgai-aas-collect";
 
 /** Local Grafana base URL (published on the monitoring host). Overridable for tests/odd setups. */
-function grafanaBaseUrl(): string {
-  return (process.env.PGAI_GRAFANA_LOCAL_URL || "http://localhost:3000").replace(/\/+$/, "");
+function grafanaBaseUrl(installUrl?: string): string {
+  return (process.env.PGAI_GRAFANA_LOCAL_URL || installUrl || `http://localhost:${hostPort(process.env.GRAFANA_PORT, DEFAULT_GRAFANA_PORT)}`).replace(/\/+$/, "");
 }
 
 function grafanaAdminUser(): string {
@@ -39,6 +43,34 @@ function grafanaAdminUser(): string {
   // Grafana's stock "admin" — otherwise AAS arming logs in as the wrong user
   // and every datasource lookup 401s. An explicit env override still wins.
   return process.env.GF_SECURITY_ADMIN_USER || "monitor";
+}
+
+/** Which channel the platform collects AAS through: it dials into Grafana, or the box answers jobs. */
+export type AasArmingPath = "pull" | "jobs";
+
+/**
+ * How to arm AAS on this stack, or why not to.
+ *
+ * The old stack is armed for PULL: the platform sends PromQL through the box's
+ * Grafana to its Prometheus-typed datasource. pgai-mon serves no PromQL and its
+ * stack provisions no such datasource, so a pgai-mon stack (its compose defines
+ * the pgai-mon service) is armed for the instance JOB channel instead: the
+ * instance-jobs runner answers aas_collect against pgai-mon, and the platform
+ * holds no credential into the box. Arming that channel with no runner to answer
+ * it would register a collection nothing serves, so it is skipped with a line
+ * saying how to turn the runner on.
+ */
+export function aasArmingPath(
+  composeText: string | null | undefined,
+  instanceJobsOn: boolean,
+): { path: AasArmingPath } | { skip: string } {
+  if (!composeDefinesService(composeText, PGAI_MON_SERVICE)) return { path: "pull" };
+  if (instanceJobsOn) return { path: "jobs" };
+  return {
+    skip:
+      "AAS auto-collection not armed: with pgai-mon it needs the instance-jobs runner " +
+      "(re-run 'postgresai mon local-install --instance-jobs', or set PGAI_INSTANCE_JOBS=true); nothing was registered",
+  };
 }
 
 /** Parse a vcpus input (flag/env) to a non-negative integer; 0 = "unknown" fallback. */
@@ -73,10 +105,11 @@ async function grafanaApi(
   method: string,
   pathPart: string,
   adminPassword: string,
-  body?: unknown
+  body?: unknown,
+  installUrl?: string
 ): Promise<Response> {
   const auth = Buffer.from(`${grafanaAdminUser()}:${adminPassword}`).toString("base64");
-  return fetch(`${grafanaBaseUrl()}${pathPart}`, {
+  return fetch(`${grafanaBaseUrl(installUrl)}${pathPart}`, {
     method,
     headers: { "Content-Type": "application/json", Authorization: `Basic ${auth}` },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -95,13 +128,14 @@ async function grafanaApi(
  */
 export async function mintAasServiceAccountToken(
   adminPassword: string,
-  debug = false
+  debug = false,
+  installUrl?: string
 ): Promise<string | null> {
   const log = (m: string) => debug && console.error(`Debug: AAS SA mint: ${m}`);
   try {
     let saId: number | null = null;
 
-    const search = await grafanaApi("GET", `/api/serviceaccounts/search?query=${SA_NAME}`, adminPassword);
+    const search = await grafanaApi("GET", `/api/serviceaccounts/search?query=${SA_NAME}`, adminPassword, undefined, installUrl);
     if (search.ok) {
       const data = (await search.json().catch(() => null)) as { serviceAccounts?: Array<{ id?: unknown; name?: unknown }> } | null;
       const found = (data?.serviceAccounts || []).find((s) => s.name === SA_NAME);
@@ -109,7 +143,7 @@ export async function mintAasServiceAccountToken(
     }
 
     if (saId == null) {
-      const created = await grafanaApi("POST", "/api/serviceaccounts", adminPassword, { name: SA_NAME, role: "Viewer" });
+      const created = await grafanaApi("POST", "/api/serviceaccounts", adminPassword, { name: SA_NAME, role: "Viewer" }, installUrl);
       if (!created.ok) {
         log(`create SA failed: HTTP ${created.status}`);
         return null;
@@ -123,7 +157,7 @@ export async function mintAasServiceAccountToken(
     const mint = await grafanaApi("POST", `/api/serviceaccounts/${saId}/tokens`, adminPassword, {
       name: `aas-collect-${Date.now()}`,
       role: "Viewer",
-    });
+    }, installUrl);
     if (!mint.ok) {
       log(`mint token failed: HTTP ${mint.status}`);
       return null;
@@ -145,9 +179,9 @@ export async function mintAasServiceAccountToken(
  * (a permanent misconfiguration — the loop stops at once), matching
  * v1.aas_onboard's >1 skip.
  */
-export async function resolveDatasourceId(adminPassword: string, debug = false): Promise<number | "ambiguous" | null> {
+export async function resolveDatasourceId(adminPassword: string, debug = false, installUrl?: string): Promise<number | "ambiguous" | null> {
   try {
-    const res = await grafanaApi("GET", "/api/datasources", adminPassword);
+    const res = await grafanaApi("GET", "/api/datasources", adminPassword, undefined, installUrl);
     if (!res.ok) return null;
     const list = (await res.json().catch(() => [])) as Array<{ id?: unknown; type?: unknown }>;
     const prom = list.filter((d) => d.type === "prometheus");
@@ -325,8 +359,12 @@ export async function registerAasCollection(
   instanceId: string,
   opts: {
     grafanaPassword: string;
+    grafanaUrl?: string;
     instancesPath: string;
     vcpus: number;
+    // "jobs" arms the instance job channel: no Grafana call, and the RPC gets no
+    // sa_token / datasource_id, which is what selects that mode on the platform.
+    path?: AasArmingPath;
     apiBaseUrl?: string;
     debug?: boolean;
     fetchImpl?: typeof fetch;
@@ -349,33 +387,37 @@ export async function registerAasCollection(
     const labels = resolveAasLabels(opts.instancesPath);
     if (!labels) return { ok: false, reason: "could not determine a single (cluster, node_name) target" };
 
-    // Grafana was just started by `compose up`; it needs time to create its
-    // admin user, provision datasources, and serve its API. Querying too early
-    // makes the datasource lookup fail transiently, so poll until it resolves
-    // (best-effort, capped — the install never blocks on this).
-    const maxAttempts = opts.datasourceMaxAttempts ?? 20;
-    const retryDelayMs = opts.datasourceRetryDelayMs ?? 3000;
+    // The job channel needs nothing from Grafana: the box answers from its own store.
     let datasourceId: number | null = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const resolved = await resolveDatasourceId(opts.grafanaPassword, debug);
-      if (typeof resolved === "number") { datasourceId = resolved; break; }
-      // "ambiguous" (>1 prometheus datasource) is permanent — retrying can't fix
-      // it, so stop polling immediately instead of waiting out the whole budget.
-      if (resolved === "ambiguous") break;
-      if (attempt < maxAttempts) {
-        if (debug) console.error(`Debug: AAS: datasource not resolvable yet (attempt ${attempt}/${maxAttempts}); waiting for Grafana…`);
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    let saToken: string | null = null;
+    if ((opts.path ?? "pull") === "pull") {
+      // Grafana was just started by `compose up`; it needs time to create its
+      // admin user, provision datasources, and serve its API. Querying too early
+      // makes the datasource lookup fail transiently, so poll until it resolves
+      // (best-effort, capped — the install never blocks on this).
+      const maxAttempts = opts.datasourceMaxAttempts ?? 20;
+      const retryDelayMs = opts.datasourceRetryDelayMs ?? 3000;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const resolved = await resolveDatasourceId(opts.grafanaPassword, debug, opts.grafanaUrl);
+        if (typeof resolved === "number") { datasourceId = resolved; break; }
+        // "ambiguous" (>1 prometheus datasource) is permanent — retrying can't fix
+        // it, so stop polling immediately instead of waiting out the whole budget.
+        if (resolved === "ambiguous") break;
+        if (attempt < maxAttempts) {
+          if (debug) console.error(`Debug: AAS: datasource not resolvable yet (attempt ${attempt}/${maxAttempts}); waiting for Grafana…`);
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
       }
-    }
-    if (datasourceId == null) return { ok: false, reason: "could not resolve the Prometheus datasource id" };
+      if (datasourceId == null) return { ok: false, reason: "could not resolve the Prometheus datasource id" };
 
-    const saToken = await mintAasServiceAccountToken(opts.grafanaPassword, debug);
-    if (!saToken) return { ok: false, reason: "could not mint a Grafana service-account token" };
+      saToken = await mintAasServiceAccountToken(opts.grafanaPassword, debug, opts.grafanaUrl);
+      if (!saToken) return { ok: false, reason: "could not mint a Grafana service-account token" };
+    }
 
     const { apiBaseUrl } = resolveBaseUrls({ apiBaseUrl: opts.apiBaseUrl });
     const url = `${apiBaseUrl}/rpc/monitoring_instance_aas_register`;
     const doFetch = opts.fetchImpl || fetch;
-    if (debug) console.error(`Debug: AAS: POST ${url} (cluster=${labels.cluster}, node=${labels.node}, vcpus=${opts.vcpus}, ds=${datasourceId})`);
+    if (debug) console.error(`Debug: AAS: POST ${url} (cluster=${labels.cluster}, node=${labels.node}, vcpus=${opts.vcpus}, path=${opts.path ?? "pull"}, ds=${datasourceId})`);
 
     const res = await doFetch(url, {
       method: "POST",
@@ -383,11 +425,11 @@ export async function registerAasCollection(
       body: JSON.stringify({
         api_token: apiKey,
         instance_id: instanceId,
-        sa_token: saToken,
         cluster_name: labels.cluster,
         node_name: labels.node,
         vcpus: opts.vcpus,
-        datasource_id: datasourceId,
+        // Present only on the pull path: the platform picks its mode by sa_token alone.
+        ...(saToken ? { sa_token: saToken, datasource_id: datasourceId } : {}),
       }),
     });
     if (!res.ok) {
@@ -397,7 +439,7 @@ export async function registerAasCollection(
       // platform was naming the exact precondition that failed.
       const detail = formatPlatformError(
         await res.json().catch(() => null),
-        [apiKey, saToken],
+        saToken ? [apiKey, saToken] : [apiKey],
       );
       const suffix = detail ? ` — ${detail}` : "";
       if (debug) console.error(`Debug: AAS register failed: HTTP ${res.status}${suffix}`);

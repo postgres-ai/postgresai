@@ -47,7 +47,7 @@ def fixture_generator(monkeypatch: pytest.MonkeyPatch) -> PostgresReportGenerato
     monkeypatch.setattr(gen, "_get_hourly_topk_pgss_data", hourly)
     gen.sink_reads = 0
 
-    def texts(limit=655360, db_names=None):
+    def texts(limit=655360, db_names=None, cluster=None, node_name=None):
         gen.sink_reads += 1
         return TEXTS
 
@@ -165,7 +165,7 @@ def test_k003_survives_failed_window_queries_and_sink(generator, monkeypatch: py
 
 @pytest.mark.unit
 def test_k003_export_rule_matches_the_collector_config() -> None:
-    cfg = yaml.safe_load((Path(__file__).resolve().parents[2] / "config/pgwatch-prometheus/metrics.yml").read_text())
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[2] / "mon/metrics.yml").read_text())
     metric = cfg["metrics"]["pg_stat_statements"]
     rule = pr.K003_EXPORT_RULE
     for version, sql in metric["sqls"].items():
@@ -208,12 +208,11 @@ def test_k003_relations_name_a_cut_statement(text, expected) -> None:
 @pytest.mark.unit
 def test_k003_reads_enough_text_to_see_every_collector_statements_marker() -> None:
     """is_monitoring reads K003_TEXT_FETCH_CHARS of the text: the marker of every collector SQL must fall in it."""
-    root = Path(__file__).resolve().parents[2] / "config"
-    for path in (root / "pgwatch-prometheus/metrics.yml", root / "pgwatch-postgres/metrics.yml"):
-        for name, metric in (yaml.safe_load(path.read_text()).get("metrics") or {}).items():
-            for version, sql in ((metric or {}).get("sqls") or {}).items():
-                at = str(sql).find(MONITOR)
-                assert at < pr.K003_TEXT_FETCH_CHARS - len(MONITOR), (path.name, name, version, at)
+    path = Path(__file__).resolve().parents[2] / "mon/metrics.yml"
+    for name, metric in (yaml.safe_load(path.read_text()).get("metrics") or {}).items():
+        for version, sql in ((metric or {}).get("sqls") or {}).items():
+            at = str(sql).find(MONITOR)
+            assert at < pr.K003_TEXT_FETCH_CHARS - len(MONITOR), (name, version, at)
 
 
 @pytest.mark.unit

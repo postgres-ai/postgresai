@@ -175,7 +175,7 @@ describe("buildLocalInstallEnv writes COMPOSE_PROFILES", () => {
 
 describe("mon health follows the profile", () => {
   const entry = (enabled: boolean) =>
-    monitoringHealthServices(enabled).find((s) => s.container === "instance-jobs")!;
+    monitoringHealthServices(enabled).find((s) => s.service === "instance-jobs")!;
 
   test("profile off: an absent container is skipped, as before", () => {
     const s = entry(false);
@@ -194,21 +194,20 @@ describe("mon health follows the profile", () => {
     expect(verdict.label).toBe("enabled but not running");
   });
 
-  test("the default is still off, and the other six are untouched either way", () => {
-    expect(monitoringHealthServices().find((s) => s.container === "instance-jobs")!.optional).toBe(true);
+  test("the default is still off, and the other services are untouched either way", () => {
+    expect(monitoringHealthServices().find((s) => s.service === "instance-jobs")!.optional).toBe(true);
     for (const enabled of [true, false]) {
-      const others = monitoringHealthServices(enabled).filter((s) => s.container !== "instance-jobs");
-      expect(others.map((s) => s.container)).toEqual([
-        "grafana-with-datasources",
-        "sink-prometheus",
-        "pgwatch-postgres",
-        "pgwatch-prometheus",
+      const others = monitoringHealthServices(enabled).filter((s) => s.service !== "instance-jobs");
+      expect(others.map((s) => s.service)).toEqual([
+        "grafana",
+        "pgai-mon",
         "target-db",
-        "sink-postgres",
+        "self-node-exporter",
+        "self-cadvisor",
       ]);
       for (const s of others) {
         // target-db is gated by the demo profile, not by this one.
-        if (s.container !== "target-db") expect(s.optional).toBeUndefined();
+        if (s.service !== "target-db") expect(s.optional).toBeUndefined();
         expect(s.absentLabel).toBeUndefined();
       }
     }

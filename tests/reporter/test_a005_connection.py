@@ -188,23 +188,25 @@ def test_a_long_error_keeps_its_cause_at_the_end():
     assert a005.error_text(RuntimeError("short")) == "short"
 
 
-@pytest.mark.parametrize("image", ["reporter", "pgwatch"])
-def test_the_image_ships_the_rds_ca_bundle_at_the_collector_conn_str_path(image):
+@pytest.mark.parametrize("dockerfile, source", [
+    ("reporter/Dockerfile", "certs/rds-global-bundle.pem"),
+    ("mon/Dockerfile", "reporter/certs/rds-global-bundle.pem"),
+])
+def test_the_image_ships_the_rds_ca_bundle_at_the_collector_conn_str_path(dockerfile, source):
     """The RDS collector's conn_str names sslrootcert=/etc/ssl/certs/rds-global-bundle.pem
-    (postgres_ai-ansible rds_privatelink_ca_path); pgwatch and the reporter connect with it,
-    so both images carry the file (in pgwatch's final stage); a host bind mount still
-    replaces it. The two copies are the same file."""
+    (postgres_ai-ansible rds_privatelink_ca_path); pgai-mon and the reporter connect with it,
+    so both images carry the file (in the final stage); a host bind mount still replaces it.
+    Both copy the one file in reporter/certs."""
     import ssl
     from pathlib import Path
     root = Path(__file__).resolve().parents[2]
-    dockerfile = "\n" + (root / image / "Dockerfile").read_text()
-    final_stage = dockerfile[dockerfile.rindex("\nFROM "):]
-    assert "\nCOPY certs/rds-global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem\n" in final_stage
-    ignore = root / image / ".dockerignore"  # the build context must keep the file
-    if ignore.exists() and "*" in ignore.read_text().split():
-        assert "!certs/rds-global-bundle.pem" in ignore.read_text().split()
-    bundle = root / image / "certs" / "rds-global-bundle.pem"
-    assert bundle.read_bytes() == (root / "reporter" / "certs" / "rds-global-bundle.pem").read_bytes()
+    text = "\n" + (root / dockerfile).read_text()
+    final_stage = text[text.rindex("\nFROM "):]
+    assert f"\nCOPY {source} /etc/ssl/certs/rds-global-bundle.pem\n" in final_stage
+    ignore = root / (dockerfile + ".dockerignore")  # the build context must keep the file
+    if ignore.exists():
+        assert f"!{source}" in ignore.read_text().split()
+    bundle = root / "reporter" / "certs" / "rds-global-bundle.pem"
     ctx = ssl.create_default_context(cafile=str(bundle))
     subjects = [dict(x[0] for x in c["subject"]).get("commonName", "") for c in ctx.get_ca_certs()]
     assert len(subjects) > 50 and all(s.startswith("Amazon RDS") for s in subjects)

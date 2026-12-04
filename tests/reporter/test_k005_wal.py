@@ -147,7 +147,7 @@ def fixture_generator(monkeypatch: pytest.MonkeyPatch) -> PostgresReportGenerato
                 TIMELINE)
 
     monkeypatch.setattr(gen, "_get_hourly_topk_pgss_data", hourly)
-    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", lambda limit=655360, db_names=None: TEXTS)
+    monkeypatch.setattr(gen, "get_queryid_queries_from_sink", lambda limit=655360, db_names=None, cluster=None, node_name=None: TEXTS)
 
     def query_instant(query):
         if query.startswith("topk("):
@@ -351,3 +351,21 @@ def test_node_facts_leaves_out_a_partition_root_and_a_dropped_table_with_a_reaso
               {"database": "app", "schema": "app", "table": "gone"}]
     out = k005.node_facts("host=h dbname=app", tables, opener=lambda c: Conn(answers))
     assert set(out["indexes"]) == {"app.events"} and "partition root" in out["indexes_error"]
+
+
+@pytest.mark.unit
+def test_k005_rows_take_the_texts_of_their_own_node(generator, monkeypatch: pytest.MonkeyPatch) -> None:
+    """v4 reads statement texts per cluster and node (#406): K005 asks for its own node's, not those of
+    the last node K003 read (generate_all_reports runs K003 for every node first)."""
+    asked = []
+
+    def texts(limit=655360, db_names=None, cluster=None, node_name=None):
+        asked.append((cluster, node_name))
+        return TEXTS if node_name == "node-1" else {}
+
+    monkeypatch.setattr(generator, "get_queryid_queries_from_sink", texts)
+    generator._k003_text_scope = ("local", "standby-1")  # what K003 of the unit's last node left before the fix
+    report = generator.generate_k005_wal_bytes_report("local", "node-1", time_range_minutes=180)
+    rows = {q["queryid"]: q for q in report["results"]["node-1"]["data"]["app"]["top_queries"]}
+    assert rows["111"]["query_text"].startswith("update app.events") and rows["-222"]["is_monitoring"] is True
+    assert set(asked) == {("local", "node-1")}

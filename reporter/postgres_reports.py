@@ -52,6 +52,7 @@ import argparse
 import sys
 import os
 from pathlib import Path
+from urllib.parse import quote
 try:
     import psycopg2
     import psycopg2.extras
@@ -70,6 +71,7 @@ from reporter import kblocks as kblocks_facts
 from reporter import g003 as g003_facts
 from reporter.cf_access import cf_access_headers
 from reporter.logger import logger
+from reporter.mon_client import MonClient
 from reporter.wait_ready import read_sources
 try:
     from monitoring_flask_backend.promql_utils import escape_promql_label as _promql_escape_label
@@ -88,7 +90,7 @@ K003_WINDOW_METRICS = {
     "wal_bytes": "pgwatch_pg_stat_statements_wal_bytes",
     "temp_bytes_written": "pgwatch_pg_stat_statements_temp_bytes_written",
 }
-# The collector's pg_stat_statements export (config/pgwatch-prometheus/metrics.yml, metric
+# The collector's pg_stat_statements export (mon/metrics.yml, metric
 # pg_stat_statements, preset interval): a K003 reader needs it to say what "all" means.
 # tests/reporter/test_k003_window_facts.py checks it against the config.
 K003_EXPORT_RULE = {"top_n_per_database": 100, "ranked_by": "total_exec_time", "min_calls": 3,
@@ -260,7 +262,7 @@ _SYSTEM_TEMP_SCHEMA_RE = re.compile(r"^pg_(toast_)?temp_")
 # `data: {}` said nothing). An empty node result gets `available` and `reason`.
 # `available: false`: the report cannot tell "nothing found" from "not collected
 # yet" or "the query failed". `available: true`: the check's source metric had
-# rows for the node and the report kept none of them; the generator passes that
+# rows for every covered database and the report kept none; the generator passes that
 # evidence as `collected=True`.
 _QUERY_STATS_REASON = (
     "No query statistics in the window. The monitoring records a query from pg_stat_statements once it has "
@@ -279,7 +281,7 @@ EMPTY_REPORT_REASONS = {
     "H004": "No redundant index in the collected metrics: there is none, the collection has not run yet, or the metrics query failed.",
 }
 _DEFAULT_EMPTY_REASON = "No data for this check in the collected metrics yet."
-# The source metric had rows for the node, and the report dropped them all (system-schema indexes).
+# The source metric had rows for every database, all dropped as system-schema indexes.
 # F004/F005 keep every row they read, so for them rows always mean data.
 FOUND_NOTHING_REASONS = {
     "H001": "No invalid indexes found in the collected metrics.",
@@ -475,7 +477,9 @@ class PostgresReportGenerator:
                  postgres_sink_url: str = "postgresql://pgwatch@sink-postgres:5432/measurements",
                  excluded_databases: Optional[List[str]] = None,
                  use_current_time: bool = False,
-                 sources_path: Optional[str] = None):
+                 sources_path: Optional[str] = None,
+                 mon_url: Optional[str] = None,
+                 mon_token: Optional[str] = None):
         """
         Initialize the PostgreSQL report generator.
 
@@ -486,7 +490,16 @@ class PostgresReportGenerator:
             excluded_databases: Additional databases to exclude from reports
             use_current_time: If True, use current time instead of flooring to hour boundary.
                              Useful for testing with recently collected data.
+            mon_url: pgai-mon URL (default: $PGAI_MON_URL). When set, metrics, query texts and
+                     index definitions come from pgai-mon's POST /sql, and neither Prometheus nor
+                     the Postgres sink is used.
+            mon_token: bearer token for pgai-mon (default: $PGAI_MON_TOKEN)
         """
+        mon_url = mon_url or os.environ.get('PGAI_MON_URL') or None
+        # Instant queries evaluate at this module's clock (tests freeze it).
+        self.mon: Optional[MonClient] = MonClient(
+            mon_url, mon_token or os.environ.get('PGAI_MON_TOKEN') or None,
+            clock=lambda: time.time()) if mon_url else None
         self.prometheus_url = prometheus_url
         self.base_url = f"{prometheus_url}/api/v1"
         self.postgres_sink_url = postgres_sink_url
@@ -566,7 +579,9 @@ class PostgresReportGenerator:
         return _promql_escape_label(str(value))
 
     def test_connection(self) -> bool:
-        """Test connection to Prometheus."""
+        """Test connection to Prometheus (pgai-mon when configured)."""
+        if self.mon:
+            return self.mon.healthy()
         try:
             response = requests.get(f"{self.base_url}/status/config", timeout=10, auth=self.auth)
             return response.status_code == 200
@@ -604,6 +619,12 @@ class PostgresReportGenerator:
         Returns:
             Dictionary mapping index names to their definitions
         """
+        if self.mon:
+            try:
+                return self.mon.index_definitions(db_name)
+            except Exception as e:
+                logger.error(f"Error fetching index definitions from pgai-mon: {e}")
+                return {}
         if not self.pg_conn:
             if not self.connect_postgres_sink():
                 return {}
@@ -655,17 +676,26 @@ class PostgresReportGenerator:
 
         return index_definitions
 
-    def get_queryid_queries_from_sink(self, query_text_limit: int = 655360, db_names: List[str] = None) -> Dict[str, Dict[str, str]]:
+    def get_queryid_queries_from_sink(self, query_text_limit: int = 655360, db_names: List[str] = None,
+                                      cluster: str = None, node_name: str = None) -> Dict[str, Dict[str, str]]:
         """
         Get queryid-to-query text mappings from the Postgres sink database.
 
         Args:
             query_text_limit: Maximum number of characters for each query text (default: 655360)
             db_names: Optional list of database names to filter results (default: fetch all)
+            cluster, node_name: Optional cluster and node the texts were collected from (pgai-mon
+                only; the Postgres sink does not record them)
 
         Returns:
             Dictionary with database names as keys, containing queryid->query mappings
         """
+        if self.mon:
+            try:
+                return self.mon.query_texts(query_text_limit, db_names, cluster=cluster, node_name=node_name)
+            except Exception as e:
+                logger.error(f"Error fetching query texts from pgai-mon: {e}")
+                return {}
         if not self.pg_conn:
             if not self.connect_postgres_sink():
                 return {}
@@ -740,6 +770,8 @@ class PostgresReportGenerator:
         Returns:
             Dictionary containing the query results
         """
+        if self.mon:
+            return self.mon.query_instant(query)
         params = {'query': query}
 
         try:
@@ -1205,7 +1237,7 @@ class PostgresReportGenerator:
             longest, at = g003_facts.combine_days(longest_days, at_days)
             texts: Dict[str, str] = {}
             if longest:
-                for queries in self.get_queryid_queries_from_sink().values():
+                for queries in self.get_queryid_queries_from_sink(cluster=cluster, node_name=node_name).values():
                     texts.update(queries)
             asked = {"start": g003_facts._iso(start.timestamp()), "end": g003_facts._iso(end.timestamp()),
                      "days": float(self.G003_WINDOW_DAYS)}
@@ -1769,7 +1801,7 @@ class PostgresReportGenerator:
                 database_sizes[db_name] = size_bytes
 
         invalid_indexes_by_db = {}
-        collected = False  # the invalid-index metric had rows for this node
+        collected = bool(databases)  # every database needs source rows to support an all-clear
         for db_name in databases:
             # Fetch index definitions from the sink for this database (used to aid remediation)
             index_definitions = self.get_index_definitions_from_sink(db_name)
@@ -1786,8 +1818,9 @@ class PostgresReportGenerator:
             # Build index data keyed by (schema_name, table_name, index_name)
             indexes_data: Dict[tuple, Dict[str, Any]] = {}
 
-            if size_result.get('status') == 'success' and size_result.get('data', {}).get('result'):
-                collected = True
+            db_collected = size_result.get('status') == 'success' and bool(size_result.get('data', {}).get('result'))
+            collected = collected and db_collected
+            if db_collected:
                 for item in size_result['data']['result']:
                     schema_name = item['metric'].get('schema_name', 'unknown')
                     table_name = item['metric'].get('table_name', 'unknown')
@@ -2013,7 +2046,7 @@ class PostgresReportGenerator:
                 postmaster_startup_time = datetime.fromtimestamp(postmaster_startup_epoch).isoformat()
 
         unused_indexes_by_db = {}
-        collected = False  # the unused-index metric had rows for this node
+        collected = bool(databases)  # every database needs source rows to support an all-clear
         for db_name in databases:
             # Get index definitions from Postgres sink database for this specific database
             index_definitions = self.get_index_definitions_from_sink(db_name)
@@ -2047,8 +2080,9 @@ class PostgresReportGenerator:
                 f'min_over_time(timestamp(pgwatch_unused_indexes_idx_scan{{{db_sel}}})[{self.H002_LOOKBACK}:{self.H002_STEP}])')
 
             unused_indexes = []
-            if unused_result.get('status') == 'success' and unused_result.get('data', {}).get('result'):
-                collected = True
+            db_collected = unused_result.get('status') == 'success' and bool(unused_result.get('data', {}).get('result'))
+            collected = collected and db_collected
+            if db_collected:
                 for item in unused_result['data']['result']:
                     schema_name = item['metric'].get('schema_name', 'unknown')
                     table_name = item['metric'].get('table_name', 'unknown')
@@ -2258,29 +2292,25 @@ class PostgresReportGenerator:
         # Get all databases
         databases = self.get_all_databases(cluster, node_name)
 
-        # Database sizes by datname, and by pgwatch's source name (dbname): the redundant_indexes
-        # series carry the source name, which is not the database's name on managed platforms.
+        # Match database sizes by the database name, never the monitoring source name.
         db_sizes_query = f'last_over_time(pgwatch_db_size_size_b{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"}}[3h])'
         db_sizes_result = self.query_instant(db_sizes_query)
         database_sizes = {}
-        source_sizes = {}
 
         if db_sizes_result.get('status') == 'success' and db_sizes_result.get('data', {}).get('result'):
             for result in db_sizes_result['data']['result']:
                 db_name = result['metric'].get('datname', 'unknown')
                 size_bytes = float(result['value'][1])
                 database_sizes[db_name] = size_bytes
-                if result['metric'].get('dbname'):
-                    source_sizes[result['metric']['dbname']] = size_bytes
 
         redundant_indexes_by_db = {}
-        collected = False  # the redundant-index metric had rows for this node
+        collected = bool(databases)  # every database needs source rows to support an all-clear
         for db_name in databases:
             # Fetch index definitions from the sink for this database (used to aid remediation)
             index_definitions = self.get_index_definitions_from_sink(db_name)
             # Query redundant indexes for each database using last_over_time to get most recent value
-            redundant_indexes_query = f'last_over_time(pgwatch_redundant_indexes_index_size_bytes{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", dbname="{_esc(db_name)}"}}[3h])'
-            sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", dbname="{_esc(db_name)}"'
+            redundant_indexes_query = f'last_over_time(pgwatch_redundant_indexes_index_size_bytes{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", real_dbname="{_esc(db_name)}"}}[3h])'
+            sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", real_dbname="{_esc(db_name)}"'
             candidates = self._h004_latest_series(
                 self.query_instant(redundant_indexes_query),
                 f'tlast_over_time(pgwatch_redundant_indexes_index_size_bytes{{{sel}}}[3h])')
@@ -2299,8 +2329,8 @@ class PostgresReportGenerator:
             total_size = 0
             real_db = db_name
 
+            collected = collected and bool(candidates)
             if candidates:
-                collected = True
                 for item in candidates:
                     schema_name = item['metric'].get('schema_name', 'unknown')
                     table_name = item['metric'].get('table_name', 'unknown')
@@ -2318,9 +2348,9 @@ class PostgresReportGenerator:
 
                     # The same row's other columns: the candidate's series by all its labels (#483),
                     # else by the index alone (a store that labels the columns differently).
-                    _idx_filter = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", dbname="{_esc(db_name)}", schema_name="{_esc(schema_name)}", table_name="{_esc(table_name)}", index_name="{_esc(index_name)}"'
+                    _idx_filter = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", real_dbname="{_esc(db_name)}", schema_name="{_esc(schema_name)}", table_name="{_esc(table_name)}", index_name="{_esc(index_name)}"'
                     _series_filter = ", ".join(f'{k}="{_esc(v)}"' for k, v in self._h004_series_labels(
-                        dict({"cluster": cluster, "node_name": node_name, "dbname": db_name}, **item['metric'])))
+                        dict({"cluster": cluster, "node_name": node_name, "real_dbname": db_name}, **item['metric'])))
 
                     def _column(name: str) -> Optional[float]:
                         for flt in (_series_filter, _idx_filter):
@@ -2389,7 +2419,7 @@ class PostgresReportGenerator:
                     for cover in idx["redundant_to"]:
                         cover["also_unused"] = self._h004_qualified(cover["index_name"], idx["schema_name"]) in unused
 
-            db_size_bytes = database_sizes.get(real_db) or source_sizes.get(db_name, 0)
+            db_size_bytes = database_sizes.get(real_db, 0)
             entry = {
                 "redundant_indexes": redundant_indexes,
                 "total_count": len(redundant_indexes),
@@ -3185,6 +3215,8 @@ class PostgresReportGenerator:
                              step: str) -> Optional[List[Dict[str, Any]]]:
         """A range query's result, or None when it failed (query_range answers [] then too, which
         would read as "no readings")."""
+        if self.mon:
+            return self.mon.query_range_or_none(query, start_time.timestamp(), end_time.timestamp(), step)
         params = {'query': query, 'start': start_time.timestamp(), 'end': end_time.timestamp(), 'step': step}
         try:
             response = requests.get(f"{self.base_url}/query_range", params=params, auth=self.auth, timeout=30)
@@ -3497,7 +3529,7 @@ class PostgresReportGenerator:
         for row in (result.get('data') or {}).get('result') or []:
             metric = row.get('metric') or {}
             if db_name is not None and db_name not in (
-                    metric.get('real_dbname'), metric.get('datname'), metric.get('dbname')):
+                    metric.get('real_dbname'), metric.get('datname')):
                 continue
             schema, index = metric.get('schema_name', ''), metric.get('index_name', '')
             if "$other$" in (schema, index):
@@ -5383,12 +5415,12 @@ class PostgresReportGenerator:
         node = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
         seconds = int(timeline[-1] - timeline[0] + 3600)
         try:
-            ranked = self.query_instant(
-                f"topk({k005_facts.TABLE_CANDIDATES}, sum by (datname, schema, table_name) "
-                # pgwatch sums the tables past its top 100 into schema "$other$": not a table. Ranked at the
-                # window's end, as the counters are read.
-                f"(increase(pgwatch_table_stats_n_tup_upd{{{node}, schema!=\"$other$\"}}[{seconds}s] "
-                f"@ {int(timeline[-1])})) > 0)")
+            # pgwatch sums the tables past its top 100 into schema "$other$": not a table. Ranked at the
+            # window's end, as the counters are read.
+            def ranking(at: str) -> str:
+                return (f"topk({k005_facts.TABLE_CANDIDATES}, sum by (datname, schema, table_name) "
+                        f"(increase(pgwatch_table_stats_n_tup_upd{{{node}, schema!=\"$other$\"}}[{seconds}s]{at})) > 0)")
+            ranked = self._instant_at(ranking(""), timeline[-1], vm_query=ranking(f" @ {int(timeline[-1])}"))
         except Exception as e:
             out["tables_error"] = str(e)[:200]
             return []
@@ -5435,9 +5467,13 @@ class PostgresReportGenerator:
         """This run's hourly timeline (each stamp the end of its hour), ending at `_run_window_end`."""
         return self._build_timeline(self._run_window_end(), hours, 3600)[1]
 
-    def _instant_at(self, query: str, at: int) -> Dict[str, Any]:
-        """An instant query evaluated at `at` (the PromQL `@` modifier), not at the time of the call."""
-        return self.query_instant(f"{query} @ {int(at)}")
+    def _instant_at(self, query: str, at: int, vm_query: Optional[str] = None) -> Dict[str, Any]:
+        """An instant query evaluated at `at`, not at the time of the call. pgai-mon evaluates `query`
+        at that time (its PromQL subset has no `@` modifier); VictoriaMetrics gets `vm_query`, by
+        default `query` with the `@` modifier."""
+        if self.mon:
+            return self.mon.query_instant(query, at=int(at))
+        return self.query_instant(vm_query if vm_query is not None else f"{query} @ {int(at)}")
 
     def _kblocks_settings(self, cluster: str, node_name: str, timeline: List[int]) -> Dict[str, Any]:
         """block_size and track_io_timing from monitoring at the window's end, and whether
@@ -5450,9 +5486,10 @@ class PostgresReportGenerator:
             # Each value is its own series (setting_value is a label): the time of each series' last reading
             # tells the value now from one it replaced within the lookback. Older pgwatch configs keep the
             # tag_ prefix on the label (as K004 and K005 read it).
-            return self.query_instant(" or ".join(
-                f'tlast_over_time(pgwatch_settings_configured{{{where}, {label}=~"{kblocks_facts.SETTING_PATTERN}"}}'
-                f'[{lookback}]) @ {int(end)}' for label in ("setting_name", "tag_setting_name")))
+            parts = [f'tlast_over_time(pgwatch_settings_configured{{{where}, {label}=~"{kblocks_facts.SETTING_PATTERN}"}}'
+                     f'[{lookback}])' for label in ("setting_name", "tag_setting_name")]
+            return self._instant_at(" or ".join(parts), end,
+                                    vm_query=" or ".join(f"{part} @ {int(end)}" for part in parts))
 
         return kblocks_facts.settings_facts(latest("3h"), latest(f"{len(timeline)}h"))
 
@@ -5598,7 +5635,13 @@ class PostgresReportGenerator:
         cache = self.__dict__.setdefault("_chart_cache", {})
         key = ("scrape_targets", str(cluster))
         if key not in cache:
-            cache[key] = kblocks_facts.scrape_targets(self._instant_at("up", self._run_window_end()), cluster)
+            # pgai-mon's `up` is one series per source with no cluster label: the sources file says
+            # which of them belong to another cluster.
+            other = ({src["name"] for src in read_sources(self.sources_path)
+                      if src.get("name") and src.get("cluster") not in (None, "", cluster)}
+                     if self.mon and cluster is not None else set())
+            cache[key] = kblocks_facts.scrape_targets(self._instant_at("up", self._run_window_end()), cluster,
+                                                      other)
         targets, reason = cache[key]
         report.pop("scrape_targets", None)
         report.pop("scrape_targets_error", None)
@@ -6275,7 +6318,7 @@ class PostgresReportGenerator:
         Dict[str, Any]]:
         """
         Get pg_stat_statements metrics data between two time points.
-        Adapted from the logic in monitoring_flask_backend/app.py get_pgss_metrics_csv().
+        Adapted from the logic in old/monitoring_flask_backend/app.py get_pgss_metrics_csv().
 
         Args:
             cluster: Cluster name
@@ -6358,6 +6401,8 @@ class PostgresReportGenerator:
         Returns:
             List of query results
         """
+        if self.mon:
+            return self.mon.query_range(query, start_time.timestamp(), end_time.timestamp(), step)
         params = {
             'query': query,
             'start': start_time.timestamp(),
@@ -6383,7 +6428,7 @@ class PostgresReportGenerator:
                            metric_mapping: Dict[str, str]) -> List[Dict[str, Any]]:
         """
         Process pg_stat_statements data and calculate differences between start and end times.
-        Adapted from the logic in monitoring_flask_backend/app.py process_pgss_data().
+        Adapted from the logic in old/monitoring_flask_backend/app.py process_pgss_data().
         """
         # Convert Prometheus data to dictionaries
         start_metrics = self._prometheus_to_dict(start_data, start_time)
@@ -6465,7 +6510,7 @@ class PostgresReportGenerator:
     def _prometheus_to_dict(self, prom_data: List[Dict], timestamp: datetime) -> Dict:
         """
         Convert Prometheus API response to dictionary keyed by query identifiers.
-        Adapted from the logic in monitoring_flask_backend/app.py prometheus_to_dict().
+        Adapted from the logic in old/monitoring_flask_backend/app.py prometheus_to_dict().
         """
         if not prom_data:
             return {}
@@ -6663,7 +6708,7 @@ class PostgresReportGenerator:
                 for qid, value in _summed(f"sum by (queryid) (increase({metric}{f_q}[1h]))").items():
                     if qid in per_query:
                         per_query[qid][key] = value
-            texts = self._k003_texts(db_name, queryids)
+            texts = self._k003_texts(db_name, queryids, cluster, node_name)
             for qid, text in texts.items():
                 per_query[qid]["query_text"] = _one_line(text, K003_TEXT_CHARS)
                 per_query[qid]["is_monitoring"] = MONITORING_MARKER in text
@@ -6672,17 +6717,24 @@ class PostgresReportGenerator:
                     per_query[qid]["relations"] = relations
         return {"per_query": per_query, "summary": summary}
 
-    def _k003_texts(self, db_name: str, queryids: List[str]) -> Dict[str, str]:
+    def _k003_texts(self, db_name: str, queryids: List[str], cluster: Optional[str] = None,
+                    node_name: Optional[str] = None) -> Dict[str, str]:
         """The statements' texts from the sink: this database first, then any (the sink's dbname can
         differ from Prometheus's datname). Empty when the sink is not reachable."""
-        by_db = getattr(self, "_k003_text_cache", None)
-        if by_db is None:  # one sink read per report, not one per database
+        # One sink read per report and node, not one per database. The texts are this report's node's
+        # (#406): K004-K008 run after K003 has read every node of the unit, so the node is passed in,
+        # never taken from the last read.
+        cached = getattr(self, "_k003_text_cache", None)
+        if cached is not None and cached[0] == (cluster, node_name):
+            by_db = cached[1]
+        else:
             try:
-                by_db = self.get_queryid_queries_from_sink(K003_TEXT_FETCH_CHARS) or {}
+                by_db = self.get_queryid_queries_from_sink(K003_TEXT_FETCH_CHARS, cluster=cluster,
+                                                           node_name=node_name) or {}
             except Exception as e:
                 logger.warning(f"K003 statement texts unavailable: {e}")
                 by_db = {}
-            self._k003_text_cache = by_db
+            self._k003_text_cache = ((cluster, node_name), by_db)
         out: Dict[str, str] = {}
         for qid in queryids:
             text = (by_db.get(db_name) or {}).get(qid)
@@ -6899,7 +6951,7 @@ class PostgresReportGenerator:
             host: Primary host identifier (used if all_hosts not provided)
             all_hosts: Optional dict with 'primary' and 'standbys' keys for multi-node reports
             postgres_version: Optional Postgres version info to include at report level
-            collected: The check's source metric had rows for the node. Only then does an
+            collected: The check's source metric returned rows for every covered database. Only then does an
                 empty report say "nothing found" (`available: true`).
 
         Returns:
@@ -7378,7 +7430,8 @@ class PostgresReportGenerator:
         }
         return descriptions.get(metric_name, '')
 
-    def generate_all_reports(self, cluster: str = "local", node_name: str = None, combine_nodes: bool = True) -> Dict[str, Any]:
+    def generate_all_reports(self, cluster: str = "local", node_name: str = None, combine_nodes: bool = True,
+                             reporting_nodes: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Generate all reports.
 
@@ -7386,6 +7439,7 @@ class PostgresReportGenerator:
             cluster: Cluster name
             node_name: Node name (if None and combine_nodes=True, will query all nodes)
             combine_nodes: If True, combine primary and replica reports into single report
+            reporting_nodes: Nodes of one reporting unit, discovered before generation
 
         Returns:
             Dictionary containing all reports
@@ -7398,7 +7452,7 @@ class PostgresReportGenerator:
         # Determine which nodes to process
         if combine_nodes and node_name is None:
             # Get all nodes and combine them
-            all_nodes = self.get_all_nodes(cluster)
+            all_nodes = reporting_nodes if reporting_nodes is not None else self.get_all_nodes(cluster)
             nodes_to_process = []
             if all_nodes["primary"]:
                 nodes_to_process.append(all_nodes["primary"])
@@ -7721,11 +7775,39 @@ class PostgresReportGenerator:
 
         return queryids_by_db
 
+    # pg_stat_statements metrics of the per-query files (matching Dashboard 3): file key -> metric
+    PGSS_QUERY_METRICS = {
+        'calls': 'pgwatch_pg_stat_statements_calls',
+        'exec_time_ms': 'pgwatch_pg_stat_statements_exec_time_total',
+        'plan_time_ms': 'pgwatch_pg_stat_statements_plan_time_total',
+        'rows': 'pgwatch_pg_stat_statements_rows',
+        'shared_blks_hit_bytes': 'pgwatch_pg_stat_statements_shared_bytes_hit_total',
+        'shared_blks_read_bytes': 'pgwatch_pg_stat_statements_shared_bytes_read_total',
+        'shared_blks_dirtied_bytes': 'pgwatch_pg_stat_statements_shared_bytes_dirtied_total',
+        'shared_blks_written_bytes': 'pgwatch_pg_stat_statements_shared_bytes_written_total',
+        'wal_bytes': 'pgwatch_pg_stat_statements_wal_bytes',
+        'wal_fpi': 'pgwatch_pg_stat_statements_wal_fpi',
+        'wal_records': 'pgwatch_pg_stat_statements_wal_records',
+        'temp_bytes_read': 'pgwatch_pg_stat_statements_temp_bytes_read',
+        'temp_bytes_written': 'pgwatch_pg_stat_statements_temp_bytes_written',
+        'blk_read_time_ms': 'pgwatch_pg_stat_statements_block_read_total',
+        'blk_write_time_ms': 'pgwatch_pg_stat_statements_block_write_total',
+        'jit_generation_time_ms': 'pgwatch_pg_stat_statements_jit_generation_time',
+        'jit_inlining_time_ms': 'pgwatch_pg_stat_statements_jit_inlining_time',
+        'jit_optimization_time_ms': 'pgwatch_pg_stat_statements_jit_optimization_time',
+        'jit_emission_time_ms': 'pgwatch_pg_stat_statements_jit_emission_time',
+    }
+
+    # Statement ids per batched query: bounds the series each query reads on pgai-mon (#524)
+    QUERYID_CHUNK = 100
+
     def get_query_metrics_from_prometheus(self, cluster: str, node_name: str, db_name: str,
                                           queryid: str, hours: int = 24) -> Dict[str, Any]:
         """
         Get all pg_stat_statements metrics for a specific query directly from Prometheus.
         Fetches daily totals for all metrics shown on Dashboard 3 (Single queryid analysis).
+        The per-query files use get_queries_metrics_from_prometheus (#524); this one stays as
+        the per-statement reference the tests compare it with.
 
         Args:
             cluster: Cluster name
@@ -7753,31 +7835,8 @@ class PostgresReportGenerator:
         end_s = self._run_window_end()
         start_s = end_s - (hours * 3600)  # Exact hours back from end
 
-        # All pg_stat_statements metrics to fetch (matching Dashboard 3)
-        pgss_metrics = {
-            'calls': 'pgwatch_pg_stat_statements_calls',
-            'exec_time_ms': 'pgwatch_pg_stat_statements_exec_time_total',
-            'plan_time_ms': 'pgwatch_pg_stat_statements_plan_time_total',
-            'rows': 'pgwatch_pg_stat_statements_rows',
-            'shared_blks_hit_bytes': 'pgwatch_pg_stat_statements_shared_bytes_hit_total',
-            'shared_blks_read_bytes': 'pgwatch_pg_stat_statements_shared_bytes_read_total',
-            'shared_blks_dirtied_bytes': 'pgwatch_pg_stat_statements_shared_bytes_dirtied_total',
-            'shared_blks_written_bytes': 'pgwatch_pg_stat_statements_shared_bytes_written_total',
-            'wal_bytes': 'pgwatch_pg_stat_statements_wal_bytes',
-            'wal_fpi': 'pgwatch_pg_stat_statements_wal_fpi',
-            'wal_records': 'pgwatch_pg_stat_statements_wal_records',
-            'temp_bytes_read': 'pgwatch_pg_stat_statements_temp_bytes_read',
-            'temp_bytes_written': 'pgwatch_pg_stat_statements_temp_bytes_written',
-            'blk_read_time_ms': 'pgwatch_pg_stat_statements_block_read_total',
-            'blk_write_time_ms': 'pgwatch_pg_stat_statements_block_write_total',
-            'jit_generation_time_ms': 'pgwatch_pg_stat_statements_jit_generation_time',
-            'jit_inlining_time_ms': 'pgwatch_pg_stat_statements_jit_inlining_time',
-            'jit_optimization_time_ms': 'pgwatch_pg_stat_statements_jit_optimization_time',
-            'jit_emission_time_ms': 'pgwatch_pg_stat_statements_jit_emission_time',
-        }
-
         # Fetch each metric
-        for metric_key, metric_name in pgss_metrics.items():
+        for metric_key, metric_name in self.PGSS_QUERY_METRICS.items():
             try:
                 # Query for total increase over the time range
                 query = f'sum(increase({metric_name}{filter_str}[{hours}h]))'
@@ -7803,6 +7862,43 @@ class PostgresReportGenerator:
 
         return metrics
 
+    def get_queries_metrics_from_prometheus(self, cluster: str, node_name: str, queryids: Sequence[str],
+                                            hours: int = 24) -> Dict[Tuple[str, str], Dict[str, float]]:
+        """The per-query file metrics of many statements on one node: {(datname, queryid): metrics},
+        the same values get_query_metrics_from_prometheus returns for each one (non-zero only).
+        One instant query per metric and chunk of QUERYID_CHUNK statements, instead of one per
+        metric, statement and database (#524). A failed query leaves that metric out for its chunk."""
+        _esc = self._escape_promql_label
+        ids = sorted(set(str(q) for q in queryids if q))
+        out: Dict[Tuple[str, str], Dict[str, float]] = {}
+        for i in range(0, len(ids), self.QUERYID_CHUNK):
+            chunk = ids[i:i + self.QUERYID_CHUNK]
+            # PromQL anchors =~; queryids are integers, the escape covers anything else
+            alt = '|'.join(re.sub(r'([\\.+*?()|\[\]{}^$])', r'\\\1', q) for q in chunk)
+            filter_str = (f'{{cluster="{_esc(cluster)}",node_name="{_esc(node_name)}",'
+                          f'queryid=~"{_esc(alt)}"}}')
+            for metric_key, metric_name in self.PGSS_QUERY_METRICS.items():
+                try:
+                    result = self.query_instant(
+                        f'sum by (datname, queryid) (increase({metric_name}{filter_str}[{hours}h]))')
+                except Exception as e:
+                    logger.error(f"Query error: {e}")
+                    result = {}
+                if not isinstance(result, dict) or result.get('status') != 'success':
+                    logger.warning(f"Per-query files: {metric_key} on node {node_name} failed for "
+                                   f"{len(chunk)} statements; left out of their files")
+                    continue
+                for item in (result.get('data') or {}).get('result') or []:
+                    labels = item.get('metric') or {}
+                    try:
+                        value = float(item['value'][1]) if item.get('value') else 0
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    if value > 0:
+                        key = (labels.get('datname', ''), labels.get('queryid', ''))
+                        out.setdefault(key, {})[metric_key] = value
+        return out
+
     def generate_per_query_jsons(self, reports: Dict[str, Any], cluster: str,
                                  node_name: str = None,
                                  # 640 KB should be enough for anybody
@@ -7812,7 +7908,10 @@ class PostgresReportGenerator:
                                  include_cluster_prefix: bool = True,
                                  api_url: str = None,
                                  token: str = None,
-                                 report_id: str = None) -> List[Dict[str, Any]]:
+                                 report_id: str = None,
+                                 reporting_nodes: Optional[Dict[str, Any]] = None,
+                                 report_cluster: Optional[str] = None,
+                                 file_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Generate individual JSON files for each query mentioned in hourly reports.
         Fetches all metrics directly from Prometheus (matching Dashboard 3).
@@ -7825,6 +7924,9 @@ class PostgresReportGenerator:
             hours: Number of hours for metric aggregation (default: 24)
             write_immediately: If True, write files immediately to reduce memory usage
             include_cluster_prefix: If True, prefix per-query filenames with "<cluster>_".
+            reporting_nodes: Nodes of one reporting unit; no second topology discovery
+            report_cluster: Output identity of that unit; cluster remains the metric label
+            file_prefix: Filename prefix allocated across all reporting units of this run
             api_url: API URL for uploads (only used if write_immediately is True)
             token: API token for uploads (only used if write_immediately is True)
             report_id: Report ID for uploads (only used if write_immediately is True)
@@ -7843,7 +7945,7 @@ class PostgresReportGenerator:
 
         # Determine which nodes to include (match generate_all_reports logic)
         if node_name is None:
-            nodes = self.get_all_nodes(cluster)
+            nodes = reporting_nodes if reporting_nodes is not None else self.get_all_nodes(cluster)
             nodes_to_process: List[str] = []
             if nodes.get("primary"):
                 nodes_to_process.append(nodes["primary"])
@@ -7863,7 +7965,18 @@ class PostgresReportGenerator:
         # prometheus (datname like 'target_database') and sink (dbname like 'target-database')
         db_names_list = list(queryids_by_db.keys())
         logger.info(f"Fetching query texts for {len(db_names_list)} database(s): {db_names_list}")
-        query_texts = self.get_queryid_queries_from_sink(query_text_limit, db_names=None)
+        query_texts = {}
+        if report_cluster is None or report_cluster == cluster:
+            query_texts = self.get_queryid_queries_from_sink(query_text_limit, db_names=None,
+                                                         cluster=cluster, node_name=node_name)
+        else:
+            for n in nodes_to_process:
+                texts = self.get_queryid_queries_from_sink(query_text_limit, db_names=None,
+                                                         cluster=cluster, node_name=n)
+                for db, queries in texts.items():
+                    target = query_texts.setdefault(db, {})
+                    for qid, text in queries.items():
+                        target.setdefault(qid, text)
 
         query_files = []
         # Invert {db: set(queryid)} -> {queryid: set(db)}
@@ -7876,6 +7989,17 @@ class PostgresReportGenerator:
 
         total_queries = len(dbs_by_queryid)
         processed = 0
+
+        # Every statement's metrics, per node, in a few queries (#524)
+        metrics_by_node = {n: self.get_queries_metrics_from_prometheus(cluster, n, list(dbs_by_queryid), hours=hours)
+                           for n in nodes_to_process}
+        end_s = self._floor_hour(int(time.time()))
+        start_s = end_s - (hours * 3600)
+        time_range = {
+            'hours': hours,
+            'start_time': datetime.fromtimestamp(start_s).isoformat(),
+            'end_time': datetime.fromtimestamp(end_s).isoformat()
+        }
 
         # Process deterministically (helps debugging)
         for queryid in sorted(dbs_by_queryid.keys()):
@@ -7902,32 +8026,23 @@ class PostgresReportGenerator:
 
             # Build results: results[node_name][db_name] = {"metrics": {...}}
             results_by_node: Dict[str, Dict[str, Any]] = {}
-            time_range = None
-
             for n in nodes_to_process:
-                node_block: Dict[str, Any] = {}
-                for db_name in dbs_for_query:
-                    metrics = self.get_query_metrics_from_prometheus(
-                        cluster, n, db_name, queryid, hours=hours
-                    )
-                    # Pull out time_range once and keep per-db metrics clean
-                    if time_range is None and isinstance(metrics, dict):
-                        time_range = metrics.pop("time_range", None)
-                    elif isinstance(metrics, dict):
-                        metrics.pop("time_range", None)
-
-                    node_block[db_name] = {"metrics": metrics}
-                results_by_node[n] = node_block
+                results_by_node[n] = {db_name: {"metrics": dict(metrics_by_node[n].get((db_name, queryid), {}))}
+                                      for db_name in dbs_for_query}
 
             # Create filename (match per-check report prefix logic)
             # - Single-cluster: query_<queryid>.json
             # - Multi-cluster:  <cluster>_query_<queryid>.json
-            filename = f"{cluster}_query_{queryid}.json" if include_cluster_prefix else f"query_{queryid}.json"
+            output_cluster = report_cluster if report_cluster is not None else cluster
+            prefix = file_prefix
+            if prefix is None:
+                prefix = quote(output_cluster, safe="") if output_cluster != cluster else cluster
+            filename = f"{prefix}_query_{queryid}.json" if include_cluster_prefix else f"query_{queryid}.json"
 
             # Build the final JSON object (keep timestamptz as the last field)
             now = datetime.now(timezone.utc).isoformat()
             query_data = {
-                "cluster_id": cluster,
+                "cluster_id": output_cluster,
                 "query_id": queryid,
                 "query_text": query_text,
                 "nodes": nodes,
@@ -7998,16 +8113,16 @@ class PostgresReportGenerator:
 
         return sorted(list(cluster_set))
 
-    def get_all_nodes(self, cluster: str = "local") -> Dict[str, List[str]]:
+    def get_reporting_units(self, cluster: str = "local") -> List[Dict[str, Any]]:
         """
-        Get all nodes (primary and replicas) from the metrics.
+        Group each confirmed primary with its physical standbys.
         Uses pgwatch_db_stats_in_recovery_int to determine primary vs standby.
 
         Args:
             cluster: Cluster name
 
         Returns:
-            Dictionary with 'primary' and 'standbys' keys containing node names
+            Reporting names and node blocks; metric queries still use the original cluster
         """
         _esc = self._escape_promql_label
         # Query for all nodes in the cluster using last_over_time
@@ -8033,30 +8148,72 @@ class PostgresReportGenerator:
 
         # Use pgwatch_db_stats_in_recovery_int to determine primary vs standby
         # in_recovery = 0 means primary, in_recovery = 1 means standby
+        unknown_nodes = []
+        primaries = []
+        system_ids = {}
         for node_name in node_list:
             recovery_query = f'last_over_time(pgwatch_db_stats_in_recovery_int{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"}}[3h])'
             recovery_result = self.query_instant(recovery_query)
 
-            is_standby = False
-            if recovery_result.get('status') == 'success' and recovery_result.get('data', {}).get('result'):
-                if recovery_result['data']['result']:
-                    in_recovery_value = float(recovery_result['data']['result'][0]['value'][1])
-                    is_standby = (in_recovery_value > 0)
-                    logger.info(f"Node '{node_name}': in_recovery={int(in_recovery_value)} ({'standby' if is_standby else 'primary'})")
+            if recovery_result.get('status') != 'success' or not recovery_result.get('data', {}).get('result'):
+                unknown_nodes.append(node_name)
+                continue
+
+            rows = recovery_result['data']['result']
+            # pgai-mon labels these rows with pg_control_system()'s system identifier.
+            # Keep it as text: converting a 64-bit identifier to float loses bits.
+            ids = {row.get('metric', {}).get('sys_id') for row in rows}
+            if len(ids) == 1 and next(iter(ids)):
+                system_ids[node_name] = next(iter(ids))
+            in_recovery_value = float(recovery_result['data']['result'][0]['value'][1])
+            is_standby = (in_recovery_value > 0)
+            logger.info(f"Node '{node_name}': in_recovery={int(in_recovery_value)} ({'standby' if is_standby else 'primary'})")
 
             if is_standby:
                 nodes["standbys"].append(node_name)
             else:
-                # First non-standby node becomes primary
+                primaries.append(node_name)
+                if nodes["primary"] is None:
+                    nodes["primary"] = node_name
+
+        if unknown_nodes:
+            logger.warning(f"Nodes with unknown roles in cluster '{cluster}' (no recovery data): {unknown_nodes}")
+            # Preserve the old fallback without displacing a confirmed primary.
+            for node_name in unknown_nodes:
                 if nodes["primary"] is None:
                     nodes["primary"] = node_name
                 else:
-                    # If we have multiple primaries (shouldn't happen), treat as replicas
-                    logger.warning(f"Multiple primary nodes detected, treating '{node_name}' as replica")
                     nodes["standbys"].append(node_name)
+            nodes["standbys"].sort()
 
-        logger.info(f"Result: primary={nodes['primary']}, replicas={nodes['standbys']}")
-        return nodes
+        if len(primaries) <= 1:
+            logger.info(f"Result: primary={nodes['primary']}, replicas={nodes['standbys']}")
+            return [{"cluster": cluster, "nodes": nodes}]
+
+        units = [{"cluster": f"{cluster}/{primary}",
+                  "nodes": {"primary": primary, "standbys": []}} for primary in primaries]
+        unassigned = []
+        for standby in nodes["standbys"]:
+            matches = [unit for unit in units
+                       if standby not in unknown_nodes and system_ids.get(standby)
+                       and system_ids.get(unit["nodes"]["primary"]) == system_ids[standby]]
+            if len(matches) == 1:
+                matches[0]["nodes"]["standbys"].append(standby)
+            else:
+                units[0]["nodes"]["standbys"].append(standby)
+                unassigned.append(standby)
+        kept = (f"Nodes without a unique primary assignment: {unassigned}; "
+                f"keeping them with first primary '{primaries[0]}'. ") if unassigned else ""
+        logger.warning(
+            f"Multiple primary nodes detected in cluster '{cluster}': {primaries}; "
+            f"generating one report per primary. {kept}"
+            "Assign unrelated nodes separate clusters with mon targets add --cluster <name> "
+            "(custom_tags.cluster in instances.yml for existing targets).")
+        return units
+
+    def get_all_nodes(self, cluster: str = "local") -> Dict[str, Any]:
+        """Nodes of the first reporting unit, for callers generating a single report."""
+        return self.get_reporting_units(cluster)[0]["nodes"]
 
     def get_all_databases(self, cluster: str = "local", node_name: str = "node-01") -> List[str]:
         """
@@ -8072,7 +8229,7 @@ class PostgresReportGenerator:
         _esc = self._escape_promql_label
         # Build a source-agnostic database list by unifying labels from:
         # 1) Generic per-database metric (wraparound) → datname
-        # 2) Custom index reports (unused/redundant) → dbname
+        # 2) Custom index reports → datname or real_dbname
         # 3) Btree bloat (for completeness) → datname
         databases: List[str] = []
         database_set = set()
@@ -8090,7 +8247,7 @@ class PostgresReportGenerator:
             for item in wrap_res['data']['result']:
                 add_db(item["metric"].get("datname", ""))
 
-        # 2) Custom reports - unused indexes now uses datname, redundant still uses dbname
+        # 2) Custom reports: dbname is the monitoring source, never a database.
         unused_q = f'last_over_time(pgwatch_unused_indexes_index_size_bytes{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"}}[3h])'
         unused_res = self.query_instant(unused_q)
         if unused_res.get('status') == 'success' and unused_res.get('data', {}).get('result'):
@@ -8101,7 +8258,7 @@ class PostgresReportGenerator:
         redun_res = self.query_instant(redun_q)
         if redun_res.get('status') == 'success' and redun_res.get('data', {}).get('result'):
             for item in redun_res['data']['result']:
-                add_db(item["metric"].get("dbname", ""))
+                add_db(item["metric"].get("datname") or item["metric"].get("real_dbname", ""))
 
         # 3) Btree bloat family
         bloat_q = f'last_over_time(pgwatch_pg_btree_bloat_bloat_pct{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"}}[3h])'
@@ -8386,6 +8543,8 @@ def main():
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('--prometheus-url', default='http://sink-prometheus:9090',
                         help='Prometheus URL (default: http://sink-prometheus:9090)')
+    parser.add_argument('--mon-url', default=os.environ.get('PGAI_MON_URL') or None,
+                        help='pgai-mon URL (default: $PGAI_MON_URL); replaces --prometheus-url and --postgres-sink-url')
     parser.add_argument('--postgres-sink-url', default='postgresql://pgwatch@sink-postgres:5432/measurements',
                         help='Postgres sink connection string (default: postgresql://pgwatch@sink-postgres:5432/measurements)')
     parser.add_argument('--cluster', default=None,
@@ -8426,12 +8585,14 @@ def main():
 
     generator = PostgresReportGenerator(
         args.prometheus_url, args.postgres_sink_url, excluded_databases,
-        use_current_time=args.use_current_time, sources_path=args.sources_path
+        use_current_time=args.use_current_time, sources_path=args.sources_path,
+        mon_url=args.mon_url
     )
 
     # Test connection
     if not generator.test_connection():
-        logger.error("Cannot connect to Prometheus. Make sure it's running and accessible.")
+        logger.error("Cannot connect to pgai-mon. Make sure it's running and accessible." if getattr(generator, 'mon', None) else
+                     "Cannot connect to Prometheus. Make sure it's running and accessible.")
         sys.exit(1)
 
     try:
@@ -8454,10 +8615,34 @@ def main():
             else:
                 logger.info(f"Discovered clusters: {clusters_to_process}")
 
-        # Process each cluster
+        reporting_units = []
         for cluster in clusters_to_process:
+            if args.check_id in (None, 'ALL') and not args.no_combine_nodes and args.node_name is None:
+                units = generator.get_reporting_units(cluster)
+                reporting_units.extend((cluster, unit["cluster"], unit["nodes"]) for unit in units)
+            else:
+                reporting_units.append((cluster, cluster, None))
+
+        # Reserve ordinary names first, including names that look like a split unit's suffix.
+        used_prefixes = {cluster for cluster, report_cluster, _ in reporting_units if cluster == report_cluster}
+        file_prefixes = {}
+        for cluster, report_cluster, _ in sorted(reporting_units, key=lambda unit: (unit[0], unit[1])):
+            prefix = cluster
+            if report_cluster != cluster:
+                base = quote(report_cluster, safe="")
+                prefix = base
+                suffix = 2
+                while prefix in used_prefixes:
+                    prefix = f"{base}_{suffix}"
+                    suffix += 1
+                used_prefixes.add(prefix)
+            file_prefixes[(cluster, report_cluster)] = prefix
+
+        # Keep the metric label separate from the reporting unit's output name.
+        for cluster, report_cluster, reporting_nodes in reporting_units:
             logger.info("=" * 60)
-            logger.info(f"Processing cluster: {cluster}")
+            logger.info(f"Processing reporting unit: {report_cluster}")
+            file_prefix = file_prefixes[(cluster, report_cluster)]
             logger.info("=" * 60)
 
             # Set default node_name if not provided and not combining nodes
@@ -8483,7 +8668,8 @@ def main():
                             logger.info(f"Skipping API uploads for cluster {cluster}")
 
                 try:
-                    reports = generator.generate_all_reports(cluster, args.node_name, combine_nodes)
+                    reports = generator.generate_all_reports(cluster, args.node_name, combine_nodes,
+                                                             reporting_nodes=reporting_nodes)
 
                     # Generate per-query JSON files BEFORE deleting reports (needs queryids from reports)
                     # Use write_immediately=True to avoid accumulating all data in memory
@@ -8493,7 +8679,9 @@ def main():
                         # 640 KB should be enough for anybody
                         query_text_limit=66560, hours=24,
                         write_immediately=True,
-                        include_cluster_prefix=(len(clusters_to_process) > 1),
+                        include_cluster_prefix=(len(reporting_units) > 1),
+                        reporting_nodes=reporting_nodes, report_cluster=report_cluster,
+                        file_prefix=file_prefix,
                         api_url=args.api_url if (not args.no_upload and report_id) else None,
                         token=args.token if (not args.no_upload and report_id) else None,
                         report_id=report_id if (not args.no_upload and report_id) else None
@@ -8505,7 +8693,7 @@ def main():
 
                     # Save reports with cluster name prefix
                     for report_key in list(reports.keys()):  # Use list() to avoid dict modification during iteration
-                        output_filename = f"{cluster}_{report_key}.json" if len(clusters_to_process) > 1 else f"{report_key}.json"
+                        output_filename = f"{file_prefix}_{report_key}.json" if len(reporting_units) > 1 else f"{report_key}.json"
                         with open(output_filename, "w") as f:
                             json.dump(reports[report_key], f, indent=2)
                         logger.info(f"Generated report: {output_filename}")

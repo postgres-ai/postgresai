@@ -9,6 +9,7 @@ import {
   registerAasCollection,
   aasSuccessMessage,
   formatPlatformError,
+  aasArmingPath,
 } from "../lib/aas-onboard";
 import { MAX_SURVIVING_RUN, leaks, longestRun, splitAt } from "./redaction-helpers";
 
@@ -21,6 +22,51 @@ function res(ok: boolean, status: number, jsonBody: unknown, textBody = ""): Res
     text: async () => textBody,
   } as unknown as Response;
 }
+
+describe("aasArmingPath", () => {
+  const compose = (name: string) =>
+    fs.readFileSync(path.resolve(import.meta.dir, name), "utf8");
+
+  test("pgai-mon with the instance-jobs runner on is armed for the job channel", () => {
+    expect(aasArmingPath(compose("../../docker-compose.yml"), true)).toEqual({ path: "jobs" });
+    expect(aasArmingPath(compose("fixtures/compose/pgai-mon.yml"), true)).toEqual({ path: "jobs" });
+  });
+
+  test("pgai-mon with the runner off is not armed: one line saying how to turn it on", () => {
+    const r = aasArmingPath(compose("fixtures/compose/pgai-mon.yml"), false);
+    expect("skip" in r).toBe(true);
+    const line = (r as { skip: string }).skip;
+    expect(line).toContain("instance-jobs runner");
+    expect(line).toContain("--instance-jobs");
+    expect(line).toContain("PGAI_INSTANCE_JOBS=true");
+    expect(line).toContain("nothing was registered");
+    expect(line).not.toContain("\n");
+  });
+
+  test("the old stack (or no readable compose) stays on pull, whatever the runner", () => {
+    for (const on of [true, false]) {
+      expect(aasArmingPath(compose("fixtures/compose/old-stack.yml"), on)).toEqual({ path: "pull" });
+      expect(aasArmingPath(null, on)).toEqual({ path: "pull" });
+      expect(aasArmingPath("services: [", on)).toEqual({ path: "pull" });
+    }
+  });
+
+  test("local-install decides before any call, skips without one, and needs Grafana only for pull", () => {
+    const src = fs.readFileSync(path.resolve(import.meta.dir, "../bin/postgres-ai.ts"), "utf8");
+    const decide = src.indexOf("aasArmingPath(");
+    const register = src.indexOf("await registerAasCollection(");
+    expect(decide).toBeGreaterThan(0);
+    expect(register).toBeGreaterThan(decide);
+    expect(src.slice(decide, register)).toContain("instanceJobsProfileEnabled(readComposeProfiles(projectDir))");
+    // The skip branch only prints: it neither sets an exit code nor calls out.
+    const branch = src.slice(src.indexOf('if ("skip" in aasArming)', decide), src.indexOf("} else if (aasArming.path", decide));
+    expect(branch).not.toContain("exitCode");
+    expect(branch).not.toContain("await ");
+    expect(src).toContain('} else if (aasArming.path === "pull" && !grafanaOn) {');
+    expect(src.slice(register, register + 450)).toContain("path: aasArming.path");
+    expect(src.slice(register, register + 450)).toContain("grafanaUrl: grafanaUrl(projectDir)");
+  });
+});
 
 describe("parseVcpus", () => {
   test("non-positive / junk → 0 (the 'unknown' fallback)", () => {
@@ -133,7 +179,8 @@ describe("registerAasCollection", () => {
     expect(rpc).toBeDefined();
     expect(rpc!.url).toBe("https://api.test/rpc/monitoring_instance_aas_register");
     const body = JSON.parse(rpc!.body!);
-    expect(body).toMatchObject({
+    // Exactly these keys: the pull request is what it always was.
+    expect(body).toEqual({
       api_token: "apikey-1",
       instance_id: "inst-123",
       sa_token: "glsa_mock_token_xyz",
@@ -145,6 +192,50 @@ describe("registerAasCollection", () => {
     // a fresh SA was created (search found none) and a token minted on its id.
     expect(calls.some((c) => c.url.endsWith("/api/serviceaccounts") && c.method === "POST")).toBe(true);
     expect(calls.some((c) => c.url.match(/\/serviceaccounts\/42\/tokens$/) && c.method === "POST")).toBe(true);
+  });
+
+  test("pull channel uses the install's Grafana port for every request; explicit URL wins", async () => {
+    const saved = process.env.PGAI_GRAFANA_LOCAL_URL;
+    try {
+      for (const override of [undefined, "http://explicit:13002/"]) {
+        if (override) process.env.PGAI_GRAFANA_LOCAL_URL = override;
+        else delete process.env.PGAI_GRAFANA_LOCAL_URL;
+        installFetch();
+        const r = await registerAasCollection("apikey-1", "inst-123", {
+          grafanaPassword: "pw", grafanaUrl: "http://localhost:13001",
+          instancesPath, vcpus: 16, apiBaseUrl: "https://api.test",
+        });
+        expect(r.ok).toBe(true);
+        const grafana = calls.filter((c) => c.url.includes("/api/"));
+        expect(grafana).toHaveLength(4);
+        expect(grafana.every((c) => c.url.startsWith(override ?? "http://localhost:13001/"))).toBe(true);
+        fetchSpy?.mockRestore();
+      }
+    } finally {
+      if (saved === undefined) delete process.env.PGAI_GRAFANA_LOCAL_URL;
+      else process.env.PGAI_GRAFANA_LOCAL_URL = saved;
+    }
+  });
+
+  test("job channel: one RPC call, no sa_token / datasource_id, and no Grafana call at all", async () => {
+    installFetch({ rpc: { ok: true, status: 200, json: { armed_for: "jobs", vcpus: 0, url_pending: false } } });
+    const r = await registerAasCollection("apikey-1", "inst-123", {
+      grafanaPassword: "",
+      instancesPath,
+      vcpus: 0,
+      path: "jobs",
+      apiBaseUrl: "https://api.test",
+    });
+    expect(r).toMatchObject({ ok: true, armedFor: "jobs", vcpus: 0 });
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("https://api.test/rpc/monitoring_instance_aas_register");
+    expect(JSON.parse(calls[0].body!)).toEqual({
+      api_token: "apikey-1",
+      instance_id: "inst-123",
+      cluster_name: "default",
+      node_name: "appdb",
+      vcpus: 0, // the contract's explicit "unknown"
+    });
   });
 
   test("platform error → ok:false, reason carries the status (best-effort, no throw)", async () => {

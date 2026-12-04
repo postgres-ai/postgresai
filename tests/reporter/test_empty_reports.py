@@ -44,8 +44,12 @@ FOUND_NOTHING = {
 
 
 @pytest.fixture(name="generator")
-def fixture_generator() -> PostgresReportGenerator:
-    return PostgresReportGenerator(prometheus_url="http://prom.test", postgres_sink_url="")
+def fixture_generator(request) -> PostgresReportGenerator:
+    generator = PostgresReportGenerator(prometheus_url="http://prom.test", postgres_sink_url="",
+                                        mon_url="http://mon.test" if getattr(request, "param", None) == "pgai-mon" else None)
+    if generator.mon:
+        generator.mon.retries = 0
+    return generator
 
 
 def _annotation(node: dict[str, Any]) -> tuple[Any, Any]:
@@ -148,13 +152,16 @@ FOUND_NOTHING_GENERATORS = {
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("check_id", "method"), sorted(FOUND_NOTHING_GENERATORS.items()))
-def test_prometheus_unreachable_is_not_an_all_clear(
+@pytest.mark.parametrize("generator", ["prometheus", "pgai-mon"], indirect=True)
+def test_metrics_unreachable_is_not_an_all_clear(
     monkeypatch: pytest.MonkeyPatch, generator: PostgresReportGenerator, check_id: str, method: str
 ) -> None:
     def refuse(*args: Any, **kwargs: Any) -> None:
         raise requests.ConnectionError("connection refused")
 
     monkeypatch.setattr(requests, "get", refuse)
+    if generator.mon:
+        monkeypatch.setattr(generator.mon.session, "post", refuse)
     report = getattr(generator, method)("local", "node-1")
     node = report["results"]["node-1"]
     assert node["data"] == {}
@@ -182,7 +189,7 @@ def _index_series(db_label: str, schema_name: str) -> list[dict[str, Any]]:
 INDEX_METRICS = {
     "H001": ("generate_h001_invalid_indexes_report", "pgwatch_pg_invalid_indexes_index_size_bytes", "datname"),
     "H002": ("generate_h002_unused_indexes_report", "pgwatch_unused_indexes_index_size_bytes", "datname"),
-    "H004": ("generate_h004_redundant_indexes_report", "pgwatch_redundant_indexes_index_size_bytes", "dbname"),
+    "H004": ("generate_h004_redundant_indexes_report", "pgwatch_redundant_indexes_index_size_bytes", "real_dbname"),
 }
 
 
@@ -212,6 +219,39 @@ def test_index_checks_say_found_nothing_only_with_rows(
         assert _annotation(node) == (True, FOUND_NOTHING[check_id])
     else:
         assert _annotation(node) == (False, NOT_COLLECTED[check_id])
+    validate_report(report)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("check_id", sorted(INDEX_METRICS))
+@pytest.mark.parametrize("db2_result", ["error", "empty", "missing", "rows"])
+@pytest.mark.parametrize("databases", [["db1", "db2"], ["db2", "db1"], []])
+def test_empty_index_checks_require_every_database(
+    monkeypatch, generator, check_id, db2_result, databases
+) -> None:
+    method, metric, db_label = INDEX_METRICS[check_id]
+
+    def query(query):
+        if metric in query:
+            if f'{db_label}="db2"' in query and db2_result != "rows":
+                return {
+                    "error": {"status": "error", "error": "source query failed"},
+                    "empty": {"status": "success", "data": {"result": []}},
+                    "missing": {"status": "success"},
+                }[db2_result]
+            rows = _index_series(db_label, "pg_catalog")
+            rows[0]["metric"][db_label] = "db2" if f'{db_label}="db2"' in query else "db1"
+            return {"status": "success", "data": {"result": rows}}
+        return {"status": "success", "data": {"result": []}}
+
+    monkeypatch.setattr(generator, "get_all_databases", lambda *args: databases)
+    monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args: PG)
+    monkeypatch.setattr(generator, "query_instant", query)
+    report = getattr(generator, method)("local", "node-1")
+    node = report["results"]["node-1"]
+    assert node["data"] == {}
+    available = bool(databases) and db2_result == "rows"
+    assert _annotation(node) == (available, (FOUND_NOTHING if available else NOT_COLLECTED)[check_id])
     validate_report(report)
 
 

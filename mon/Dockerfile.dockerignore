@@ -1,0 +1,13 @@
+# Build context is the repository root; send only what mon/Dockerfile copies.
+*
+!mon/Cargo.toml
+!mon/Cargo.lock
+!mon/rustfmt.toml
+!mon/src
+!mon/schema
+!mon/sql/macros.sql
+!mon/sql/host_rules.sql
+!mon/docker/pgai-mon.yml
+!mon/examples/pgai-mon.example.yml
+!mon/metrics.yml
+!reporter/certs/rds-global-bundle.pem

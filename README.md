@@ -104,8 +104,8 @@ The `prepare-db` step creates a read-only `postgres_ai_mon` user with minimal pe
 |-----------|---------|
 | **Standalone checkup** | Instant health checks — no setup needed |
 | **Grafana dashboards** | 13+ expert views: Node Overview, Query Analysis, Wait Events, Indexes, Tables, Replication, and more |
-| **Scheduled reports** | 45+ metrics collected continuously via pgwatch |
-| **Metrics collection** | pgwatch v3 + VictoriaMetrics |
+| **Scheduled reports** | 45+ metrics collected continuously via pgai-mon |
+| **Metrics collection** | `pgai-mon`: one Rust binary that collects (pgwatch v3 metric semantics), stores history as Parquet and serves read-only SQL |
 | **AI-ready output** | Structured JSON for Claude, GPT, and other agents |
 | **Claude Code plugin** | Slash commands for health checks in your IDE |
 | **MCP server** | Work with Issues from [console.postgres.ai](https://console.postgres.ai) in AI coding tools |
@@ -250,34 +250,12 @@ postgresai mon health
 
 ## 🔄 Upgrading
 
-> ⚠️ **Breaking change in 0.15.0 — bundled PostgreSQL 15 → 17 requires a data migration.**
+> ⚠️ **Upgrading from the pgwatch + VictoriaMetrics stack starts metric history fresh.**
 >
-> 0.15.0 upgrades the stack's bundled PostgreSQL from 15 to 17 (`sink-postgres`, and on the
-> demo `target-db` / `target-standby`). PostgreSQL's on-disk format is not compatible across major
-> versions, so the new images **refuse to start** on a PostgreSQL 15 data directory — an in-place
-> upgrade will not come up until you migrate the data. Nothing is deleted automatically, and your
-> externally-monitored databases are unaffected, but you must act on the bundled databases before
-> bringing the stack up.
->
-> **`sink-postgres`** stores your historical monitoring measurements, so choose one:
-> - **Preserve history** — while still on the old images, dump it, then restore after the upgrade:
->   ```bash
->   # before `mon stop`/upgrade, with sink-postgres (PG15) running:
->   docker compose exec sink-postgres pg_dumpall -U postgres > sink-pg15.sql
->   # after the stack is on PG17 (sink-postgres recreated empty):
->   docker compose exec -T sink-postgres psql -U postgres < sink-pg15.sql
->   ```
-> - **Start fresh** — remove its volume so PostgreSQL 17 initializes a clean data directory.
->   This **discards all previously collected monitoring measurements** (new metrics accumulate
->   from scratch); find the volume with `docker volume ls | grep sink_postgres_data`, then
->   `docker volume rm <name>` while the stack is stopped.
->
-> The demo `target-db` / `target-standby` hold only throwaway sample data — just reset their
-> volumes the same way (or re-run `postgresai mon local-install --demo` to recreate them).
->
-> Keep the old PostgreSQL 15 volume as a backup until you have verified PostgreSQL 17. The full
-> upgrade steps are below; see also the
-> [monitoring upgrade docs](https://postgres.ai/docs/monitoring/getting-started).
+> `postgresai mon update` switches an install of the old stack to `pgai-mon`: it removes the old
+> stack's containers and starts the new one. Nothing is migrated from the old metric store. The
+> old stack's volumes are kept untouched; `mon update` prints their names and the
+> `docker volume rm` command to remove them once you no longer need them.
 
 To upgrade PostgresAI monitoring to a newer version:
 
@@ -292,33 +270,73 @@ Or if you're using npx:
 npx postgresai@0.15.0 --version  # verify the new version
 ```
 
-### Step 2: Stop running services
+### Step 2: Run `mon update`
+
+Do not stop the stack first. `mon update` starts the new stack only when the old one was
+running; after `mon stop` it leaves the box stopped and you start it with `postgresai mon start`.
 
 ```bash
-postgresai mon stop
-```
-
-### Step 3: Pull new Docker images and restart
-
-`mon update` migrates `.env` (adds any newly-required keys), refreshes `docker-compose.yml` to the new stack version, and pulls images — all while preserving your user-managed `instances.yml`. It does **not** change `PGAI_TAG`, so set the new image tag yourself first — otherwise `mon update` just re-pulls and restarts the *old* version:
-
-```bash
-# In your monitoring directory (typically ~/.postgres_ai/), edit .env and set
-# PGAI_TAG to the version you are upgrading to (it should match your new CLI
-# version), e.g. for the 0.15 line:  PGAI_TAG=0.15.0
 postgresai mon update
-postgresai mon start
 ```
 
-This will:
-- Add any newly required `.env` keys for the newer stack (existing values, your secrets, and `instances.yml` targets are preserved)
-- Refresh `docker-compose.yml` to match the new stack version on non-git installs (e.g. npx / `npm install -g`), backing up the old file as `docker-compose.yml.bak-<oldtag>-<hash>` (the original is never overwritten on repeated runs) — this is what wires newly-required service config such as `VM_AUTH_*` on `sink-prometheus`. The fetched compose is validated before it replaces your working one, so a network proxy/login page can never clobber it. Git checkouts already get this via `git pull`, so it is skipped for them.
-- Pull the Docker images for the `PGAI_TAG` you set
-- Start the services on the new images
+What `mon update` does:
 
-> **Note:** The `.env` file contains configuration for the monitoring stack, including `PGAI_TAG` (the Docker image version tag), `REPLICATOR_PASSWORD` (generated password for the demo standby replication user), `VM_AUTH_USERNAME`, `VM_AUTH_PASSWORD`, and optionally `GF_SECURITY_ADMIN_PASSWORD` (Grafana admin password) and `PGAI_REGISTRY` (custom Docker registry). `postgresai mon local-install` preserves existing `REPLICATOR_PASSWORD` and `VM_AUTH_*` values or generates new ones when they are missing; Docker Compose requires these values and does not use known default passwords. It also holds the VictoriaMetrics admin-endpoint keys `VM_DELETE_AUTH_KEY`, `VM_SNAPSHOT_AUTH_KEY`, `VM_FORCE_MERGE_AUTH_KEY` and `VM_PPROF_AUTH_KEY` (added in 0.17, see #359), which follow the same preserve-or-generate lifecycle and guard the endpoints that can destroy the metrics store.
+| Step | Detail |
+|---|---|
+| Migrates `.env` | Adds keys the new stack requires. Existing values, secrets and `instances.yml` are kept. |
+| Refreshes `docker-compose.yml` | On installs that are not a git checkout. The old file is saved as `docker-compose.yml.bak-<oldtag>-<hash>`. |
+| Sets `PGAI_TAG` | To this CLI's version, as `mon local-install` does, and prints `PGAI_TAG in .env: <old> -> <new>`. `--tag <tag>` runs another tag (the compose file still moves to the CLI's version). On a git checkout, or with `PGAI_SKIP_COMPOSE_REFRESH=1`, the compose file is not the CLI's, so the tag changes only with `--tag`. |
+| Pulls images | For that `PGAI_TAG`. If the pull fails, the old `docker-compose.yml` and `PGAI_TAG` are put back and no container is re-created. |
+| Applies them | A running stack: `docker compose up -d` re-creates the services that changed and those that depend on them, and starts any service of the stack that is stopped. Data volumes are kept. A stopped stack stays stopped: `postgresai mon start` starts it on the new images. Old stack to `pgai-mon`: see below. |
 
-> **In-place upgrade note:** Newer stack versions can require both additional `.env` keys and a matching `docker-compose.yml` (e.g., `VM_AUTH_USERNAME` / `VM_AUTH_PASSWORD` and the `sink-prometheus` auth wiring were added in 0.15 for VictoriaMetrics basic auth). `postgresai mon local-install -y`, `postgresai mon update`, and `postgresai mon update-config` all perform a purely-additive `.env` migration on every run (existing values preserved verbatim; newly-required keys appended with safe random defaults) **and** refresh `docker-compose.yml` to the new stack version on non-git installs (npx / `npm install -g`), backing up the old compose as `docker-compose.yml.bak-<oldtag>-<hash>` (the pristine original is preserved across repeated runs; the fetched compose is validated as a real stack file before it replaces yours). This closes the prior gap where npx upgrades kept a stale 0.14 compose and `sink-prometheus` crashed with `missing "VM_AUTH_USERNAME" env var`. If you run `docker compose` directly and maintain `.env` yourself, add `VM_AUTH_USERNAME=vmauth` and a non-empty `VM_AUTH_PASSWORD` before upgrading, or run `postgresai mon update-config` once to have the CLI fill them in (and refresh the compose) for you. To rotate the VictoriaMetrics auth password, run `VM_AUTH_PASSWORD="$(openssl rand -base64 18)" ./scripts/rotate-vm-auth.sh` from the monitoring directory; the script updates `.env` and recreates `sink-prometheus` plus `grafana` together so datasource provisioning cannot reinsert stale credentials on restart. 0.17 added the VictoriaMetrics admin-endpoint keys the same way (`VM_DELETE_AUTH_KEY`, `VM_SNAPSHOT_AUTH_KEY`, `VM_FORCE_MERGE_AUTH_KEY`, `VM_PPROF_AUTH_KEY`); because those flags live on the `sink-prometheus` command line, `mon update` and `mon update-config` bring that one service in line with the compose file after adding them — a plain `mon restart` is `docker compose restart` and would report success while leaving the old, keyless container running. `rotate-vm-auth.sh` does not touch the admin keys: to rotate one, edit `.env` and run `docker compose up -d --no-deps sink-prometheus` on a running stack (`--no-deps` avoids re-running `config-init`, which would re-seed `prometheus.yml` from the image).
+If the `docker-compose.yml` of the new version cannot be fetched, `mon update` keeps the compose
+file and `PGAI_TAG`, pulls nothing and fails: new images with the old compose file would not work
+together.
+
+### Upgrading from the pgwatch + VictoriaMetrics stack
+
+When the install still runs the old stack, `mon update` switches it to `pgai-mon`:
+
+1. It replaces `docker-compose.yml` (backup: `docker-compose.yml.bak-<oldtag>-<hash>`) and pulls
+   the images of this CLI's version.
+2. It removes the old stack's containers and, if the old stack was running, starts the new one.
+3. It prints the names of the old data volumes, the command that removes them, and the
+   commands that bring the old stack back.
+
+What to expect:
+
+- **History starts empty.** Nothing is copied from VictoriaMetrics. Dashboards fill from the
+  moment of the switch.
+- **The old data stays on disk** in the old stack's Docker volumes until you remove it with the
+  `docker volume rm ...` command that `mon update` printed.
+- **Grafana listens on `127.0.0.1:3000` only** unless `GRAFANA_BIND_HOST` is set in `.env`. The
+  old stack published it on every interface.
+- If the image pull fails, the old stack keeps running, its `docker-compose.yml` and `PGAI_TAG`
+  are put back, and you can run `mon update` again.
+
+To go back to the old stack (`mon update` prints these commands with your paths filled in):
+
+```bash
+cd ~/.postgres_ai                     # your monitoring directory
+postgresai mon stop                   # stop the new stack; volumes stay
+docker volume rm <project>_postgres_ai_configs   # the old stack fills it again
+cp docker-compose.yml.bak-<oldtag>-<hash> docker-compose.yml
+# edit .env: set PGAI_TAG=<the old version>
+docker compose up -d
+```
+
+The `postgres_ai_configs` volume holds Grafana's provisioning files. Without the `docker volume
+rm`, the old Grafana finds the new stack's datasource beside its own and keeps restarting.
+After a switch made by `mon local-install` (not `mon update`), restore `.env` from the
+`.env.bak-<oldtag>` copy instead of editing `PGAI_TAG`: that command removed the old stack's
+`VM_AUTH_*` keys from `.env`.
+
+This works while the old volumes exist. Data that `pgai-mon` collected in the meantime is
+not carried back; it stays in the `pgai_mon_data` volume.
+
+> **Note:** The `.env` file contains configuration for the monitoring stack, including `PGAI_TAG` (the Docker image version tag), `REPLICATOR_PASSWORD` (generated password for the demo standby replication user), `PGAI_MON_TOKEN` (the bearer token `pgai-mon` requires; Grafana, the reporter and instance-jobs send it), and optionally `PGAI_MON_STORE` (where metric history goes, e.g. `s3://<bucket>/<prefix>`; unset means the local `pgai_mon_data` volume), `GF_SECURITY_ADMIN_PASSWORD` (Grafana admin password) and `PGAI_REGISTRY` (custom Docker registry). `postgresai mon local-install` preserves existing `REPLICATOR_PASSWORD` and `PGAI_MON_TOKEN` values or generates new ones when they are missing.
+
+> **In-place upgrade note:** Newer stack versions can require both additional `.env` keys and a matching `docker-compose.yml`. `postgresai mon local-install -y`, `postgresai mon update`, and `postgresai mon update-config` all perform a purely-additive `.env` migration on every run (existing values preserved verbatim; newly-required keys such as `PGAI_MON_TOKEN` appended with safe random defaults) **and** refresh `docker-compose.yml` to the new stack version on non-git installs (npx / `npm install -g`), backing up the old compose as `docker-compose.yml.bak-<oldtag>-<hash>`. The old stack's `VM_AUTH_*` and `VM_*_AUTH_KEY` keys are no longer read: `mon local-install` drops them when it rewrites `.env`, and `mon update` leaves them in place. If you run `docker compose` directly and maintain `.env` yourself, run `postgresai mon update-config` once to have the CLI add `PGAI_MON_TOKEN` (and refresh the compose) for you.
 
 **Alternative: Manual upgrade**
 
@@ -328,7 +346,7 @@ If you prefer more control:
 # Update the PGAI_TAG in .env to match your target stack version
 # Edit .env and set PGAI_TAG=0.15.0
 
-# Migrate .env to add any newly-required keys (e.g. VM_AUTH_* for 0.15+)
+# Migrate .env to add any newly-required keys (e.g. PGAI_MON_TOKEN)
 postgresai mon update-config
 
 # Pull new images
@@ -349,55 +367,30 @@ postgresai mon health
 
 Check Grafana dashboards at http://localhost:3000 to confirm metrics are being collected.
 
+## Storage, retention and security
+
+| Topic | Default | How to change |
+|---|---|---|
+| Where metrics are stored | The `pgai_mon_data` Docker volume on the host. | `PGAI_MON_STORE=s3://bucket/prefix` in `.env` stores the Parquet files in S3. The volume then holds only the write-ahead log and a cache. Credentials come from the AWS environment or the instance role. |
+| Retention of metrics | 14 days | `PGAI_MON_RETENTION_DAYS` in `.env`. `0` keeps everything. |
+| Retention of query texts | 30 days | `PGAI_MON_TEXTS_RETENTION_DAYS` in `.env`. `0` keeps everything. |
+| Ports | `pgai-mon` on `127.0.0.1:8765`, Grafana on `127.0.0.1:3000`. Neither is reachable from other hosts. | `GRAFANA_PORT` and `PGAI_MON_PORT` change the host ports. `GRAFANA_BIND_HOST=0.0.0.0:` publishes Grafana on every interface. Put TLS in front of it first. |
+| Container names | Set by compose from the project: `<project>-<service>-1` (for example `monitoring-pgai-mon-1`). | `COMPOSE_PROJECT_NAME` in `.env`. Unset: the name of the install directory. Two stacks on one host need two project names and two Grafana ports. |
+| `PGAI_MON_TOKEN` | Generated by `mon local-install`. Required. | Full access to `pgai-mon`: queries and push ingest. Whoever holds it can read every metric and query text. |
+| `PGAI_MON_READ_TOKEN` | Empty: readers use `PGAI_MON_TOKEN`. | A second token that can query but not write. Grafana, the reporter and instance-jobs use it when it is set. |
+| `GF_SECURITY_ADMIN_PASSWORD` | Generated by `mon local-install`. Required: there is no default password. | Set it in `.env` when you run `docker compose` yourself. |
+
+Files older than the retention are deleted from the store, in the S3 bucket too. With an S3
+store, a lost VM loses at most the last 5 minutes of data (the upload interval) plus one upload.
+[`mon/README.md`](./mon/README.md) has the full configuration reference and
+[`mon/ARCHITECTURE.md`](./mon/ARCHITECTURE.md) explains how the store works.
+
 ## ☸️ Kubernetes deployment
 
-Deploy PostgresAI monitoring to Kubernetes using helm:
-
-```bash
-# Install from the helm chart directory
-helm install postgres-ai-monitoring ./postgres_ai_helm
-
-# Or install from a release (replace <VERSION> with the desired release, e.g. 0.14.0)
-curl -LO https://gitlab.com/postgres-ai/postgresai/-/releases/helm-v<VERSION>/downloads/postgres-ai-monitoring-chart.tgz
-helm install postgres-ai-monitoring postgres-ai-monitoring-chart.tgz
-
-# Customize installation
-helm install postgres-ai-monitoring ./postgres_ai_helm -f custom-values.yaml
-```
-
-### Helm chart features
-
-- Complete monitoring stack for Kubernetes
-- pgwatch, VictoriaMetrics, and Grafana
-- Automated report generation via CronJobs
-- Node exporter and cAdvisor for system metrics
-- Configurable resource limits and persistence
-
-### Helm chart documentation
-
-- [README](./postgres_ai_helm/README.md): Quick start and overview
-- [INSTALLATION_GUIDE](./postgres_ai_helm/INSTALLATION_GUIDE.md): Detailed installation instructions
-- [RELEASE](./postgres_ai_helm/RELEASE.md): Release process for maintainers
-
-### Creating helm releases
-
-For maintainers creating new helm chart releases:
-
-```bash
-cd postgres_ai_helm
-
-# Test the chart locally
-./test-release.sh
-
-# Create a new release (e.g. 0.14.0)
-./release.sh <VERSION>
-```
-
-This automatically:
-- Updates Chart.yaml with the new version
-- Creates a git tag
-- Triggers GitLab CI/CD to package and publish the chart
-- Creates a GitLab release with the packaged chart
+There is no Helm chart for the current (`pgai-mon`) stack yet. The Helm chart of the previous
+pgwatch + VictoriaMetrics stack is kept in [`old/postgres_ai_helm`](./old/postgres_ai_helm) for
+reference only: it is unmaintained and its images are no longer built. To run the current stack on
+Kubernetes you have to write your own manifests for the `pgai-mon` image.
 
 ## 📋 Checkup reports
 
@@ -427,7 +420,7 @@ recorded as unknown, with the reason, never as none. A database that is not read
 listed with the reason.
 
 A monitoring box writes A005 too: its reporter reads each monitored node once a day with
-the connection pgwatch uses (the node's `conn_str`), each query in its own read-only
+the connection pgai-mon collects with (the node's `conn_str`), each query in its own read-only
 transaction. A node it cannot reach is listed with the reason and no database.
 
 ### D. Monitoring / Troubleshooting
@@ -485,12 +478,11 @@ statistics. Disable preview capture with
 
 After running local-install:
 
-- **🚀 MAIN: Grafana Dashboard**: http://localhost:3000 (login: `monitoring`; password is shown at the end of local-install)
+- **🚀 MAIN: Grafana Dashboard**: http://localhost:3000, or the `GRAFANA_PORT` set in `.env` (login: `monitor`; password is shown at the end of local-install)
 
-Technical URLs (for advanced users):
-- **Demo DB**: postgresql://postgres:postgres@localhost:55432/target_database
-- **Monitoring**: http://localhost:58080 (pgwatch)
-- **Metrics**: http://localhost:59090 (VictoriaMetrics)
+Technical access (for advanced users):
+- **pgai-mon SQL API**: http://127.0.0.1:8765, or `PGAI_MON_PORT` (bearer token `PGAI_MON_TOKEN` from `.env`); `postgresai mon sql --local "<query>"` uses it
+- **Demo DB** (`--demo`): no published port; `docker exec -it <project>-target-db-1 psql -U postgres target_database` (`local-install` prints the exact command)
 
 ## 📖 Help
 
@@ -525,7 +517,7 @@ python3 -m pip install -r reporter/requirements-dev.txt
 
 #### Unit tests only (fast, no external services required)
 
-Run only unit tests with mocked Prometheus interactions:
+Run only unit tests (external services are mocked):
 ```bash
 pytest tests/reporter
 ```
