@@ -1,3 +1,5 @@
+import { stringifyLossless } from "./lossless-json";
+import { resolveMonitoringInstanceId, enqueueQuery, awaitQueryResult, isTerminal, queryFailureMessage, queryTimeoutSeconds } from "./instance-query";
 import pkg from "../package.json";
 import * as config from "./config";
 import { resolveMcpOrgScope } from "./org-scope-mcp";
@@ -113,6 +115,61 @@ export async function handleToolCall(
   }
 
   try {
+    if (toolName === "mon_sql") {
+      // Agents may serialize an omitted optional argument as null.
+      for (const key of ["project", "instance_id", "limit", "timeout_seconds"]) {
+        if (args[key] === null) delete args[key];
+      }
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      if (typeof args.query !== "string" || !args.query.trim()) throw new Error("query must be a non-empty read-only DuckDB SELECT statement.");
+      for (const key of ["project", "instance_id"] as const) {
+        if (args[key] !== undefined && (typeof args[key] !== "string" || !String(args[key]).trim())) {
+          throw new Error(`${key} must be a non-empty string.`);
+        }
+      }
+      if (!!args.project === !!args.instance_id) throw new Error("Pass exactly one of project or instance_id.");
+      for (const key of ["limit", "timeout_seconds"] as const) {
+        if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || Number(args[key]) < 1)) {
+          throw new Error(`${key} must be a positive safe integer.`);
+        }
+      }
+      if (Number(args.timeout_seconds) > 1800) throw new Error("timeout_seconds must be at most 1800.");
+      const options = { apiBaseUrl, orgScope: scope.orgScope };
+      const instanceId = args.instance_id as string | undefined ?? await resolveMonitoringInstanceId({
+        apiKey, ...options, project: args.project as string, orgId: scope.orgId,
+      });
+      let jobId: string | undefined;
+      let terminal = false;
+      try {
+        const queued = await enqueueQuery(apiKey, { instanceId, query: args.query }, options);
+        jobId = queued.jobId;
+        const timeout = args.timeout_seconds as number | undefined ?? queryTimeoutSeconds(queued.firstAnswerEstimateS);
+        const res = await awaitQueryResult(apiKey, jobId, { ...options, timeoutMs: timeout * 1000 });
+        terminal = isTerminal(res.status);
+        if (!terminal) {
+          const next = res.status === "queued"
+            ? "Nothing has claimed it: check the instance-jobs service or wait for the next poll."
+            : "The instance is working on it: wait, or use a longer timeout_seconds on a future query.";
+          throw new Error(`Timed out after ${timeout}s; job is still ${res.status}. ${next}`);
+        }
+        if (res.status !== "done" || res.outcome !== "ok") throw new Error(queryFailureMessage(res));
+        if (!res.result) throw new Error("The job finished but carried no result.");
+        if (!Array.isArray(res.result.columns) || !Array.isArray(res.result.rows)) {
+          throw new Error("The monitoring instance returned an invalid SQL result: expected columns and rows arrays.");
+        }
+        const payload = { ...res.result };
+        // Presentation limit only: preserve row_count; truncated means either remote or local truncation.
+        if (args.limit !== undefined && payload.rows.length > Number(args.limit)) {
+          payload.rows = payload.rows.slice(0, Number(args.limit));
+          payload.truncated = true;
+        }
+        return { content: [{ type: "text", text: stringifyLossless(payload) }] };
+      } catch (err) {
+        throw new Error(`${err instanceof Error ? err.message : String(err)}${jobId && !terminal ? ` Job ${jobId} was queued; it was not re-sent.` : ""}`);
+      }
+    }
+
     // `pgai mon deploy`, same steps and JSON; it does not wait for the box (a tool
     // call must return), so it answers provisioning with the next step.
     if (toolName === "deploy_monitoring") {
@@ -554,6 +611,24 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
       tools: [
+        {
+          name: "mon_sql",
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+          description: "Run one read-only DuckDB SELECT against a Monitoring v4 (pgai-mon) telemetry store, not the production database. Discover views with duckdb_views() and metrics with metric_dict; query samples with pgai_samples(...), counter rates with prom_rate/prom_increase_pure, and query names with query_text_names. Returns lossless JSON with columns, rows and truncated; remote results have a 1 MB budget, so aggregate or add SQL LIMIT. Requires exactly one project or instance_id. An unknown_kind failure means the box may need upgrading from v3 VictoriaMetrics to v4.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              query: { type: "string", minLength: 1, description: "One read-only DuckDB SELECT or WITH ... SELECT; enforced by pgai-mon." },
+              project: { type: "string", minLength: 1, description: "Project ID, alias or name; not with instance_id." },
+              instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID; not with project." },
+              limit: { type: "integer", minimum: 1, description: "Optional cap on returned rows; absent preserves the CLI result. Does not reduce remote work: use SQL LIMIT for that." },
+              timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds; default matches CLI poll pacing (11 minutes if unavailable)." },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+        },
         {
           name: "list_issues",
           annotations: {

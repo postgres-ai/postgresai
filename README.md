@@ -53,7 +53,7 @@ Monitoring v4 combines collection, Parquet storage, and SQL querying in one Rust
 | **Footprint** | 10 containers (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; supporting services in Compose |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
 | **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`pgai mon sql`) |
-| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx skills add`), **16-tool MCP server**, and SQL over metrics |
+| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx skills add`), **17-tool MCP server**, and SQL over metrics |
 
 ## Architecture
 
@@ -179,7 +179,7 @@ The ASH example sums per-series averages over recorded samples. Missing wait-eve
 | Path | What lives here |
 |---|---|
 | [`mon/`](mon/) | `pgai-mon` Rust binary: Postgres collector (`mon/metrics.yml`), Parquet/S3 store, DuckDB SQL engine, and v4 Grafana dashboards |
-| [`cli/`](cli/) | `pgai` / `postgresai` CLI and 16-tool stdio MCP server ([CLI reference](cli/README.md)) |
+| [`cli/`](cli/) | `pgai` / `postgresai` CLI and 17-tool stdio MCP server ([CLI reference](cli/README.md)) |
 | [`reporter/`](reporter/) | Continuous Database Health insight generator reading from `pgai-mon` |
 | [`.claude/skills/postgresai/`](.claude/skills/postgresai/SKILL.md) | Official AI agent skill for setup and Postgres diagnostics |
 | [`docs/COLOR_SCHEME.md`](docs/COLOR_SCHEME.md) | Wait-event visualization color standard |
