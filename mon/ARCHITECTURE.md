@@ -434,10 +434,12 @@ there is no retry polling. Outage recovery still uses the separate `lost` state.
   idle session is reused only for its own database, so the oldest is closed to make room.
   Raise the setting for nodes with many monitored databases.
 - A database that goes away gets no staleness markers: its series end at the last sample.
-- Sampled metrics (wait_events, pg_stat_activity) include the collector's own sessions: the
-  sampling query itself always (the metric SQL has no filter on its own pid, as in pgwatch),
-  and another collector query when one runs at that instant. Job phases are spread to keep
-  the second kind rare.
+- Sampled metrics include the collector's own sessions. pg_stat_activity counts its sampling
+  query itself always (its SQL has no filter on its own pid, as in pgwatch); wait_events counts
+  it as 0 (`count(*) filter (where pid <> pg_backend_pid())`, #565) and keeps its row
+  (CPU*:CPU*, no query_id), so an idle node still has a sample at 0, in the sampler's
+  database, at every scrape. Both count another collector query when one runs at that
+  instant. Job phases are spread to keep that rare.
 - The `scrape:` section of the config (file list, inline jobs) and the `rds:` targets are read
   at start only; a change needs a restart. Only the scrape-config files themselves are re-read.
 - On exit or when a source changes, queries already running are not cancelled: they run to

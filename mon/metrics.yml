@@ -957,26 +957,32 @@ metrics:
       This metric retrieves information about wait events for active sessions in the PostgreSQL database.
       It tracks the wait event types and counts of processes currently experiencing each wait event type,
       providing insights into potential bottlenecks and resource contention issues.
+      The sampler's own session (pid = pg_backend_pid()) is active while it runs this query and is
+      counted as 0: counted as 1, it added one CPU* session to every sample (#565). Its row stays
+      (CPU*:CPU* in the sampler's database, with no query_id), so every scrape has a sample even
+      when no session is active: an idle node reads 0 (in the sampler's database), not "no data"
+      like an outage. Other idle databases still have no row. At 0 the row adds nothing to a
+      sum, and with no query_id it never ranks as a query.
     sqls:
       11: |-
-        select datname as tag_datname, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) as total /* pgwatch_generated */
+        select datname as tag_datname, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) filter (where pid <> pg_backend_pid()) as total /* pgwatch_generated */
         from pg_stat_activity
         where state = 'active'
         group by tag_datname, tag_wait_event_type, tag_wait_event
         union
         select 'server_process' as tag_datname, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) as total
         from pg_stat_activity
-        where state = 'active' and datname is null
+        where state = 'active' and datname is null and pid <> pg_backend_pid()
         group by tag_datname, tag_wait_event_type, tag_wait_event
       14: |-
-        select datname as tag_datname, query_id::text as tag_query_id, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) as total /* pgwatch_generated */
+        select datname as tag_datname, case when pid = pg_backend_pid() then null else query_id::text end as tag_query_id, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) filter (where pid <> pg_backend_pid()) as total /* pgwatch_generated */
         from pg_stat_activity
         where state = 'active'
         group by tag_datname, tag_query_id, tag_wait_event_type, tag_wait_event
         union
         select 'server_process' as tag_datname, null as tag_query_id, coalesce (wait_event, 'CPU*') as tag_wait_event, coalesce(wait_event_type, 'CPU*') as tag_wait_event_type, count(*) as total
         from pg_stat_activity
-        where state = 'active' and datname is null
+        where state = 'active' and datname is null and pid <> pg_backend_pid()
         group by tag_datname, tag_query_id, tag_wait_event_type, tag_wait_event
     gauges:
       - total

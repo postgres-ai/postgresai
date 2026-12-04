@@ -77,6 +77,15 @@ def test_wait_share_counts_only_the_wal_write_events() -> None:
 
 
 @pytest.mark.unit
+def test_wait_share_of_an_idle_window_is_zero_of_zero_not_unknown() -> None:
+    """The sampler's own row is a sample at 0 at every scrape (#565): samples that are all 0 mean no session was
+    active, which is known, unlike a reply with no samples at all."""
+    idle = [{"metric": {"wait_event": "CPU*"}, "values": [[1, "0"], [2, "0"]]}]
+    assert k005.wait_share(idle) == {"wal_samples": 0.0, "all_samples": 0.0, "wal_events": {}}
+    assert k005.wait_share([{"metric": {"wait_event": "CPU*"}, "values": []}]) is None
+
+
+@pytest.mark.unit
 def test_gauge_ends_first_last_and_highest() -> None:
     out = k005.gauge_ends([{"metric": {}, "values": _readings([300, 500, 400])}])
     assert (out["first"], out["last"], out["max"]) == (300.0, 400.0, 500.0)
@@ -338,6 +347,24 @@ def test_k005_an_empty_reply_is_said_never_left_out(generator, monkeypatch) -> N
     for key in ("pg_wal_error", "wal_waits_error", "archiver_failed_error", "archiver_gap_error", "tables_error"):
         assert key in node, key
     assert "pg_wal" not in node and "wal_waits" not in node and "tables" not in node
+
+
+@pytest.mark.unit
+def test_k005_an_idle_node_has_zero_wal_waits_not_an_error(generator, monkeypatch) -> None:
+    """An idle node's wait-event samples are all 0 (the sampler's own row, #565): 0 WAL waits, not "no sample"."""
+    real = generator.query_range
+
+    def idle(query, start, end, step="30s"):
+        if query.startswith("sum by (wait_event)"):
+            return [{"metric": {"wait_event": "CPU*"}, "values": [[ts, "0"] for ts in TIMELINE]}]
+        return real(query, start, end, step)
+
+    monkeypatch.setattr(generator, "query_range", idle)
+    report = generator.generate_k005_wal_bytes_report("local", "node-1", time_range_minutes=180)
+    validate_report(report)
+    node = report["results"]["node-1"]
+    assert node["wal_waits"] == {"wal_samples": 0.0, "all_samples": 0.0, "wal_events": {}}
+    assert "wal_waits_error" not in node
 
 
 @pytest.mark.unit

@@ -218,6 +218,17 @@ impl Sink {
             .and_then(|(id, _)| last.get(id).copied())
     }
 
+    /// Label sets and last values of a metric's series.
+    fn series(&self, metric: &str) -> Vec<(Vec<(String, String)>, Option<f64>)> {
+        let names = self.names.lock().unwrap();
+        let last = self.last.lock().unwrap();
+        names
+            .iter()
+            .filter(|(_, (m, _))| m == metric)
+            .map(|(id, (_, l))| (l.clone(), last.get(id).copied()))
+            .collect()
+    }
+
     /// Label sets of a metric's series.
     fn label_sets(&self, metric: &str) -> Vec<Vec<(String, String)>> {
         let names = self.names.lock().unwrap();
@@ -985,6 +996,235 @@ async fn settings_metric_stores_setting_normalized() {
         Some(-1048576.0)
     );
     let _ = stop.send(true);
+}
+
+/// The wait_events series of one database: (wait_event_type, wait_event, query_id, last value),
+/// sorted. A label the row did not carry reads as "".
+fn wait_rows(sink: &Sink, datname: &str) -> Vec<(String, String, String, Option<f64>)> {
+    let mut rows: Vec<_> = sink
+        .series("pgwatch_wait_events_total")
+        .into_iter()
+        .filter(|(l, _)| l.iter().any(|(k, v)| k == "datname" && v == datname))
+        .map(|(l, v)| {
+            let get = |name: &str| {
+                l.iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            (get("wait_event_type"), get("wait_event"), get("query_id"), v)
+        })
+        .collect();
+    rows.sort_by(|x, y| (&x.0, &x.1, &x.2).cmp(&(&y.0, &y.1, &y.2)));
+    rows
+}
+
+/// Runs mon/metrics.yml's wait_events against `db` every second; send true to stop.
+fn sample_wait_events(h: &Harness, src: &str, db: &str) -> tokio::sync::watch::Sender<bool> {
+    let def = metrics_yml().metrics["wait_events"].clone();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(collector::run_source(
+        source(src, db),
+        vec![Scheduled {
+            name: "wait_events".into(),
+            interval_s: 1,
+            def,
+        }],
+        vec![],
+        h.ctx.clone(),
+        rx,
+    ));
+    stop
+}
+
+/// The sampler's own row, counted as 0: CPU*:CPU* with no query_id (#565).
+fn sampler_zero_row() -> (String, String, String, Option<f64>) {
+    ("CPU*".into(), "CPU*".into(), String::new(), Some(0.0))
+}
+
+/// wait_events counts the sessions it samples, not itself (#565). Its own backend is active
+/// while it runs the query; counted, it added one CPU* session to the monitored database on
+/// every scrape, an active-session floor of 1.0 on an idle server. Its row stays, at 0, so
+/// that every scrape has a sample (see wait_events_reports_an_idle_database_as_zero).
+#[tokio::test]
+async fn wait_events_does_not_count_its_own_session() {
+    let url = need_pg!();
+    let a = admin(&url).await;
+    let db = fresh_db(&a, &url, "pgai_t_wait_self").await;
+    // The one session the sampler must see in this database: active, waiting on Timeout:PgSleep.
+    let (sleeper, conn) = tokio_postgres::connect(&db, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sleep = tokio::spawn(async move {
+        let _ = sleeper.batch_execute("select pg_sleep(60)").await;
+    });
+    let h = harness(CollectorCfg::default());
+    let stop = sample_wait_events(&h, "wait_self", &db);
+    let in_db = || -> Vec<(String, String, Option<f64>)> {
+        wait_rows(&h.sink, "pgai_t_wait_self")
+            .into_iter()
+            .map(|(t, e, _, v)| (t, e, v))
+            .collect()
+    };
+    wait_for("the sleeping session sampled", 15, || {
+        in_db()
+            .iter()
+            .any(|(t, e, v)| t == "Timeout" && e == "PgSleep" && *v == Some(1.0))
+    })
+    .await;
+    // A few more scrapes: the sampler's own session would show up in each of them, so its series
+    // would hold 1. Another collector session that was mid-query in this database at a sample
+    // (the first tick runs several jobs at once; mon/ARCHITECTURE.md) is a real session and
+    // counted while it runs: its series goes stale (NaN) once it ends, so the check reads the
+    // current series only, and waits for a slow one to end.
+    let runs = job("wait_self", "wait_self", "wait_events").runs;
+    wait_for("three more scrapes", 15, || {
+        job("wait_self", "wait_self", "wait_events").runs >= runs + 3
+    })
+    .await;
+    let zero = sampler_zero_row();
+    let want = vec![
+        (zero.0, zero.1, zero.3),
+        ("Timeout".to_string(), "PgSleep".to_string(), Some(1.0)),
+    ];
+    let current = || {
+        let mut got: Vec<_> = in_db()
+            .into_iter()
+            .filter(|(_, _, v)| v.is_some_and(|x| !x.is_nan()))
+            .collect();
+        got.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+        got
+    };
+    let t = Instant::now();
+    while current() != want && t.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        current(),
+        want,
+        "wait_events in a database with one sleeping session: want the sleeper at 1 and the sampler at 0; all series: {:?}",
+        in_db()
+    );
+    let _ = stop.send(true);
+    sleep.abort();
+    a.batch_execute("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'pgai_t_wait_self'")
+        .await
+        .unwrap();
+}
+
+/// The sampler's database, idle, gets a wait_events sample at every scrape: the sampler's own
+/// row, counted as 0 (#565). With no row at all, a reader cannot tell "no session was active"
+/// from "monitoring is down": the AAS density gate skipped the window as an outage, and K005 said
+/// "monitoring has no session sample in the window". The server_process branch adds no zero row
+/// of its own (a guard: its count(*) cannot be 0 with the current SQL).
+#[tokio::test]
+async fn wait_events_reports_an_idle_database_as_zero() {
+    let url = need_pg!();
+    let a = admin(&url).await;
+    let db = fresh_db(&a, &url, "pgai_t_wait_idle").await;
+    let h = harness(CollectorCfg::default());
+    let stop = sample_wait_events(&h, "wait_idle", &db);
+    let zero = || {
+        wait_rows(&h.sink, "pgai_t_wait_idle")
+            .into_iter()
+            .find(|r| (&r.0, &r.1, &r.2) == (&"CPU*".to_string(), &"CPU*".to_string(), &String::new()))
+            .and_then(|r| r.3)
+    };
+    wait_for("the idle database's zero row", 15, || zero() == Some(0.0)).await;
+    // Three more scrapes later the row still reads 0. (A single scrape that missed it would leave
+    // a staleness marker that the next scrape, 1 s later, overwrites, so this is not exact per
+    // scrape; the SQL emits the row unconditionally.)
+    let runs = job("wait_idle", "wait_idle", "wait_events").runs;
+    for n in 1..=3 {
+        wait_for("the next scrape", 15, || {
+            job("wait_idle", "wait_idle", "wait_events").runs >= runs + n
+        })
+        .await;
+        wait_for("the zero row at this scrape", 2, || zero() == Some(0.0)).await;
+    }
+    // Nothing else in the idle database. A collector session mid-query at a sample is real and
+    // goes stale (NaN) when it ends, so only current series are compared, after it ends.
+    let current = || -> Vec<_> {
+        wait_rows(&h.sink, "pgai_t_wait_idle")
+            .into_iter()
+            .filter(|r| r.3.is_some_and(|x| !x.is_nan()))
+            .collect()
+    };
+    let t = Instant::now();
+    while current() != vec![sampler_zero_row()] && t.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        current(),
+        vec![sampler_zero_row()],
+        "wait_events in an idle database: want only the sampler's row at 0; all series: {:?}",
+        wait_rows(&h.sink, "pgai_t_wait_idle")
+    );
+    // The server_process branch (datname is null) counts real background sessions only.
+    let zero_server_rows: Vec<_> = wait_rows(&h.sink, "server_process")
+        .into_iter()
+        .filter(|r| r.3 == Some(0.0))
+        .collect();
+    assert!(
+        zero_server_rows.is_empty(),
+        "server_process rows at 0: {zero_server_rows:?}"
+    );
+    let _ = stop.send(true);
+}
+
+/// The sampler's zero row shares its labels with real sessions that are on CPU and have no
+/// query_id (compute_query_id off, or a statement that gets none). Such a session is counted
+/// once in that same row: the sampler neither adds to it nor hides it (#565).
+#[tokio::test]
+async fn wait_events_counts_a_cpu_session_without_query_id_once() {
+    let url = need_pg!();
+    let a = admin(&url).await;
+    let db = fresh_db(&a, &url, "pgai_t_wait_noqid").await;
+    // On CPU (no wait event) with no query_id, until it is terminated below.
+    let (busy, conn) = tokio_postgres::connect(&db, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // The timeout ends the loop if an assert below fails before the terminate at the end.
+    busy.batch_execute("set compute_query_id = off; set statement_timeout = '60s'")
+        .await
+        .unwrap();
+    let spin = tokio::spawn(async move {
+        let _ = busy.batch_execute("do $$ begin loop perform 1; end loop; end $$").await;
+    });
+    let h = harness(CollectorCfg::default());
+    let stop = sample_wait_events(&h, "wait_noqid", &db);
+    let want = vec![("CPU*".to_string(), "CPU*".to_string(), String::new(), Some(1.0))];
+    let current = || -> Vec<_> {
+        wait_rows(&h.sink, "pgai_t_wait_noqid")
+            .into_iter()
+            .filter(|r| r.3.is_some_and(|x| !x.is_nan()))
+            .collect()
+    };
+    let t = Instant::now();
+    while current() != want && t.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        current(),
+        want,
+        "all series: {:?}",
+        wait_rows(&h.sink, "pgai_t_wait_noqid")
+    );
+    // And at each of three more scrapes: never 2 (the sampler added) or 0 (the session hidden).
+    let runs = job("wait_noqid", "wait_noqid", "wait_events").runs;
+    for n in 1..=3 {
+        wait_for("the next scrape", 15, || {
+            job("wait_noqid", "wait_noqid", "wait_events").runs >= runs + n
+        })
+        .await;
+        let row = wait_rows(&h.sink, "pgai_t_wait_noqid")
+            .into_iter()
+            .find(|r| (&r.0, &r.1, &r.2) == (&"CPU*".to_string(), &"CPU*".to_string(), &String::new()));
+        assert_eq!(row.and_then(|r| r.3), Some(1.0), "scrape {n}");
+    }
+    let _ = stop.send(true);
+    a.batch_execute("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'pgai_t_wait_noqid'")
+        .await
+        .unwrap();
+    let _ = spin.await;
 }
 
 /// A metrics.yml column of a type the collector drops (NUMERIC, int2, oid, timestamps, json, ...;
