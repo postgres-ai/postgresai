@@ -1210,7 +1210,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       const precursors: PrecursorSignal[] = [];
       if (idxBytes !== null && sharedBuf !== null) {
         precursors.push({
-          name: "Largest UUID index vs shared_buffers (first knee)",
+          name: "Largest UUID index vs shared_buffers (first cliff)",
           current: formatGiB(idxBytes),
           threshold: formatGiB(sharedBuf),
           triggered: idxBytes >= sharedBuf,

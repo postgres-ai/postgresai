@@ -12,7 +12,7 @@ export type WallOrCliffKind = "wall" | "cliff";
 /**
  * Honest predictability classification:
  *   A - Monotonic runway (smooth fill toward hard ceiling; forecastable calendar ETA)
- *   B - Threshold proximity (p95/p99 metric approaching a non-linear knee)
+ *   B - Threshold proximity (p95/p99 metric approaching a performance cliff)
  *   C - Compound / triggered cliff (precursor readiness score, never a fake calendar date)
  *   D - Structural / config hazard (deterministic instant audit, 0d history needed)
  */
