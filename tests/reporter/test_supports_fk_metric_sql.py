@@ -15,6 +15,7 @@ Metrics (mon/metrics.yml): `unused_indexes`,
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 import uuid
 
@@ -167,7 +168,22 @@ def test_rarely_used_indexes_supports_fk(fk_cur):
     for table in TABLES:
         for _ in range(40):
             fk_cur.execute(f"select count(*) from {table}")
-    fk_cur.execute("select pg_stat_force_next_flush()")
+    # PG15+ uses shared-memory stats; PG14 publishes asynchronously through
+    # the stats collector and has no pg_stat_force_next_flush(). Wait for the
+    # scans on every fixture table rather than testing stale/empty counters.
+    if fk_cur.connection.server_version >= 150000:
+        fk_cur.execute("select pg_stat_force_next_flush()")
+    deadline = time.monotonic() + 10
+    while True:
+        fk_cur.execute("select pg_stat_clear_snapshot()")
+        scans = []
+        for table in TABLES:
+            fk_cur.execute("select seq_scan from pg_stat_user_tables where relid = %s::regclass", (table,))
+            scans.append(fk_cur.fetchone()[0])
+        if all(n >= 40 for n in scans):
+            break
+        assert time.monotonic() < deadline, f"Table scan statistics did not arrive: {scans}"
+        time.sleep(0.1)
     _check(fk_cur, "rarely_used_indexes", set())
 
 
