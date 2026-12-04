@@ -65,7 +65,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 pgai \
     && useradd --system --uid 10001 --gid pgai --home-dir /var/lib/pgai-mon --shell /usr/sbin/nologin pgai \
-    && install -d -o pgai -g pgai -m 0750 /var/lib/pgai-mon
+    && install -d -o pgai -g pgai -m 0750 /var/lib/pgai-mon /var/cache/pgai-mon
 COPY --from=build /out/pgai-mon /usr/local/bin/pgai-mon
 COPY mon/metrics.yml /etc/pgai-mon/metrics.yml
 COPY mon/docker/pgai-mon.yml /etc/pgai-mon/pgai-mon.yml

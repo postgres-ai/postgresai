@@ -2,7 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import * as fs from "fs";
 import * as os from "os";
 import { resolve } from "path";
-import { composeDefinesService, composeProjectName, failedServices, grafanaBindNotice, oldStackVolumeNames, parseComposePs, redactStoreUrl, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
+import { composeDefinesService, composeProjectName, effectiveStore, failedServices, grafanaBindNotice, oldStackVolumeNames, parseComposePs, redactStoreUrl, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
 
 /**
  * The switch of an existing install from the old pgwatch + VictoriaMetrics
@@ -706,6 +706,16 @@ describe("stack helpers", () => {
     expect(storeNotice("s3://b/p")).toBe("Metrics history goes to s3://b/p");
     expect(redactStoreUrl("s3://AKIA:secret@bucket/prefix?X-Amz-Security-Token=t")).toBe("s3://bucket/prefix");
     expect(storeNotice("s3://key:secret@b/p?token=t")).not.toMatch(/key|secret|token/);
+  });
+
+  test("the effective store follows compose: PGAI_MON_STORE, else the platform's PGAI_MON_MANAGED_STORE", () => {
+    const file = (vals: Record<string, string>) => (k: string) => vals[k];
+    const managed = { PGAI_MON_MANAGED_STORE: "s3://b/tenants/x" };
+    expect(effectiveStore({}, file(managed))).toBe("s3://b/tenants/x");
+    expect(effectiveStore({}, file({ ...managed, PGAI_MON_STORE: "s3://mine/p" }))).toBe("s3://mine/p");
+    expect(effectiveStore({}, file({ ...managed, PGAI_MON_STORE: " " }))).toBe("s3://b/tenants/x");
+    expect(effectiveStore({ PGAI_MON_STORE: "s3://env/p" }, file(managed))).toBe("s3://env/p");
+    expect(effectiveStore({}, file({}))).toBeNull();
   });
 
   test("parseComposePs reads both compose output shapes and skips noise", () => {

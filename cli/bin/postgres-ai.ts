@@ -63,7 +63,7 @@ import {
 import { registerAasCollection, parseVcpus, aasSuccessMessage, aasArmingPath } from "../lib/aas-onboard";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "../lib/storage";
 import { addHostMetrics, removeHostMetrics } from "../lib/clickhouse";
-import { cleanOrphanVolumes, composeDefinesService, composeProjectName, DEFAULT_GRAFANA_PORT, DEFAULT_PGAI_MON_PORT, failedServices, grafanaBindNotice, hostPort, OLD_STACK_KEYSTONE, OLD_STACK_PROFILES, oldStackVolumeNames, parseComposePs, parseProjectPs, PGAI_MON_SERVICE, projectPsArgs, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
+import { cleanOrphanVolumes, composeDefinesService, composeProjectName, DEFAULT_GRAFANA_PORT, effectiveStore, DEFAULT_PGAI_MON_PORT, failedServices, grafanaBindNotice, hostPort, OLD_STACK_KEYSTONE, OLD_STACK_PROFILES, oldStackVolumeNames, parseComposePs, parseProjectPs, PGAI_MON_SERVICE, projectPsArgs, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
 import { PGAI_MON_URL, isNameResolutionError, judgeTargetTestFailure, probePgaiMon } from "../lib/pgai-mon-health";
 import { hostMetricsDir, rdsInstance, renderSupabaseScrapeConfig, writeScrapeFile } from "../lib/host-metrics";
 import { detectProvider, applyInitPlan, applyUninitPlan, buildInitPlan, buildUninitPlan, checkCurrentUserPermissions, connectWithSslFallback, DEFAULT_MONITORING_USER, formatPermissionCheckMessages, KNOWN_PROVIDERS, maskConnectionString, renderInitPlanSql, describeInitScope, type InitPlan, resolveAdminConnection, resolvePrepareDbPassword, monitoringRoleExists, resolveProvider, validateProvider, verifyInitSetup, legacyHelperWarnings } from "../lib/init";
@@ -4153,7 +4153,7 @@ async function switchFromOldStack(
   if (ok) console.log(wayBackNotice(projectDir, oldCompose, oldTag));
   const bindNotice = switchedGrafanaBindNotice(projectDir);
   if (bindNotice) console.log(bindNotice);
-  const store = storeNotice(process.env.PGAI_MON_STORE ?? readEnvValue(projectDir, "PGAI_MON_STORE"));
+  const store = storeNotice(effectiveStore(process.env, (k) => readEnvValue(projectDir, k)));
   if (store) console.log(store);
   return ok;
 }
@@ -6133,7 +6133,7 @@ mon
     if (grafanaOn) console.log("  ✅ Grafana dashboards (with secure password)");
     console.log("  ✅ Automated report generation (every 24h)\n");
     if (!grafanaOn) console.log("Grafana is left out (GRAFANA_SCALE=0 in .env); 'postgresai mon local-install --grafana' adds it back.\n");
-    const store = storeNotice(process.env.PGAI_MON_STORE ?? readEnvValue(projectDir, "PGAI_MON_STORE"));
+    const store = storeNotice(effectiveStore(process.env, (k) => readEnvValue(projectDir, k)));
     if (store) console.log(`${store}\n`);
     if (switchedFrom !== null) {
       console.log(`${stackSwitchNotice(await existingOldStackVolumes(projectDir))}\n`);

@@ -319,6 +319,54 @@ fn writer_id(dir: &Path) -> anyhow::Result<String> {
     Ok(id)
 }
 
+/// Where a local store lives inside the S3 working directory's volume: the compose stack keeps
+/// its local-mode store in `/var/lib/pgai-mon/store`, and its S3 working directory is
+/// `/var/lib/pgai-mon` itself (`DEFAULT_LOCAL_DIR`).
+pub const LOCAL_MODE_STORE: &str = "store";
+/// Per-process scratch of a store directory: dropped, not carried over, by `adopt_local_store`.
+const STORE_SCRATCH: &[&str] = &["tmp", "reader-runtime"];
+
+/// Switching a box from its local store to S3 (#1397): when the working directory `dir` has no
+/// catalog but `dir/store` holds a local-mode store, move that store's entries up into `dir`, so
+/// the writer starts with its history instead of an empty store. Scratch directories are
+/// removed; any other name already present in `dir` refuses the move before anything changes.
+/// Moves within one filesystem only (renames). Returns whether a store was adopted.
+pub fn adopt_local_store(dir: &Path) -> anyhow::Result<bool> {
+    let src = dir.join(LOCAL_MODE_STORE);
+    if catalog::path(dir).exists() || !catalog::path(&src).exists() {
+        return Ok(false);
+    }
+    let mut moves = Vec::new();
+    for e in std::fs::read_dir(&src)? {
+        let name = e?.file_name();
+        let s = name.to_string_lossy().to_string();
+        if STORE_SCRATCH.contains(&s.as_str()) {
+            continue;
+        }
+        anyhow::ensure!(
+            std::fs::symlink_metadata(dir.join(&name)).is_err(),
+            "{}: cannot move the local store {} here: {} exists in both. Move or remove one of them, \
+             then start again (nothing was moved)",
+            dir.display(),
+            src.display(),
+            s
+        );
+        moves.push(name);
+    }
+    // catalog.json last: until it is in place, a restart finds the store where it was and
+    // repeats the move for whatever is left
+    let cat_name = catalog::path(Path::new("")).into_os_string();
+    moves.sort_by_key(|n| *n == cat_name);
+    for name in &moves {
+        std::fs::rename(src.join(name), dir.join(name))?;
+    }
+    for s in STORE_SCRATCH {
+        let _ = std::fs::remove_dir_all(src.join(s));
+    }
+    std::fs::remove_dir(&src)?;
+    Ok(true)
+}
+
 fn local_catalog(dir: &Path) -> anyhow::Result<Option<Catalog>> {
     let p = catalog::path(dir);
     if !p.exists() {
@@ -634,7 +682,7 @@ impl Bucket {
         let _g = self.sync_lock.lock().unwrap();
         let mut st = self.st.lock().unwrap();
         st.sent = read_sent(&self.local);
-        let local = local_catalog(&self.local)?;
+        let mut local = local_catalog(&self.local)?;
         let now = now_ms();
         let mine = |w: &WriterLease| w.id == self.id;
         // this directory sent the bucket's last commit
@@ -647,7 +695,19 @@ impl Bucket {
         let mut adopted = false;
         let (mut cat, remote_cat) = match self.get_catalog()? {
             None => {
-                // a new store in the bucket: the local one (if any) is uploaded by the first sync
+                // a new store in the bucket: the local one (if any) is uploaded by the first sync.
+                // A box switched from its local store to S3 has that store one level down: it
+                // becomes this store, history included (#1397).
+                if local.is_none() && adopt_local_store(&self.local)? {
+                    eprintln!(
+                        "bucket: {}: the prefix is empty: moved the local store {} into {}; the first \
+                         sync uploads its history",
+                        self.url,
+                        self.local.join(LOCAL_MODE_STORE).display(),
+                        self.local.display()
+                    );
+                    local = local_catalog(&self.local)?;
+                }
                 let mut c = local.clone().unwrap_or_else(|| Catalog {
                     samples_layout: layout.to_string(),
                     flushed_through_seg: -1,
@@ -665,6 +725,14 @@ impl Bucket {
                 (c, r)
             }
             Some((r, ver)) => {
+                if local.is_none() && catalog::path(&self.local.join(LOCAL_MODE_STORE)).exists() {
+                    eprintln!(
+                        "bucket: {}: the prefix already holds a store: the local store {} is left where it \
+                         is and is not part of this one",
+                        self.url,
+                        self.local.join(LOCAL_MODE_STORE).display()
+                    );
+                }
                 // The commit in the store's history that this directory continues from: the
                 // bucket's last commit when this directory sent it, else the last lease of this
                 // directory that another one took the store over from (`fenced`). A directory

@@ -1606,3 +1606,95 @@ fn uploads_stay_on_time_during_a_slow_compaction() {
     b.close();
     drop(up);
 }
+
+/// A box on its local store (`<volume>/store`) switched to S3 (#1397): the S3 working directory
+/// is the volume itself, so a start on an empty prefix moves the local store up and uploads its
+/// history: flushed files and the WAL not flushed yet, nothing lost. Scratch goes.
+#[test]
+fn a_local_store_moves_into_an_empty_prefix() {
+    let url = "mem://adopt/st";
+    let store = faulty();
+    let vol = tempfile::tempdir().unwrap();
+    let old = vol.path().join("store");
+    let t0 = start_ts(40);
+    {
+        let mut c = StoreCore::open(&old, &scfg()).unwrap();
+        ingest(&mut c, t0, 40, 3);
+        c.flush().unwrap();
+        ingest(&mut c, t0 + 40 * 15_000, 20, 3); // in the WAL only
+    }
+    std::fs::create_dir_all(old.join("tmp/x")).unwrap();
+    std::fs::create_dir_all(old.join("reader-runtime/r1")).unwrap();
+    let (b, mut c) = start(url, &store, vol.path(), bcfg()).unwrap();
+    assert_eq!(b.epoch(), 1);
+    assert!(!old.exists(), "the local store moved");
+    assert!(vol.path().join("catalog.json").exists());
+    c.flush().unwrap();
+    b.sync(&c.shared, None).unwrap();
+    assert_listed_objects_exist(&store);
+    assert_eq!(
+        bucket_rows(url, t0),
+        "[1200]",
+        "40 flushed + 20 WAL scrapes of 20 series"
+    );
+    // a restart on the same directory continues: nothing moves again
+    drop(c);
+    b.close();
+    let (b, _c) = start(url, &store, vol.path(), forced()).unwrap();
+    assert_eq!(bucket_rows(url, t0), "[1200]");
+    b.close();
+}
+
+/// A name in both places refuses the start and moves nothing: the operator decides.
+#[test]
+fn a_local_store_with_a_clash_is_not_moved() {
+    let url = "mem://adopt-clash/st";
+    let store = faulty();
+    let vol = tempfile::tempdir().unwrap();
+    let old = vol.path().join("store");
+    {
+        let mut c = StoreCore::open(&old, &scfg()).unwrap();
+        ingest(&mut c, start_ts(30), 10, 4);
+        c.flush().unwrap();
+    }
+    std::fs::create_dir_all(vol.path().join("wal")).unwrap();
+    let before: BTreeSet<_> = std::fs::read_dir(&old)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let err = start(url, &store, vol.path(), bcfg()).err().expect("refused");
+    assert!(format!("{err:#}").contains("exists in both"), "{err:#}");
+    let after: BTreeSet<_> = std::fs::read_dir(&old)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after);
+    assert!(bucket_catalog(&store).is_none(), "nothing committed");
+}
+
+/// The prefix already holds a store (another box's, or this box's from before): it wins, and
+/// the local store stays where it is, outside it.
+#[test]
+fn a_local_store_is_left_alone_when_the_prefix_has_a_store() {
+    let url = "mem://adopt-taken/st";
+    let store = faulty();
+    let (d1, vol) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let t0 = start_ts(40);
+    let (b1, mut c1) = start(url, &store, d1.path(), bcfg()).unwrap();
+    ingest(&mut c1, t0, 20, 5);
+    c1.flush().unwrap();
+    b1.sync(&c1.shared, None).unwrap();
+    drop(c1);
+    b1.close();
+    let old = vol.path().join("store");
+    {
+        let mut c = StoreCore::open(&old, &scfg()).unwrap();
+        ingest(&mut c, t0, 40, 6);
+        c.flush().unwrap();
+    }
+    let (b2, c2) = start(url, &store, vol.path(), forced()).unwrap();
+    assert!(old.join("catalog.json").exists(), "left in place");
+    b2.sync(&c2.shared, None).unwrap();
+    assert_eq!(bucket_rows(url, t0), "[400]", "the bucket's store only");
+    b2.close();
+}
