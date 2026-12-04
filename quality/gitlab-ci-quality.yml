@@ -270,6 +270,10 @@ quality:pg-version-matrix:
       apt-get update
       apt-get install -y --no-install-recommends postgresql-$PG_VERSION postgresql-client-$PG_VERSION
     - pip install -r reporter/requirements-dev.txt
+    # Match reporter:tests: passwordless TCP fixtures need loopback trust in
+    # this isolated, throwaway CI cluster (including roles created by tests).
+    - sed -i -E 's#^(host[[:space:]]+all[[:space:]]+all[[:space:]]+(127\.0\.0\.1/32|::1/128)[[:space:]]+).*#\1trust#' /etc/postgresql/*/main/pg_hba.conf
+    - grep -Ec '^host.*trust$' /etc/postgresql/*/main/pg_hba.conf
     - |
       # Start PostgreSQL
       export PATH="/usr/lib/postgresql/$PG_VERSION/bin:$PATH"
