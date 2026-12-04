@@ -137,6 +137,15 @@ fn with_text(view: &str) -> String {
     )
 }
 
+/// The `txt` column (the last) of every row of a with_text() answer (CSV with a header).
+fn txt(body: &str) -> Vec<&str> {
+    body.lines()
+        .skip(1)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.rsplit(',').next().unwrap_or(""))
+        .collect()
+}
+
 fn inv(c: &QueryCache, reason: &str) -> u64 {
     c.stats_json()["invalidations"][reason].as_u64().unwrap()
 }
@@ -259,7 +268,10 @@ async fn a_merge_of_text_files_keeps_text_readers_and_their_removal_does_not() {
     assert!(merge_hour(&core) > 0);
     assert!(kinds(&core, "query_texts").iter().all(|k| k.0 == 1 && k.1 >= 2));
     for q in [&none, &names, &all] {
-        check(&c, &b, &core, q, Served::Hit).await;
+        let body = check(&c, &b, &core, q, Served::Hit).await;
+        if q != &none {
+            assert!(txt(&body).iter().all(|t| !t.is_empty()), "{body}");
+        }
     }
     // texts retention: the files go without a replacement
     {
@@ -273,7 +285,10 @@ async fn a_merge_of_text_files_keeps_text_readers_and_their_removal_does_not() {
     }
     check(&c, &b, &core, &none, Served::Hit).await;
     for q in [&names, &all] {
-        assert!(!check(&c, &b, &core, q, Served::Miss).await.contains("42"));
+        // the text column, not the whole answer: the window's timestamps can contain "42" (#568)
+        let body = check(&c, &b, &core, q, Served::Miss).await;
+        let texts = txt(&body);
+        assert!(!texts.is_empty() && texts.iter().all(|t| t.is_empty()), "{body}");
     }
     assert_eq!(inv(&c, "removed_files"), 2);
 }
