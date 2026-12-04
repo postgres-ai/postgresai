@@ -1927,6 +1927,7 @@ class PostgresReportGenerator:
     # and idx_scan only grows, so an index in every reading had no scans in between.
     H002_LOOKBACK = "35d"
     H002_STEP = "1h"
+    H002_COLLECTION_INTERVAL = 7200  # unused_indexes cadence in mon/metrics.yml
 
     @staticmethod
     def _h002_utc(epoch: float) -> str:
@@ -1943,6 +1944,38 @@ class PostgresReportGenerator:
                      m.get('index_name', 'unknown'))] = float(row['value'][1])
             except (KeyError, IndexError, TypeError, ValueError):
                 continue
+        return out
+
+    def _h002_index_resets(self, selector: str) -> Dict[Tuple[str, str, str], float]:
+        """Latest per-(schema, table, index) PG19 reset epochs, querying candidates first.
+
+        The all-index fallback is top-100 by scan count, so it can omit unused
+        candidates. The requested stat_user_indexes name supports external sinks.
+        """
+        out: Dict[Tuple[str, str, str], float] = {}
+        for metric in ("pgwatch_unused_indexes_stats_reset",
+                       "pgwatch_pg_stat_all_indexes_stats_reset",
+                       "pgwatch_stat_user_indexes_stats_reset"):
+            result = self.query_instant(f'last_over_time({metric}{{{selector}}}[3h])')
+            if result.get("status") != "success":
+                continue
+            metric_resets: Dict[Tuple[str, str, str], float] = {}
+            for row in (result.get("data") or {}).get("result") or []:
+                labels = row.get("metric") or {}
+                key = (labels.get("schemaname", labels.get("schema_name")),
+                       labels.get("relname", labels.get("table_name")),
+                       labels.get("indexrelname", labels.get("index_name")))
+                try:
+                    epoch = float(row["value"][1])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                # NULL/zero means never reset; the aggregate tail is not an index.
+                if all(key) and "$other$" not in key and math.isfinite(epoch) and epoch > 0:
+                    metric_resets[key] = max(metric_resets.get(key, 0), epoch)
+            for key, epoch in metric_resets.items():
+                # The all-index metric can observe a second reset before the
+                # slower candidate metric; never discard a newer known reset.
+                out[key] = max(out.get(key, 0), epoch)
         return out
 
     def _h002_scan_window(self, first_zero: Dict[Tuple[str, str, str], float],
@@ -2047,6 +2080,7 @@ class PostgresReportGenerator:
 
         unused_indexes_by_db = {}
         collected = bool(databases)  # every database needs source rows to support an all-clear
+        lookback_start = time.time() - int(self.H002_LOOKBACK.rstrip("d")) * 86400
         for db_name in databases:
             # Get index definitions from Postgres sink database for this specific database
             index_definitions = self.get_index_definitions_from_sink(db_name)
@@ -2079,6 +2113,8 @@ class PostgresReportGenerator:
             first_zero = self._h002_index_values(
                 f'min_over_time(timestamp(pgwatch_unused_indexes_idx_scan{{{db_sel}}})[{self.H002_LOOKBACK}:{self.H002_STEP}])')
 
+            index_resets = self._h002_index_resets(db_sel)
+
             unused_indexes = []
             db_collected = unused_result.get('status') == 'success' and bool(unused_result.get('data', {}).get('result'))
             collected = collected and db_collected
@@ -2090,6 +2126,21 @@ class PostgresReportGenerator:
                     reason = item['metric'].get('reason', 'Unknown')
                     if is_system_schema(schema_name):
                         continue  # #345: never recommend dropping system-catalog indexes
+
+                    key = (schema_name, table_name, index_name)
+                    reset = index_resets.get(key)
+                    # Include a reset just before the first reading at the lookback edge.
+                    reset_bound = lookback_start
+                    if key in first_zero:
+                        reset_bound = min(reset_bound, first_zero[key] - self.H002_COLLECTION_INTERVAL)
+                    if reset is not None and reset > reset_bound:
+                        # A zero counter after a reset in the lookback is not evidence of
+                        # disuse. An index in use is listed only after its reset, and PG19
+                        # sets the database reset to the same time, so neither bounds it.
+                        # Do not turn excluded candidates into an all-clear.
+                        collected = False
+                        first_zero.pop(key, None)
+                        continue
 
                     # Get the index size from the metric value
                     index_size_bytes = float(item['value'][1]) if item.get('value') else 0
@@ -2104,7 +2155,6 @@ class PostgresReportGenerator:
                     # Index definition: the sink, else the metric's own label
                     index_definition = (index_definitions.get(index_name) or item['metric'].get('index_definition')
                                         or "Definition not available")
-                    key = (schema_name, table_name, index_name)
                     fk_value, btree_value = supports_fk.get(key), is_btree.get(key)
 
                     index_data = {

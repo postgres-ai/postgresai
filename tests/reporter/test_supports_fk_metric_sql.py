@@ -89,6 +89,9 @@ def _by_index(cur, metric: str, version: int, sql_text: str) -> dict:
 
 def _check(cur, metric: str, expected: set) -> None:
     for version, sql_text in _sqls(metric).items():
+        # Exercise every variant supported by this server, never PG19 SQL on PG15.
+        if version > cur.connection.server_version // 10000:
+            continue
         rows = _by_index(cur, metric, version, sql_text)
         wrong = {name: value for name, value in rows.items()
                  if (name in BACKS_FK and value != 1) or (name in NO_FK and value != 0)}

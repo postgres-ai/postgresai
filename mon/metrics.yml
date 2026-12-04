@@ -4108,6 +4108,8 @@ metrics:
       System schemas (`pg_catalog`, `information_schema`, `pg_toast`,
       `pg_temp_*`, `pg_toast_temp_*`) are excluded: their indexes cannot be
       dropped and must never be recommended for removal.
+      PostgreSQL 19 adds the per-index reset epoch to each named candidate;
+      the aggregate tail has no single reset time and emits NULL.
     sqls:
       11: |
         with fk_indexes as materialized ( /* pgwatch_generated */
@@ -4224,6 +4226,129 @@ metrics:
           true as idx_is_btree,
           '$other$'::text as tag_opclasses,
           false as supports_fk
+        from ranked
+        where num > 100
+        group by ()
+        having count(*) > 0;
+      19: |
+        with fk_indexes as materialized ( /* pgwatch_generated */
+          -- An index backs a foreign key when the key is on the index's own table
+          -- and the key's columns are the index's leading columns (#476).
+          select distinct i.indexrelid
+          from pg_index i
+          join pg_constraint c on c.conrelid = i.indrelid and c.contype = 'f'
+          where (string_to_array(i.indkey::text, ' ')::int2[])[1:cardinality(c.conkey)] @> c.conkey
+        ), table_scans as (
+          select relid,
+              tables.idx_scan + tables.seq_scan as all_scans,
+              ( tables.n_tup_ins + tables.n_tup_upd + tables.n_tup_del ) as writes,
+            pg_relation_size(relid) as table_size
+              from pg_stat_all_tables as tables
+              join pg_class c on c.oid = relid
+              where c.relpages > 5
+        ), indexes as (
+          select
+            i.indrelid,
+            i.indexrelid,
+            n.nspname as schema_name,
+            cr.relname as table_name,
+            ci.relname as index_name,
+            si.idx_scan,
+            si.stats_reset,
+            pg_relation_size(i.indexrelid) as index_bytes,
+            ci.relpages,
+            (case when a.amname = 'btree' then true else false end) as idx_is_btree,
+            array_to_string(i.indclass, ', ') as opclasses
+          from pg_index i
+            join pg_class ci on ci.oid = i.indexrelid and ci.relkind = 'i'
+            join pg_class cr on cr.oid = i.indrelid and cr.relkind = 'r'
+            join pg_namespace n on n.oid = ci.relnamespace
+            join pg_am a on ci.relam = a.oid
+            left join pg_stat_all_indexes as si on si.indexrelid = i.indexrelid
+          where
+            i.indisunique = false
+            and i.indisvalid = true
+            and ci.relpages > 5
+            -- #345: never recommend dropping system-catalog indexes
+            and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+            and n.nspname !~ '^pg_(toast_)?temp_'
+        ), index_ratios as (
+          select
+            i.indexrelid as index_id,
+            i.schema_name,
+            i.table_name,
+            i.index_name,
+            i.stats_reset,
+            idx_scan,
+            all_scans,
+            round(( case when all_scans = 0 then 0.0::numeric
+              else idx_scan::numeric/all_scans * 100 end), 2) as index_scan_pct,
+            writes,
+            round((case when writes = 0 then idx_scan::numeric else idx_scan::numeric/writes end), 2)
+              as scans_per_write,
+            index_bytes as index_size_bytes,
+            table_size as table_size_bytes,
+            i.relpages,
+            idx_is_btree,
+            i.opclasses,
+            exists (select from fk_indexes fi where fi.indexrelid = i.indexrelid) as supports_fk
+          from indexes i
+          join table_scans ts on ts.relid = i.indrelid
+        )
+        , ranked as (
+          select
+            row_number() over (
+              order by index_size_bytes desc nulls last,
+                       schema_name, table_name, index_name
+            ) as num,
+            *
+          from index_ratios
+          where idx_scan = 0
+            and idx_is_btree
+        )
+        select
+          'Never Used Indexes' as tag_reason,
+          current_database() as tag_datname,
+          index_id,
+          schema_name as tag_schema_name,
+          table_name as tag_table_name,
+          index_name as tag_index_name,
+          pg_get_indexdef(index_id) as index_definition,
+          idx_scan,
+          all_scans,
+          index_scan_pct,
+          writes,
+          scans_per_write,
+          index_size_bytes,
+          table_size_bytes,
+          relpages,
+          idx_is_btree,
+          opclasses as tag_opclasses,
+          supports_fk,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from ranked
+        where num <= 100
+        union all
+        select
+          'Never Used Indexes' as tag_reason,
+          current_database() as tag_datname,
+          0::oid as index_id,
+          '$other$'::text as tag_schema_name,
+          '$other$'::text as tag_table_name,
+          '$other$'::text as tag_index_name,
+          '$other$'::text as index_definition,
+          coalesce(sum(idx_scan), 0)::int8 as idx_scan,
+          coalesce(sum(all_scans), 0)::int8 as all_scans,
+          0::numeric as index_scan_pct,
+          coalesce(sum(writes), 0)::int8 as writes,
+          0::numeric as scans_per_write,
+          coalesce(sum(index_size_bytes), 0)::int8 as index_size_bytes,
+          coalesce(sum(table_size_bytes), 0)::int8 as table_size_bytes,
+          coalesce(sum(relpages), 0)::int4 as relpages,
+          true as idx_is_btree,
+          '$other$'::text as tag_opclasses,
+          false as supports_fk,
+          null::float8 as stats_reset
         from ranked
         where num > 100
         group by ()

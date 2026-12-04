@@ -635,8 +635,11 @@ def test_pgwatch_topn_new_metrics_other_bucket_present(
 
 @pytest.mark.integration
 @pytest.mark.requires_postgres
-@pytest.mark.parametrize("metric_name", NEW_METRICS_SYNTAX_ONLY)
-def test_pgwatch_topn_new_metrics_syntax_only(seeded_cur_mr267, metric_name):
+@pytest.mark.parametrize("metric_name,pg_version", [
+    (metric, version) for metric in NEW_METRICS_SYNTAX_ONLY
+    for version in ((11, 19) if metric == "unused_indexes" else (None,))
+])
+def test_pgwatch_topn_new_metrics_syntax_only(seeded_cur_mr267, metric_name, pg_version):
     """(a) for the bloat / index-list metrics: SQL parses and runs.
 
     These metrics can't easily be pushed past their `'$other$'`
@@ -658,7 +661,9 @@ def test_pgwatch_topn_new_metrics_syntax_only(seeded_cur_mr267, metric_name):
     SQL, catch any cast / column-name / UNION-arity error at test time
     rather than scrape time.
     """
-    sql = _load_sql(metric_name)
+    if pg_version is not None:
+        _skip_if_pg_version_below(seeded_cur_mr267, required_major=pg_version, sql_version=pg_version)
+    sql = _load_sql(metric_name, pg_version)
     seeded_cur_mr267.execute(sql.rstrip().rstrip(";"))
     colnames = [c.name for c in seeded_cur_mr267.description]
     rows = seeded_cur_mr267.fetchall()
@@ -686,9 +691,12 @@ def test_pgwatch_topn_new_metrics_syntax_only(seeded_cur_mr267, metric_name):
 
 @pytest.mark.integration
 @pytest.mark.requires_postgres
-@pytest.mark.parametrize("metric_name", NEW_METRICS_SYNTAX_ONLY)
+@pytest.mark.parametrize("metric_name,pg_version", [
+    (metric, version) for metric in NEW_METRICS_SYNTAX_ONLY
+    for version in ((11, 19) if metric == "unused_indexes" else (None,))
+])
 def test_pgwatch_topn_syntax_only_no_other_when_below_cap(
-    seeded_cur_mr267, metric_name
+    seeded_cur_mr267, metric_name, pg_version
 ):
     """(d) for the bloat / index-list metrics: HAVING count(*) > 0 must
     suppress the synthetic `'$other$'` row when the source set has ≤100
@@ -705,7 +713,9 @@ def test_pgwatch_topn_syntax_only_no_other_when_below_cap(
     synthetic aggregate row even when there is no tail to aggregate, and
     this test would catch it.
     """
-    sql = _load_sql(metric_name)
+    if pg_version is not None:
+        _skip_if_pg_version_below(seeded_cur_mr267, required_major=pg_version, sql_version=pg_version)
+    sql = _load_sql(metric_name, pg_version)
     seeded_cur_mr267.execute(sql.rstrip().rstrip(";"))
     colnames = [c.name for c in seeded_cur_mr267.description]
     schema_col = SCHEMA_TAG_COL[metric_name]

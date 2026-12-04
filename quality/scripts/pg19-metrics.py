@@ -59,6 +59,7 @@ def setup():
         c.execute('create table pg19_metric_fixture(id int primary key, payload text)')
         c.execute("insert into pg19_metric_fixture select i, repeat('x',100) from generate_series(1,5000) i")
         c.execute('create index pg19_unused_idx on pg19_metric_fixture ((id + 1))')
+        c.execute('create index pg19_reset_idx on pg19_metric_fixture ((id + 2))')
         c.execute('analyze pg19_metric_fixture')
         # More than the top-N bound; score view must still return exactly 100.
         for i in range(105):
@@ -68,6 +69,12 @@ def setup():
         c.execute('set enable_seqscan=off')
         for _ in range(120):
             c.execute('select * from pg19_metric_fixture where id=42').fetchall()
+        # Exercise the Phase3b case: used index, reset, then first unused reading.
+        c.execute('select * from pg19_metric_fixture where id + 2 = 44').fetchall()
+        c.execute('select pg_stat_force_next_flush()')
+        c.execute('select pg_stat_clear_snapshot()')
+        assert c.execute("select idx_scan from pg_stat_all_indexes where indexrelid='pg19_reset_idx'::regclass").fetchone()['idx_scan'] >= 1
+        c.execute("select pg_stat_reset_single_table_counters('pg19_reset_idx'::regclass)")
         c.execute("select pg_create_logical_replication_slot('pg19_logical', 'test_decoding', false, false, true)")
         c.execute("select pg_create_physical_replication_slot('pg19_physical')")
         c.execute("create subscription pg19_disabled connection 'host=127.0.0.1 dbname=postgres' publication pg19_unused with (connect=false)")
@@ -93,6 +100,7 @@ FIELDS = {
     'replication_slots': ['mem_exceeded_count', 'slotsync_skip_count', 'slotsync_last_skip'],
     'replication_slots_standby': ['mem_exceeded_count', 'slotsync_skip_count', 'slotsync_last_skip'],
     'pg_stat_all_indexes': ['stats_reset'],
+    'unused_indexes': ['stats_reset'],
     'pg_stat_all_tables': ['stats_reset'],
     'pg_stat_database_conflicts': ['confl_active_logicalslot', 'stats_reset'],
     'pg_vacuum_progress': ['delay_time'],
@@ -123,7 +131,7 @@ def execute_all(url, label, old_extension=False):
                 assert types.get(field) in (16, 20, 23, 700, 701), (name, field, types)
                 if any(row[field] is not None for row in rows):
                     expected_samples.add(f"pgwatch_{definition.get('storage_name', name)}_{field}")
-            if name in FIELDS and name not in ('pg_stat_statements', 'replication_slots', 'pg_stat_all_tables', 'pg_stat_all_indexes'):
+            if name in FIELDS and name not in ('pg_stat_statements', 'replication_slots', 'pg_stat_all_tables', 'pg_stat_all_indexes', 'unused_indexes'):
                 assert len(rows) <= 100, (name, len(rows))
             if name == 'pg_stat_statements':
                 assert rows, 'fixture must reach pgss admission threshold'
@@ -143,6 +151,11 @@ def execute_all(url, label, old_extension=False):
                 fixture = [r for r in rows if r['tag_relname']=='pg19_metric_fixture']
                 assert fixture and fixture[0]['stats_reset'] is not None, (name, fixture)
                 assert all(r['stats_reset'] is None for r in rows if r['tag_relname']=='$other$')
+            if name == 'unused_indexes':
+                reset = next(r for r in rows if r['tag_index_name'] == 'pg19_reset_idx')
+                assert reset['stats_reset'] is not None and reset['idx_scan'] == 0, reset
+                assert any(r['tag_index_name'] == 'pg19_unused_idx' for r in rows)
+                assert all(r['stats_reset'] is None for r in rows if r['tag_index_name'] == '$other$')
             if name == 'pg_stat_subscription_stats':
                 assert {r['tag_subname'] for r in rows} == {'pg19_disabled'}, rows
             if name == 'multixact_size':
@@ -223,6 +236,7 @@ def collector(url, label, expected, expected_samples, standby=False):
                     assert reports['F002']['results'][label]['data']['tables']
                     assert reports['H002']['results'][label].get('available', True) is True
                     assert 'pg19_unused_idx' in json.dumps(reports['H002']['results'][label]['data'])
+                    assert 'pg19_reset_idx' not in json.dumps(reports['H002']['results'][label]['data'])
                     (OUT/f'{label}-reporter.json').write_text(json.dumps(reports, indent=2))
                 print(f'{label}: real pgai-mon executed {len(expected)} metrics and stored PG19 samples: PASS', flush=True)
             finally:
