@@ -417,6 +417,10 @@ silent about a failure:
   URL): stop, say what went wrong in plain words (`next`), and go back to
   step 1.
 - `action_required`: read `next`.
+  - It says the machine "runs PostgresAI monitoring v4" (a `--self-hosted`
+    deploy on a machine whose monitoring stack is already switched to v4):
+    tell the user what `next` says, and run none of its commands. Staying on
+    v4 (the 4.x CLI) or going back to the old stack is their decision.
   - It has `"step": "allow_ip"`: the monitoring box's IP was reserved before
     the box (`ip`, `cidr`, `host`, `port`, held until `reserved_until`), either
     because the database didn't let PostgresAI in the way an IP allowlist
