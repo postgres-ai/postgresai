@@ -282,6 +282,7 @@ def test_filter_a003_settings_last_value_wins(generator) -> None:
 @pytest.mark.unit
 def test_generate_f001_from_a003_with_full_settings(generator) -> None:
     """Test F001 generation with all autovacuum settings."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     a003_report = {
         "results": {
             "node-01": {

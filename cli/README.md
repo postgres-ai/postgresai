@@ -1,6 +1,49 @@
 # PostgresAI CLI
 
-Command-line interface for PostgresAI monitoring and database management.
+AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily
+checkups, and an MCP server for humans and AI agents.
+
+## Use with AI agents
+
+Start at [PostgresAI Console](https://console.postgres.ai/addorg): create or select
+an organization, then choose **Set up with your AI agent**. Follow the generated
+prompt to connect your PostgreSQL database and set up monitoring. For a billed monitoring box,
+confirm the subscription price and provide a payment method before deployment.
+
+Give Claude Code, Codex, or another coding agent the
+[PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/.claude/skills/postgresai/SKILL.md)
+and the [agent documentation index](https://postgres.ai/llms.txt).
+The skill guides monitoring setup and diagnosis using wait events, Active Session
+History (ASH), daily checkups, and prioritized Issues with recommendations.
+
+Install the skill for your agent (the `skills` installer requires Node.js 22.20+):
+
+```bash
+npx skills add postgres-ai/postgresai --skill postgresai
+```
+
+### MCP setup
+
+Install the CLI globally. The MCP client then runs a fixed executable, not a file
+in npm’s temporary npx cache:
+
+```bash
+npm install -g postgresai
+```
+
+Then add the MCP server to your AI coding tool:
+
+- Claude Code: `postgresai mcp install claude-code`
+- Cursor: `postgresai mcp install cursor`
+- Codex: `codex mcp add postgresai -- postgresai mcp start`
+- Other clients: add a stdio server with the command `postgresai mcp start`
+
+Use `npx postgresai auth login` to sign in. For organization-scoped tools, supply
+`org_id` when using a global token; a per-organization token supplies its own
+organization. Discover organizations with `npx postgresai orgs`.
+
+See the [getting-started guide](https://postgres.ai/docs/monitoring/getting-started)
+and [PostgresAI monitoring](https://postgres.ai/products/monitoring).
 
 ## Installation
 
@@ -10,10 +53,7 @@ Command-line interface for PostgresAI monitoring and database management.
 npm install -g postgresai
 ```
 
-For reproducible installs, pin the 0.15 release explicitly:
-```bash
-npm install -g postgresai@0.15.0
-```
+For reproducible installs, pin the package version approved for your environment.
 
 Note: in this repository, `cli/package.json` uses a placeholder version (`0.0.0-dev.0`). The real published version is set by the git tag in CI when publishing to npm.
 
@@ -848,6 +888,7 @@ to expose this MCP server to such an agent, run the agent (and this server) in a
 container or restricted user account that doesn't have access to anything
 sensitive.
 
+
 ### Issues management (`issues` group)
 
 ```bash
@@ -1076,166 +1117,9 @@ Notes:
 
 ## Embedding checkup
 
-Express checkup is designed to be embedded by **host applications** — for
-example Rails/Django/Node applications and database-diagnostics admin UIs that
-want to run PostgreSQL health checks and render the findings themselves. The
-supported integration surface is the CLI's machine contract: run the checkup
-command, read a single JSON document from stdout, and parse it against the
-published JSON schemas.
-
-### The `--no-upload --json` ABI
-
-```bash
-PGPASSWORD=... postgresai checkup \
-  postgresql://monitoring_user@host:5432/dbname \
-  --no-upload --json
-```
-
-- **stdout** carries **exactly one JSON object**, keyed by check ID:
-
-  ```json
-  {
-    "H002": { "contract_version": "1.3.0", "checkId": "H002", "...": "..." },
-    "F003": { "contract_version": "1.3.0", "checkId": "F003", "...": "..." }
-  }
-  ```
-
-  It is a single document (not newline-delimited JSON). Each value is a report
-  that validates against the schema shipped at
-  `postgresai/schemas/<CHECK_ID>.schema.json`.
-- Restrict the run to one check with `--check-id <ID>` (or the positional form
-  `postgresai checkup <ID> <conn>`); stdout is then a one-key object.
-- **stderr** carries only human-readable diagnostics (progress, warnings,
-  errors). It never contains report JSON — machine consumers should read stdout
-  only. Do not parse stderr of `checkup` as JSON (that of `pgai mon deploy` is JSON lines, see above).
-- **Exit codes** (also in `postgresai checkup --help`):
-  - `0`: all checks completed. Findings (warnings) do not change the exit code.
-  - `1`: error: bad arguments, connection failure, insufficient permissions,
-    an unknown/unavailable check ID, an upload failure, or some checks failed.
-- **stdout on exit `1`**: when some checks failed, stdout still holds the report
-  object of the checks that completed (partial results). When the output
-  directory, API key, connection, permissions, check ID or upload fails before
-  any report, stdout holds one error object instead (argument errors and a
-  missing `--org` print to stderr only, with stdout empty):
-
-  ```json
-  { "success": false, "error": { "message": "..." } }
-  ```
-- Pass `--no-upload` to keep the run fully local (no network calls to the
-  PostgresAI API, no API key and no organization required, even with a stored
-  global token).
-
-### Passing credentials
-
-Pass the database password via the **`PGPASSWORD`** environment variable (the
-libpq standard), never on the command line. Credentials in `argv` are visible to
-other processes (e.g. `ps`); `PGPASSWORD` is not. All other libpq environment
-variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE`) are also
-honored.
-
-### Permissions the connection needs
-
-The checkup command runs a permissions preflight and expects a prepared
-monitoring role. Provision it once with `prepare-db` (run as an admin/superuser):
-
-```bash
-PGPASSWORD=<admin-pw> postgresai prepare-db \
-  postgresql://admin@host:5432/dbname \
-  --monitoring-user postgres_ai_mon \
-  --password <monitoring-pw>
-```
-
-This creates the monitoring role, the `postgres_ai` schema and helper
-function(s), and grants the required read-only privileges (`pg_monitor`
-membership, `SELECT` on the relevant catalogs/views, and the appropriate
-`search_path`). Host applications then run checkup as that role. See
-[prepare-db](#prepare-db-create-monitoring-user-in-postgres) for details and
-provider-specific behavior.
-
-A005 (Extensions) also opens one connection to each other database of the server
-with the same credentials, so the role needs CONNECT there (the default for
-PUBLIC); a database it cannot read is listed in the report with the reason.
-
-### What runs locally vs. server-side
-
-| Output | Where it is produced | Available offline (`--no-upload`) |
-|--------|----------------------|-----------------------------------|
-| Schema-valid JSON reports | Local (CLI) | Yes |
-| Severity summaries (`summary`: `status` + `message`) | Local (CLI) | Yes |
-| Local conclusions/recommendations for the checks that implement them (e.g. F003, H001) | Local (CLI) | Yes |
-| Issues with findings and recommendations | **Server-side** (PostgresAI) | No — requires an API key |
-
-In short: the local embed gives you structured JSON, per-check severity, and
-the conclusions each check implements today. Issues with findings are a
-PostgresAI capability on the server side. Embedders that only need structured findings and severity
-never have to call the API.
-
-For every new or updated check, local JSON must include `conclusions` and
-`recommendations`. Server-side issues can enrich those verdicts, but must never
-be their only source. The coverage checklist in
-[work item #285](https://gitlab.com/postgres-ai/postgresai/-/work_items/285)
-tracks which existing checks have completed this migration.
-
-### Loading a check schema
-
-Every published `postgresai` package contains the JSON Schemas used by that
-exact CLI build. Resolve schemas through the public package subpath instead of
-depending on the tarball layout:
-
-```js
-import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-const schemaPath = require.resolve("postgresai/schemas/H002.schema.json");
-const schema = JSON.parse(await readFile(schemaPath, "utf8"));
-```
-
-Schemas are generated during build and package lifecycle hooks. For an unbuilt
-linked checkout or workspace dependency, run `npm run sync-schemas` first.
-
-Replace `H002` with the report's `checkId`. The package ships one
-`*.schema.json` file per check, plus `query.schema.json`. These files follow the
-`contract_version` policy below: additive schema changes require a minor
-contract-version bump, while breaking changes require a major bump.
-
-### The versioned JSON contract
-
-Every report envelope carries a **`contract_version`** (semver). This is the
-public compatibility surface — the report envelope plus the per-check JSON
-schemas shipped in `postgresai/schemas/` plus this stdout/stderr/exit-code ABI. It is
-independent of the CLI/package `version`: the CLI can be released many times
-without the contract changing.
-
-Compatibility policy (semver applied to the contract, not the code):
-
-- **PATCH** (`x.y.Z`) — editorial/no-op changes that cannot affect a consumer.
-- **MINOR** (`x.Y.0`) — **additive, backward-compatible** changes: new optional
-  fields in the envelope or a report, new checks, new schema files. Existing
-  valid reports stay valid and existing consumers keep working untouched.
-- **MAJOR** (`X.0.0`) — **breaking** changes: removing/renaming a field,
-  tightening a type, making an optional field required, or changing the JSON ABI
-  in a way that could break a consumer parsing the previous format.
-
-A consumer should accept any report whose `contract_version` shares its **major**
-and has a **minor ≥** the minimum it was built against. Pin the major, tolerate
-additive minors, and treat a major bump as a required review.
-
-The current contract version is **`1.3.0`** (1.1.0: A014 `observed_size`; 1.2.0: A005 and K006–K008 facts and chart data, box only; 1.3.0: in full mode, a node result without data carries `available` and `reason`).
-
-### Envelope fields
-
-Beyond the check-specific `results`, every report includes:
-
-| Field | Meaning |
-|-------|---------|
-| `contract_version` | Version of the JSON report contract (see above). |
-| `checkId` / `checkTitle` | The check identifier and its human title. |
-| `generation_mode` | `"express"` for CLI-generated reports. |
-| `summary` | Optional `{ "status": "ok" \| "warning" \| "info", "message": string }` severity summary. |
-| `timestamptz` | Report generation time (ISO 8601). |
-| `nodes` | `{ "primary": string, "standbys": string[] }`. |
-| `version` / `build_ts` | CLI/package version and build timestamp (may be null). |
+Embed Express checkup in your application using the CLI's JSON output.
+Use the versioned report schemas to parse findings and render results locally.
+See [Embedding PostgresAI checkup](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/embedding-checkup.md) for the full integration guide.
 
 ### Node result fields
 
@@ -1253,6 +1137,43 @@ H00x/F00x results list each database with empty lists when nothing is found. I00
 also has `data.available: false` (no `pg_stat_io`); that field describes the data, not the node.
 
 ## Development
+
+### Publishing to the official MCP Registry
+
+The root `server.json` describes the npm-backed stdio server. Its checked-in
+`0.0.0-dev.0` versions are development placeholders, like `cli/package.json`;
+they are not publishable release coordinates. npm release CI derives the package
+version from the Git tag and does not update `server.json`.
+
+After publishing an npm release containing `mcpName`, prepare the manifest from
+the repository root (replace `X.Y.Z` with that exact published npm version):
+
+```bash
+export MCP_RELEASE_VERSION=X.Y.Z
+node --input-type=module -e '
+import fs from "node:fs";
+const server = JSON.parse(fs.readFileSync("server.json", "utf8"));
+server.version = process.env.MCP_RELEASE_VERSION;
+server.packages[0].version = process.env.MCP_RELEASE_VERSION;
+fs.writeFileSync("server.json", JSON.stringify(server, null, 2) + "\n");
+'
+npm view "postgresai@$MCP_RELEASE_VERSION" mcpName
+mcp-publisher validate
+mcp-publisher login github --token "$GITHUB_TOKEN"
+mcp-publisher publish
+```
+
+Verify that `npm view` returns `io.github.postgres-ai/postgresai` before publishing.
+Set `GITHUB_TOKEN` to a personal access token belonging to a GitHub **Owner** of
+`postgres-ai`: a classic PAT needs `read:org`; a fine-grained PAT must target
+`postgres-ai` and have Organization permissions → Members → Read-only. The bare
+interactive GitHub login does not grant organization namespaces; use the token
+flow above. See [registry authentication](https://modelcontextprotocol.io/registry/authentication).
+
+npm publication alone does not register the server: `mcp-publisher publish` is a
+separate step. After publishing, revert only the two release-version edits in
+`server.json` so the checked-in development placeholders are preserved.
+See the [official publishing guide](https://modelcontextprotocol.io/registry/quickstart).
 
 ### Testing
 
@@ -1276,7 +1197,8 @@ Coverage configuration is in `bunfig.toml`. Reports are generated in `coverage/`
 ## Requirements
 
 - Node.js 18 or higher
-- Docker and Docker Compose
+- Docker and Docker Compose for self-hosted monitoring; not required for CLI help
+  or connecting an MCP client to the PostgresAI API.
 
 ## Feedback
 
@@ -1285,5 +1207,5 @@ Have an idea or found a rough edge? Run `pgai feedback` (or `pgai feedback --ope
 ## Learn more
 
 - Documentation: https://postgres.ai/docs
-- Issues: https://gitlab.com/postgres-ai/postgres_ai/-/issues
+- Issues: https://gitlab.com/postgres-ai/postgresai/-/issues
 - Ideas / feedback: https://gitlab.com/postgres-ai/postgresai/-/work_items/300

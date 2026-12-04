@@ -1,16 +1,18 @@
 {
   "name": "postgresai",
+  "mcpName": "io.github.postgres-ai/postgresai",
   "version": "0.0.0-dev.0",
-  "description": "postgres_ai CLI",
+  "description": "AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily checkups, and MCP server for humans and AI agents",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/postgres-ai/postgres_ai.git"
+    "url": "git+https://gitlab.com/postgres-ai/postgresai.git",
+    "directory": "cli"
   },
-  "homepage": "https://gitlab.com/postgres-ai/postgres_ai",
+  "homepage": "https://postgres.ai/products/monitoring",
   "bugs": {
-    "url": "https://gitlab.com/postgres-ai/postgres_ai/-/issues"
+    "url": "https://gitlab.com/postgres-ai/postgresai/-/issues"
   },
   "bin": {
     "postgresai": "./dist/bin/postgres-ai.js",
@@ -25,7 +27,8 @@
     "dist/",
     "instances.demo.yml",
     "schemas/",
-    "sql/"
+    "sql/",
+    "README.md"
   ],
   "type": "module",
   "engines": {
@@ -69,5 +72,20 @@
   },
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "monitoring",
+    "observability",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "supabase",
+    "ash",
+    "wait-events",
+    "cli"
+  ]
 }

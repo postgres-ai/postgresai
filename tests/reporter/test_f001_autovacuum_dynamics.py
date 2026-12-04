@@ -34,6 +34,7 @@ def _gen(monkeypatch: pytest.MonkeyPatch, responses: Dict[str, Any]) -> Postgres
         return {"status": "success", "data": {"result": []}}
 
     monkeypatch.setattr(gen, "query_instant", fake)
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # the hourly worker pool: no readings
     return gen
 
 

@@ -49,6 +49,24 @@ def test_segment_size_from_the_archiver_label() -> None:
 
 
 @pytest.mark.unit
+def test_window_counter_per_10m_merges_the_series_by_their_highest_reading() -> None:
+    # One WAL position under two label sets (a series per monitored database): the same readings, one lagging a stamp.
+    a = {"metric": {"datname": "a"}, "values": _readings([i * SEG for i in range(7)])}
+    b = {"metric": {"datname": "b"}, "values": _readings([0] + [(i - 1) * SEG for i in range(1, 7)])}
+    out = k005.window_counter([a, b], TIMELINE, per_10m=True)
+    assert out["total"] == 6 * SEG  # max per stamp, never the sum
+    assert out["rate_10m"] == [[TIMELINE[0] - H + (k + 1) * 600, round(2 * SEG / 600, 3)] for k in range(3)]
+    assert "rate_10m" not in k005.window_counter([a, b], TIMELINE)
+    # Interleaved: a misses two readings that b has; alone, a's 15-minute gap leaves the middle step unknown.
+    start = TIMELINE[0] - H
+    a = {"metric": {"datname": "a"}, "values": [[start + i * k005.STEP_S, str(i * SEG)] for i in (0, 1, 4, 5, 6)]}
+    b = {"metric": {"datname": "b"}, "values": [[start + i * k005.STEP_S, str(i * SEG)] for i in (2, 3)]}
+    assert len(k005.window_counter([a], TIMELINE, per_10m=True)["rate_10m"]) == 2
+    assert k005.window_counter([a, b], TIMELINE, per_10m=True)["rate_10m"] == [
+        [start + (k + 1) * 600, round(2 * SEG / 600, 3)] for k in range(3)]
+
+
+@pytest.mark.unit
 def test_wait_share_counts_only_the_wal_write_events() -> None:
     samples = [{"metric": {"wait_event": "WalSync"}, "values": [[1, "3"], [2, "1"]]},
                {"metric": {"wait_event": "WALWrite"}, "values": [[1, "2"]]},
@@ -204,6 +222,9 @@ def test_k005_rows_carry_window_facts_and_the_server_facts(generator) -> None:
     assert s["statements_wal_fpi"] == 120 and s["statements_wal_records"] == 1200
     assert node["wal"]["total"] == 36 * SEG and node["wal"]["hourly"] == [12 * SEG] * 3
     assert node["wal"]["peak_15m"]["bytes"] == 3 * SEG
+    # K005-S2's series (platform-all#1364): the WAL position's rise per second every 10 minutes; the other counters none
+    assert node["wal"]["rate_10m"] == [[TIMELINE[0] - H + (k + 1) * 600, round(2 * SEG / 600, 3)] for k in range(18)]
+    assert "rate_10m" not in node["checkpoints"]["timed"] and "rate_10m" not in node["archiver"]["archived"]
     assert node["database_sizes"]["app"]["first"] == 100 << 20 and node["database_sizes"]["app"]["last"] == 101 << 20
     assert node["checkpoints"]["timed"]["total"] == 36 and node["checkpoints"]["requested"]["total"] == 0
     assert node["archiver"]["segment_bytes"] == SEG and node["archiver"]["archived"]["total"] == 36

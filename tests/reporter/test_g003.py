@@ -3,6 +3,7 @@ a window and lock waits from monitoring (reporter/g003.py)."""
 import json
 import os
 import uuid
+from datetime import datetime, timedelta
 
 import psycopg2
 import pytest
@@ -255,6 +256,22 @@ class Box(PostgresReportGenerator):
     def query_range(self, query, start_time, end_time, step="30s"):
         return self.ranges
 
+    #: G003-S2's hourly pairs: every step of the asked range, 2 pairs at the newest point, else 0
+    #: (as ``or vector(0)`` answers). A callable for one test; None fails the query.
+    hourly = "default"
+    hourly_sent: list = []
+
+    def _query_range_or_none(self, query, start_time, end_time, step):
+        self.hourly_sent = self.hourly_sent + [(query, start_time, end_time, step)]
+        if callable(self.hourly):
+            return self.hourly(query, start_time, end_time, step)
+        if self.hourly is None:
+            return None
+        seconds = int(step.rstrip("s"))
+        stamps = range(int(start_time.timestamp()), int(end_time.timestamp()) + 1, seconds)
+        newest = max(stamps)
+        return [{"metric": {}, "values": [[ts, "2" if ts == newest else "0"] for ts in stamps]}]
+
     def get_queryid_queries_from_sink(self, query_text_limit=655360, db_names=None, cluster=None, node_name=None):
         return {"app": {"1": "update t set a = 1"}}
 
@@ -375,8 +392,10 @@ def test_days_without_lock_waits_are_not_a_failure(monkeypatch):
 def test_below_14_the_lock_wait_metric_does_not_exist(monkeypatch):
     a003 = {"results": {"n1": {"data": A003["results"]["n1"]["data"], "postgres_version": {
         "version": "13.14", "server_version_num": "130014", "server_major_ver": "13", "server_minor_ver": "14"}}}}
-    data = box(monkeypatch, Conn(ANSWERS)).generate_g003_timeouts_report(a003, "c", "n1")["results"]["n1"]["data"]
+    generator = box(monkeypatch, Conn(ANSWERS))
+    data = generator.generate_g003_timeouts_report(a003, "c", "n1")["results"]["n1"]["data"]
     assert "lock_waits" not in data and "14" in data["lock_waits_error"]
+    assert not generator.hourly_sent
 
 
 def test_a_failed_conflicts_counter_leaves_the_stats_out_with_the_reason(monkeypatch):
@@ -407,6 +426,105 @@ def test_no_monitoring_data_writes_no_window_and_no_lock_waits(monkeypatch):
     data = generator.generate_g003_timeouts_report(A003, "c", "n1")["results"]["n1"]["data"]
     assert data["deadlock_stats"] is None
     assert "lock_waits" not in data and data["deadlock_window_error"]
+    assert data["lock_waits_error"] == "monitoring has no readings yet" and not generator.hourly_sent
+
+
+def test_a_failed_readings_query_is_a_failure_never_no_readings(monkeypatch):
+    """REV r1: a failed query must not read as "no readings yet", which CheckupLoop takes as final."""
+    generator = box(monkeypatch, Conn(ANSWERS))
+    plain = generator.query_instant
+    sent = []
+
+    def failing(query):
+        sent.append(query)
+        return {} if query.startswith("count(last_over_time(pgwatch_db_stats_deadlocks") else plain(query)
+
+    generator.query_instant = failing
+    report = generator.generate_g003_timeouts_report(A003, "c", "n1")
+    validate_report(report)
+    data = report["results"]["n1"]["data"]
+    assert "lock_waits" not in data and data["lock_waits_error"] == "the monitoring query failed"
+    assert not [q for q in sent if "pgwatch_lock_waits" in q] and not generator.hourly_sent
+    # this node's readings over the whole window, never another node's or only the last hour
+    assert 'count(last_over_time(pgwatch_db_stats_deadlocks{cluster="c", node_name="n1"}[7d]))' in sent
+
+
+def test_readings_inside_the_current_hour_still_read_the_lock_waits(monkeypatch):
+    """REV r1: an empty hourly grid (a box younger than its first whole hour) is no proof of no readings."""
+    generator = box(monkeypatch, Conn(ANSWERS))
+    generator.ranges = []
+    data = generator.generate_g003_timeouts_report(A003, "c", "n1")["results"]["n1"]["data"]
+    assert data["deadlock_window_error"] and data["lock_waits"]["pairs_total"] == 1
+    assert data["lock_waits"]["hourly"]["pairs"]
+
+
+def test_a_day_answered_without_some_hours_is_no_series(monkeypatch):
+    """Never a partial window: a reader that leaves hours out of a day gives hourly_error."""
+    generator = box(monkeypatch, Conn(ANSWERS))
+    plain = Box._query_range_or_none
+
+    def short(query, start, end, step):
+        rows = plain(Box({}, []), query, start, end, step)
+        if len(generator.hourly_sent) == 3:
+            rows[0]["values"] = rows[0]["values"][1:]
+        return rows
+
+    generator.hourly = short
+    report = generator.generate_g003_timeouts_report(A003, "c", "n1")
+    validate_report(report)
+    waits = report["results"]["n1"]["data"]["lock_waits"]
+    assert "hourly" not in waits and waits["hourly_error"] == "monitoring answered part of the window"
+
+
+def test_the_hourly_pairs_are_asked_one_day_at_a_time_over_the_whole_window(monkeypatch):
+    """G003-S2's series (#1303), as CheckupLoop asked it, split by day as the pairs are (#530)."""
+    generator = box(monkeypatch, Conn(ANSWERS))
+    report = generator.generate_g003_timeouts_report(A003, "c", "n1")
+    validate_report(report)
+    hourly = report["results"]["n1"]["data"]["lock_waits"]["hourly"]
+    sent = generator.hourly_sent
+    assert [q for q, *_ in sent] == ['count(max_over_time(pgwatch_lock_waits_blocked_ms{cluster="c", node_name="n1"}[1h]))'
+                                     ' or vector(0)'] * generator.G003_WINDOW_DAYS
+    assert {step for *_, step in sent} == {"3600s"}
+    # the days are disjoint and together the whole window: (end - 7d, end], one point an hour
+    assert all(e - s == timedelta(hours=23) for _, s, e, _ in sent)
+    assert [e for _, _, e, _ in sent] == [sent[0][2] - timedelta(days=n) for n in range(7)]
+    assert (hourly["window_seconds"], hourly["step_seconds"]) == (7 * 86400, 3600)
+    stamps = [ts for ts, _ in hourly["pairs"]]
+    assert stamps == sorted(set(stamps)) and len(stamps) == 7 * 24
+    assert stamps[-1] - stamps[0] == (7 * 24 - 1) * 3600
+    assert all(ts % 3600 == 0 for ts in stamps)  # whole hours, as the box's own 7-day answer
+    # each day's newest point has 2 pairs in the fake: one point per day, the rest 0
+    assert sorted(n for _, n in hourly["pairs"] if n) == [2] * 7
+
+
+def test_a_failed_hourly_day_fails_the_series_never_a_shorter_one(monkeypatch):
+    generator = box(monkeypatch, Conn(ANSWERS))
+    plain = Box._query_range_or_none
+
+    def failing(query, start, end, step):
+        return None if len(generator.hourly_sent) == 4 else plain(Box({}, []), query, start, end, step)
+
+    generator.hourly = failing
+    report = generator.generate_g003_timeouts_report(A003, "c", "n1")
+    validate_report(report)
+    waits = report["results"]["n1"]["data"]["lock_waits"]
+    assert "hourly" not in waits and waits["hourly_error"] == "the monitoring query failed"
+    assert waits["pairs_total"] == 1  # the pairs stay
+
+
+def test_a_first_upload_has_lock_waits_over_the_window_asked(monkeypatch):
+    """One reading of the deadlock counter: no deadlock window, but the lock waits and their hours are read."""
+    generator = box(monkeypatch, Conn(ANSWERS))
+    generator.ranges = [counter("app", 370)]
+    report = generator.generate_g003_timeouts_report(A003, "c", "n1")
+    validate_report(report)
+    data = report["results"]["n1"]["data"]
+    assert data["deadlock_window_error"] and "deadlock_window" not in data
+    waits = data["lock_waits"]
+    assert waits["pairs_total"] == 1 and waits["days"] == 7.0 and waits["hourly"]["pairs"]
+    start, end = (datetime.strptime(waits[k], "%Y-%m-%dT%H:%M:%SZ") for k in ("start", "end"))
+    assert end - start == timedelta(days=7)
 
 
 @pytest.fixture
@@ -469,6 +587,7 @@ def test_a_real_server_gives_the_role_value_and_the_routines(server):
 def test_g003_failing_costs_no_other_report(monkeypatch):
     gen = PostgresReportGenerator(prometheus_url="http://unused")
     monkeypatch.setattr(gen, "get_all_nodes", lambda cluster: {"primary": "node-01", "standbys": []})
+    monkeypatch.setattr(gen, "_query_range_or_none", lambda *a, **k: [])  # F001's hourly worker pool: no readings, no network
 
     def boom(*a, **k):
         raise RuntimeError("postgresql://mon:pw@h/db exploded")
