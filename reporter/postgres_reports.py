@@ -5920,6 +5920,14 @@ class PostgresReportGenerator:
             node.update(self._kblocks_node(cluster, node_name, run_timeline))
         return self._attach_scrape_targets(report, cluster)
 
+    @staticmethod
+    def _n001_hour_count(point: Any, ts_to_hour: Dict[int, int]) -> bool:
+        """Whether an N001 (timestamp, value) point is a non-zero count in one of the report's hours."""
+        try:
+            return float(point[1]) != 0 and int(point[0]) in ts_to_hour
+        except (ValueError, TypeError, IndexError):
+            return False
+
     def generate_n001_wait_events_report(self, cluster: str = "local", node_name: str = "node-01",
                                          hours: int = 24) -> Dict[str, Any]:
         """
@@ -5998,6 +6006,11 @@ class PostgresReportGenerator:
 
                     # Get the values (timestamp, value pairs)
                     values = series.get('values', [])
+
+                    # A series at 0 in every hour of the window (the sampler's own row, counted as 0 at
+                    # every scrape, #565) is no wait event and no query: it gets no type or query entry.
+                    if not any(self._n001_hour_count(point, ts_to_hour) for point in values):
+                        continue
 
                     # Group by wait_event_type
                     if wait_event_type not in wait_events_grouped:

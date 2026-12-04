@@ -122,16 +122,19 @@ def peak_span(series: Sequence[Dict[str, Any]], span_s: int = PEAK_SPAN_S) -> Op
 
 def wait_share(samples: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """WAL-write wait samples against all session samples, from an hourly `sum by (wait_event)
-    (sum_over_time(pgwatch_wait_events_total[1h]))` range reply. None with no samples at all."""
-    wal, total, events = 0.0, 0.0, {}
+    (sum_over_time(pgwatch_wait_events_total[1h]))` range reply. None with no samples at all. Samples that are all 0
+    (the sampler's own row, counted as 0 at every scrape, #565) mean no session was active: 0 of 0, not unknown."""
+    wal, total, events, sampled = 0.0, 0.0, {}, False
     for item in samples or []:
         event = str((item.get("metric") or {}).get("wait_event") or "")
-        value = sum(v for v in (_num(x[1]) for x in item.get("values") or []) if v is not None)
+        values = [v for v in (_num(x[1]) for x in item.get("values") or []) if v is not None]
+        sampled = sampled or bool(values)
+        value = sum(values)
         total += value
         if event in WAL_WAIT_EVENTS:
             wal += value
             events[event] = events.get(event, 0.0) + value
-    if total <= 0:
+    if not sampled:
         return None
     return {"wal_samples": wal, "all_samples": total, "wal_events": events}
 

@@ -1,0 +1,127 @@
+{
+  "description": "An idle node: no session was active at any sample, so the only series is the sampler's own row, CPU*:CPU* at 0 with no query_id, at every slot (postgres-ai/postgresai#565: the sampler counts its own session as 0 and keeps its row). present = 10 > 0, so the window is STORED as AAS 0, not skipped for density as an outage. The blank query_id series are dropped, CPU* never enters top_events, and no query text is looked up.",
+  "now": "2026-09-16T01:00:00Z",
+  "kind": "aas_collect",
+  "args": {
+    "project_id": 1,
+    "cluster_name": "c1",
+    "node_name": "n1",
+    "vcpus": 4,
+    "granularity": "day",
+    "period_start": "2026-09-16T00:00:00Z",
+    "period_end": "2026-09-16T00:10:00Z",
+    "window_start": "2026-09-16T00:00:00Z",
+    "pin": "2026-09-16T00:09:59Z"
+  },
+  "expect_window": {
+    "start": 1789516800,
+    "end": 1789517400,
+    "step": 60
+  },
+  "responses": {
+    "sum by (wait_event_type)(pgwatch_wait_events_total{wait_event_type=~\"CPU\\\\*|IO|IPC|Lock|LWLock\", cluster=\"c1\", node_name=\"n1\"})": {
+      "status": "success",
+      "data": {
+        "resultType": "matrix",
+        "result": [
+          {
+            "metric": {"wait_event_type": "CPU*"},
+            "values": [[1789516860, "0"], [1789516920, "0"], [1789516980, "0"], [1789517040, "0"], [1789517100, "0"], [1789517160, "0"], [1789517220, "0"], [1789517280, "0"], [1789517340, "0"], [1789517400, "0"]]
+          }
+        ]
+      }
+    },
+    "sum(pgwatch_wait_events_total{wait_event_type=~\"CPU\\\\*|IO|IPC|Lock|LWLock\", cluster=\"c1\", node_name=\"n1\"})": {
+      "status": "success",
+      "data": {
+        "resultType": "matrix",
+        "result": [
+          {
+            "metric": {},
+            "values": [[1789516860, "0"], [1789516920, "0"], [1789516980, "0"], [1789517040, "0"], [1789517100, "0"], [1789517160, "0"], [1789517220, "0"], [1789517280, "0"], [1789517340, "0"], [1789517400, "0"]]
+          }
+        ]
+      }
+    },
+    "sum by (wait_event_type, wait_event)(pgwatch_wait_events_total{wait_event_type=~\"CPU\\\\*|IO|IPC|Lock|LWLock\", cluster=\"c1\", node_name=\"n1\"})": {
+      "status": "success",
+      "data": {
+        "resultType": "matrix",
+        "result": [
+          {
+            "metric": {"wait_event_type": "CPU*", "wait_event": "CPU*"},
+            "values": [[1789516860, "0"], [1789516920, "0"], [1789516980, "0"], [1789517040, "0"], [1789517100, "0"], [1789517160, "0"], [1789517220, "0"], [1789517280, "0"], [1789517340, "0"], [1789517400, "0"]]
+          }
+        ]
+      }
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{wait_event_type=~\"CPU\\\\*|IO|IPC|Lock|LWLock\", cluster=\"c1\", node_name=\"n1\"}))": {
+      "status": "success",
+      "data": {
+        "resultType": "matrix",
+        "result": [
+          {
+            "metric": {"datname": "postgres"},
+            "values": [[1789516860, "0"], [1789516920, "0"], [1789516980, "0"], [1789517040, "0"], [1789517100, "0"], [1789517160, "0"], [1789517220, "0"], [1789517280, "0"], [1789517340, "0"], [1789517400, "0"]]
+          }
+        ]
+      }
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{cluster=\"c1\", node_name=\"n1\", wait_event_type=\"CPU*\"}))": {
+      "status": "success",
+      "data": {
+        "resultType": "matrix",
+        "result": [
+          {
+            "metric": {"datname": "postgres"},
+            "values": [[1789516860, "0"], [1789516920, "0"], [1789516980, "0"], [1789517040, "0"], [1789517100, "0"], [1789517160, "0"], [1789517220, "0"], [1789517280, "0"], [1789517340, "0"], [1789517400, "0"]]
+          }
+        ]
+      }
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{cluster=\"c1\", node_name=\"n1\", wait_event_type=\"IO\"}))": {
+      "status": "success",
+      "data": {"resultType": "matrix", "result": []}
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{cluster=\"c1\", node_name=\"n1\", wait_event_type=\"IPC\"}))": {
+      "status": "success",
+      "data": {"resultType": "matrix", "result": []}
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{cluster=\"c1\", node_name=\"n1\", wait_event_type=\"Lock\"}))": {
+      "status": "success",
+      "data": {"resultType": "matrix", "result": []}
+    },
+    "topk(5, sum by (query_id, datname)(pgwatch_wait_events_total{cluster=\"c1\", node_name=\"n1\", wait_event_type=\"LWLock\"}))": {
+      "status": "success",
+      "data": {"resultType": "matrix", "result": []}
+    },
+    "max(timestamp(pgwatch_wait_events_total{wait_event_type=~\"CPU\\\\*|IO|IPC|Lock|LWLock\", cluster=\"c1\", node_name=\"n1\"}))": {
+      "status": "success",
+      "data": {"resultType": "matrix", "result": []}
+    }
+  },
+  "expected": {
+    "outcome": "ok",
+    "result": {
+      "checkId": "AAS",
+      "results": {
+        "n1": {
+          "data": {
+            "cluster_name": "c1",
+            "vcpus": 4,
+            "aas_avg": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_worst1m": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_p99": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_p999": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "top_events_worst1m": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_events_p99": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_events_p999": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_queryids_worst1m": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []},
+            "top_queryids_p99": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []},
+            "top_queryids_p999": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []}
+          }
+        }
+      }
+    }
+  }
+}
