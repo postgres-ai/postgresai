@@ -614,6 +614,8 @@ cli:npm:publish:
       #   - X.Y.Z-beta.N → @beta only
       #   - X.Y.Z-rc.N → @rc only
       #   - X.Y.Z-dev.N → @dev only
+      # On GEN3_STABLE this mapping only validates the version shape: the
+      # dist-tag is overridden to `gen3` below.
       DIST_TAG=""
       EXTRA_TAG=""  # No longer used; kept for compat with downstream `[ -n "$EXTRA_TAG" ]` checks under `set -u`.
       if printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -630,6 +632,13 @@ cli:npm:publish:
         echo "Unsupported version: $NPM_VERSION (expected X.Y.Z, X.Y.Z-beta.N, X.Y.Z-rc.N, or X.Y.Z-dev.N)"
         exit 1
       fi
+
+      # GEN3_STABLE is the v3 (0.19.x) maintenance line. main publishes
+      # monitoring v4 to @rc / @latest, so a v3 tag published there would send
+      # `npx postgresai@rc` users back to v3. Every version tagged on this
+      # branch goes to the `gen3` dist-tag only, whatever its shape. (`v3` is
+      # not usable: npm rejects dist-tags that parse as a SemVer range.)
+      DIST_TAG="gen3"
 
       # Configure npm auth without committing credentials
       printf "//registry.npmjs.org/:_authToken=%s\n" "$NPM_TOKEN" > ~/.npmrc
