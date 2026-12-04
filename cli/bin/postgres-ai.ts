@@ -56,6 +56,15 @@ import {
   resolveMonitoringInstanceId,
   runLocalSql,
 } from "../lib/instance-query";
+import {
+  collectDirectCliffsReport,
+  collectMonitoringCliffsReport,
+  renderCliffInspect,
+  renderCliffsReport,
+  renderUpgradeSimulation,
+  simulateUpgrade,
+  type CloudPlatform,
+} from "../lib/cliffs";
 import { registerAasCollection, parseVcpus, aasSuccessMessage, aasArmingPath } from "../lib/aas-onboard";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "../lib/storage";
 import { addHostMetrics, removeHostMetrics } from "../lib/clickhouse";
@@ -5175,6 +5184,199 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
 }
 
 // Monitoring services management
+const cliffsCmd = withOrgOptions(program.command("cliffs"))
+  .description("evaluate version-aware PostgreSQL Walls & Performance Cliffs (monitoring v4/v3 or direct --db)")
+  .option("--project <id|alias>", "project id, alias, or name to query via Console monitoring (v4 DuckDB or v3 VictoriaMetrics)")
+  .option("--instance <uuid>", "monitoring instance uuid (instead of --project)")
+  .option("--db <url>", "connect directly to PostgreSQL (zero-setup instant structural & proximity audit)")
+  .option("--days <n>", "days of monitoring history to fetch for forecasting (default: 30)", "30")
+  .option("--platform <type>", "cloud platform ceiling (aws_rds|aws_aurora|gcp_cloudsql|supabase|azure_flex|self_hosted)")
+  .option("--storage-limit-gib <n>", "override hard storage ceiling in GiB")
+  .option("--all", "include SAFE and UNKNOWN items in table output")
+  .option("--json", "output canonical cliffs-and-walls/v2 JSON")
+  .action(async (opts: {
+    project?: string;
+    instance?: string;
+    db?: string;
+    days?: string;
+    platform?: string;
+    storageLimitGib?: string;
+    all?: boolean;
+    json?: boolean;
+  }) => {
+    try {
+      const storageLimitOverrideBytes = opts.storageLimitGib
+        ? Number(opts.storageLimitGib) * 1024 ** 3
+        : null;
+      const platform = opts.platform as CloudPlatform | undefined;
+
+      let report;
+      if (opts.db) {
+        report = await collectDirectCliffsReport({
+          connectionString: opts.db,
+          platform,
+          storageLimitOverrideBytes,
+        });
+      } else {
+        const rootOpts = program.opts<CliOptions>();
+        const cfg = config.readConfig();
+        const { apiKey } = getConfig(rootOpts);
+        if (!apiKey) {
+          console.error("Pass --db <postgres://...> for direct mode, or run 'pgai auth' for Console monitoring mode.");
+          process.exitCode = 1;
+          return;
+        }
+        const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+        const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        if (!opts.project && !instanceId) {
+          console.error("Pass --project <id|alias>, --instance <uuid>, or --db <postgres://...>.");
+          process.exitCode = 1;
+          return;
+        }
+        report = await collectMonitoringCliffsReport({
+          apiKey,
+          apiBaseUrl,
+          project: opts.project,
+          instanceId,
+          orgId: configOrgIdForBody(apiKey, cfg.orgId),
+          historyDays: Number(opts.days ?? 30) || 30,
+          platform,
+          storageLimitOverrideBytes,
+          includeConePoints: Boolean(opts.json),
+        });
+      }
+
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(renderCliffsReport(report, { includeSafe: Boolean(opts.all) }));
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
+withOrgOptions(cliffsCmd.command("inspect"))
+  .description("inspect a specific wall or performance cliff in detail (e.g., W1_total_storage, C1_lockmanager_fastpath)")
+  .argument("<id>", "wall or cliff id (e.g., W1_total_storage, W5_multixact_members, C1_lockmanager_fastpath)")
+  .option("--project <id|alias>", "project id, alias, or name")
+  .option("--instance <uuid>", "monitoring instance uuid")
+  .option("--db <url>", "direct PostgreSQL connection URL")
+  .option("--days <n>", "days of monitoring history (default: 30)", "30")
+  .option("--platform <type>", "cloud platform ceiling")
+  .option("--json", "output JSON")
+  .action(async (id: string, opts: {
+    project?: string;
+    instance?: string;
+    db?: string;
+    days?: string;
+    platform?: string;
+    json?: boolean;
+  }) => {
+    try {
+      const platform = opts.platform as CloudPlatform | undefined;
+      let report;
+      if (opts.db) {
+        report = await collectDirectCliffsReport({ connectionString: opts.db, platform });
+      } else {
+        const rootOpts = program.opts<CliOptions>();
+        const cfg = config.readConfig();
+        const { apiKey } = getConfig(rootOpts);
+        if (!apiKey) {
+          console.error("Pass --db <postgres://...> or run 'pgai auth'.");
+          process.exitCode = 1;
+          return;
+        }
+        const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+        const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        report = await collectMonitoringCliffsReport({
+          apiKey,
+          apiBaseUrl,
+          project: opts.project,
+          instanceId,
+          orgId: configOrgIdForBody(apiKey, cfg.orgId),
+          historyDays: Number(opts.days ?? 30) || 30,
+          platform,
+          includeConePoints: true,
+        });
+      }
+      const needle = id.toLowerCase();
+      const item = report.items.find(
+        (i) => i.id.toLowerCase() === needle || i.id.toLowerCase().startsWith(needle),
+      );
+      if (!item) {
+        console.error(`Unknown wall/cliff '${id}'. Available: ${report.items.map((i) => i.id).join(", ")}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.json) {
+        console.log(JSON.stringify(item, null, 2));
+      } else {
+        console.log(renderCliffInspect(item));
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
+withOrgOptions(cliffsCmd.command("simulate"))
+  .description("simulate how upgrading PostgreSQL major version changes active walls and cliffs")
+  .requiredOption("--upgrade-to <pgMajor>", "target PostgreSQL major version (e.g., 18 or 19)")
+  .option("--project <id|alias>", "project id, alias, or name")
+  .option("--instance <uuid>", "monitoring instance uuid")
+  .option("--db <url>", "direct PostgreSQL connection URL")
+  .option("--json", "output JSON")
+  .action(async (opts: {
+    upgradeTo: string;
+    project?: string;
+    instance?: string;
+    db?: string;
+    json?: boolean;
+  }) => {
+    try {
+      const targetPg = Number(opts.upgradeTo.replace(/^pg/i, ""));
+      if (!Number.isFinite(targetPg) || targetPg < 14 || targetPg > 25) {
+        console.error(`Invalid --upgrade-to '${opts.upgradeTo}'. Expected a PG major version like 18 or 19.`);
+        process.exitCode = 1;
+        return;
+      }
+      let report;
+      if (opts.db) {
+        report = await collectDirectCliffsReport({ connectionString: opts.db });
+      } else {
+        const rootOpts = program.opts<CliOptions>();
+        const cfg = config.readConfig();
+        const { apiKey } = getConfig(rootOpts);
+        if (!apiKey) {
+          console.error("Pass --db <postgres://...> or run 'pgai auth'.");
+          process.exitCode = 1;
+          return;
+        }
+        const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+        const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        report = await collectMonitoringCliffsReport({
+          apiKey,
+          apiBaseUrl,
+          project: opts.project,
+          instanceId,
+          orgId: configOrgIdForBody(apiKey, cfg.orgId),
+          historyDays: 7,
+        });
+      }
+      const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
+      if (opts.json) {
+        console.log(JSON.stringify(sim, null, 2));
+      } else {
+        console.log(renderUpgradeSimulation(sim));
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
 const mon = program.command("mon").description("monitoring services management");
 
 sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (default: host[:port]/database)",

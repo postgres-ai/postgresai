@@ -1,0 +1,415 @@
+/**
+ * Direct-to-Postgres Cliffs & Walls collector (`npx pgai cliffs --db postgres://...`).
+ *
+ * Runs zero-setup instant structural & proximity assessment directly against any
+ * PostgreSQL instance (PG14–PG19) using our embedded read-only SQL metrics.
+ */
+
+import { Client } from "pg";
+import { getMetricSql } from "../metrics-loader";
+import { evaluateCliffsAndWalls, type CliffsEvaluationInput, type Int4HeadroomEntry } from "./evaluator";
+import { parsePgMajor } from "./catalog";
+import type { CliffsReport, CloudPlatform } from "./types";
+
+export interface DirectCliffsOptions {
+  connectionString: string;
+  platform?: CloudPlatform;
+  storageLimitOverrideBytes?: number | null;
+  statementTimeoutMs?: number;
+}
+
+function num(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseSettingBytes(setting: string | undefined, unit: string | undefined): number | undefined {
+  if (!setting) return undefined;
+  const n = Number(setting);
+  if (!Number.isFinite(n)) return undefined;
+  switch (unit) {
+    case "8kB":
+      return n * 8192;
+    case "kB":
+      return n * 1024;
+    case "MB":
+      return n * 1024 * 1024;
+    case "GB":
+      return n * 1024 * 1024 * 1024;
+    case "B":
+    default:
+      return n;
+  }
+}
+
+function parseSettingMs(setting: string | undefined, unit: string | undefined): number | undefined {
+  if (!setting) return undefined;
+  const n = Number(setting);
+  if (!Number.isFinite(n)) return undefined;
+  switch (unit) {
+    case "s":
+      return n * 1000;
+    case "min":
+      return n * 60_000;
+    case "ms":
+    default:
+      return n;
+  }
+}
+
+function detectPlatform(connectionString: string, roles: string[]): CloudPlatform {
+  const lower = connectionString.toLowerCase();
+  if (lower.includes(".rds.amazonaws.com") || roles.includes("rdsadmin")) {
+    if (lower.includes("cluster-") || lower.includes(".cluster-ro-")) return "aws_aurora";
+    return "aws_rds";
+  }
+  if (lower.includes("supabase.co") || lower.includes("supabase.com") || roles.includes("supabase_admin")) {
+    return "supabase";
+  }
+  if (roles.includes("cloudsqladmin")) return "gcp_cloudsql";
+  if (lower.includes(".postgres.database.azure.com") || roles.includes("azure_pg_admin")) {
+    return "azure_flex";
+  }
+  return "self_hosted";
+}
+
+async function safeQuery(client: Client, sql: string): Promise<Record<string, unknown>[]> {
+  try {
+    const res = await client.query(sql);
+    return (res.rows as Record<string, unknown>[]) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+async function runEmbeddedMetric(
+  client: Client,
+  metricName: string,
+  pgMajor: number,
+): Promise<Record<string, unknown>[]> {
+  try {
+    const sql = getMetricSql(metricName, pgMajor);
+    if (!sql) return [];
+    return await safeQuery(client, sql);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Connect directly to Postgres, collect all Cliffs & Walls metrics read-only,
+ * and return the canonical CliffsReport.
+ */
+export async function collectDirectCliffsReport(
+  opts: DirectCliffsOptions,
+): Promise<CliffsReport> {
+  const client = new Client({
+    connectionString: opts.connectionString,
+    connectionTimeoutMillis: 15_000,
+    statement_timeout: opts.statementTimeoutMs ?? 15_000,
+  });
+
+  await client.connect();
+  try {
+    const verRows = await safeQuery(
+      client,
+      "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
+    );
+    const pgVersion = String(verRows[0]?.server_version ?? "16.0");
+    const pgMajor = parsePgMajor(verRows[0]?.server_version_num as number | string | undefined ?? pgVersion);
+    const database = String(verRows[0]?.db ?? "");
+
+    // Detect platform from roles
+    const roleRows = await safeQuery(
+      client,
+      "select rolname from pg_roles where rolname in ('rdsadmin', 'cloudsqladmin', 'supabase_admin', 'azure_pg_admin')",
+    );
+    const roles = roleRows.map((r) => String(r.rolname));
+    const platform = opts.platform ?? detectPlatform(opts.connectionString, roles);
+
+    // Settings
+    const settingRows = await safeQuery(
+      client,
+      `select name, setting, unit from pg_settings where name in (
+        'max_connections', 'reserved_connections', 'superuser_reserved_connections',
+        'max_locks_per_transaction', 'max_prepared_transactions',
+        'shared_buffers', 'work_mem',
+        'autovacuum_freeze_max_age', 'autovacuum_multixact_freeze_max_age',
+        'vacuum_failsafe_age', 'vacuum_multixact_failsafe_age',
+        'lock_timeout', 'deadlock_timeout', 'max_slot_wal_keep_size',
+        'autovacuum_max_workers'
+      )`,
+    );
+    const settingMap = new Map<string, { setting: string; unit?: string }>();
+    for (const r of settingRows) {
+      settingMap.set(String(r.name), {
+        setting: String(r.setting ?? ""),
+        unit: r.unit ? String(r.unit) : undefined,
+      });
+    }
+    const getSetNum = (name: string) => num(settingMap.get(name)?.setting);
+    const getSetBytes = (name: string) =>
+      parseSettingBytes(settingMap.get(name)?.setting, settingMap.get(name)?.unit);
+    const getSetMs = (name: string) =>
+      parseSettingMs(settingMap.get(name)?.setting, settingMap.get(name)?.unit);
+
+    // Run embedded metrics in parallel (all read-only, fast)
+    const [
+      dbSizeRows,
+      wrapRows,
+      mxSizeRows,
+      int4Rows,
+      fpRows,
+      subtransRows,
+      notifyRows,
+      schemaRows,
+      invalidIdxRows,
+      unusedIdxRows,
+      redundantIdxRows,
+      tableBloatRows,
+      btreeBloatRows,
+      slruRows,
+      walSizeRows,
+      slotRows,
+      avWorkerRows,
+      avBlockedRows,
+      actRows,
+      replRows,
+      relSizeRows,
+    ] = await Promise.all([
+      safeQuery(client, "select sum(pg_database_size(oid))::float8 as total_bytes from pg_database"),
+      runEmbeddedMetric(client, "pg_database_wraparound", pgMajor),
+      runEmbeddedMetric(client, "multixact_size", pgMajor),
+      runEmbeddedMetric(client, "pg_int4_headroom", pgMajor),
+      runEmbeddedMetric(client, "pg_fastpath_pressure", pgMajor),
+      pgMajor >= 16 ? runEmbeddedMetric(client, "pg_subtrans_overflow", pgMajor) : Promise.resolve([]),
+      runEmbeddedMetric(client, "pg_notify_queue", pgMajor),
+      runEmbeddedMetric(client, "pg_schema_limits", pgMajor),
+      runEmbeddedMetric(client, "pg_invalid_indexes", pgMajor),
+      runEmbeddedMetric(client, "unused_indexes", pgMajor),
+      runEmbeddedMetric(client, "redundant_indexes", pgMajor),
+      runEmbeddedMetric(client, "pg_table_bloat", pgMajor),
+      runEmbeddedMetric(client, "pg_btree_bloat", pgMajor),
+      runEmbeddedMetric(client, "pg_stat_slru", pgMajor),
+      runEmbeddedMetric(client, "pg_wal_size", pgMajor),
+      runEmbeddedMetric(client, "replication_slots", pgMajor),
+      runEmbeddedMetric(client, "pg_autovacuum_worker_snapshot", pgMajor),
+      runEmbeddedMetric(client, "pg_autovacuum_blocked", pgMajor),
+      safeQuery(
+        client,
+        `select
+          count(*)::int as total_conn,
+          count(*) filter (where state = 'active')::int as active_conn,
+          count(*) filter (where state = 'idle in transaction')::int as idle_in_tx,
+          coalesce(max(extract(epoch from (now() - xact_start))) filter (where xact_start is not null), 0)::float8 as longest_tx_s,
+          count(*) filter (where wait_event = 'LockManager')::int as w_lockmanager,
+          count(*) filter (where wait_event in ('SubtransSLRU', 'SubtransControlLock', 'SubtransBuffer'))::int as w_subtrans,
+          count(*) filter (where wait_event in ('SInvalRead', 'SInvalWrite'))::int as w_sinval,
+          count(*) filter (where wait_event like 'MultiXact%')::int as w_multixact,
+          count(*) filter (where wait_event in ('NotifyQueue', 'NotifySLRU'))::int as w_notify,
+          count(*) filter (where wait_event = 'WALInsert')::int as w_wal_insert,
+          count(*) filter (where wait_event_type = 'Lock' and wait_event = 'relation')::int as w_lock_rel
+        from pg_stat_activity`,
+      ),
+      safeQuery(
+        client,
+        `select
+          coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::float8 as max_lag_bytes,
+          coalesce(max(extract(epoch from replay_lag)), 0)::float8 as max_lag_s,
+          count(*)::int as replica_count
+        from pg_stat_replication`,
+      ),
+      safeQuery(
+        client,
+        `select
+          (select n.nspname || '.' || c.relname || '|' || pg_relation_size(c.oid)::text
+           from pg_class c join pg_namespace n on n.oid = c.relnamespace
+           where c.relkind in ('r','m') and n.nspname not in ('pg_catalog','information_schema')
+           order by pg_relation_size(c.oid) desc limit 1) as largest_rel,
+          (select n.nspname || '.' || c.relname || '|' || pg_relation_size(c.oid)::text
+           from pg_class c join pg_namespace n on n.oid = c.relnamespace
+           where c.relkind = 'i' and n.nspname not in ('pg_catalog','information_schema')
+           order by pg_relation_size(c.oid) desc limit 1) as largest_idx`,
+      ),
+    ]);
+
+    // Parse largest rel / idx
+    const parseTaggedSize = (raw: unknown): { name: string | null; bytes: number | null } => {
+      if (!raw) return { name: null, bytes: null };
+      const [name, bStr] = String(raw).split("|");
+      return { name: name || null, bytes: num(bStr) };
+    };
+    const largestRel = parseTaggedSize(relSizeRows[0]?.largest_rel);
+    const largestIdx = parseTaggedSize(relSizeRows[0]?.largest_idx);
+
+    // Parse wraparound
+    let maxXidAge: number | null = null;
+    let maxXidDb: string | null = null;
+    let maxMxidAge: number | null = null;
+    for (const r of wrapRows) {
+      const xa = num(r.age_datfrozenxid);
+      if (xa !== null && (maxXidAge === null || xa > maxXidAge)) {
+        maxXidAge = xa;
+        maxXidDb = String(r.tag_datname ?? r.datname ?? "");
+      }
+      const ma = num(r.age_datminmxid);
+      if (ma !== null && (maxMxidAge === null || ma > maxMxidAge)) {
+        maxMxidAge = ma;
+      }
+    }
+
+    // Parse int4 headroom
+    const topInt4: Int4HeadroomEntry[] = int4Rows.map((r) => ({
+      schema: String(r.tag_schema ?? ""),
+      sequence: String(r.tag_sequence ?? ""),
+      table: String(r.tag_table ?? ""),
+      column: String(r.tag_column ?? ""),
+      col_type: String(r.tag_col_type ?? ""),
+      last_value: num(r.last_value) ?? 0,
+      max_value: num(r.max_value) ?? 2_147_483_647,
+      used_pct: num(r.used_pct) ?? 0,
+    }));
+
+    // Parse SLRU hit ratios
+    const slruHit = (nameNeedle: string): number | null => {
+      let hits = 0;
+      let reads = 0;
+      let found = false;
+      for (const r of slruRows) {
+        const n = String(r.tag_name ?? r.name ?? "").toLowerCase();
+        if (n.includes(nameNeedle)) {
+          found = true;
+          hits += num(r.blks_hit) ?? 0;
+          reads += num(r.blks_read) ?? 0;
+        }
+      }
+      if (!found) return null;
+      const total = hits + reads;
+      return total > 0 ? (100 * hits) / total : 100;
+    };
+
+    const sumBytes = (rows: Record<string, unknown>[], keys: string[]): number | null => {
+      if (rows.length === 0) return 0;
+      let total = 0;
+      for (const r of rows) {
+        for (const k of keys) {
+          const v = num(r[k]);
+          if (v !== null) {
+            total += v;
+            break;
+          }
+        }
+      }
+      return total;
+    };
+
+    const act = actRows[0] ?? {};
+    const fp = fpRows[0] ?? {};
+    const subx = subtransRows[0] ?? {};
+    const notif = notifyRows[0] ?? {};
+    const sch = schemaRows[0] ?? {};
+    const mx = mxSizeRows[0] ?? {};
+    const repl = replRows[0] ?? {};
+    const avw = avWorkerRows[0] ?? {};
+
+    const inactiveSlots = slotRows.filter((r) => num(r.non_active_int) === 1).length;
+    const maxSlotLag = slotRows.reduce((m, r) => Math.max(m, num(r.restart_lsn_lag_b) ?? 0), 0);
+    const hasReplicas = (num(repl.replica_count) ?? 0) > 0;
+
+    const evalInput: CliffsEvaluationInput = {
+      source: "direct_postgres",
+      database,
+      pg_version: pgVersion,
+      platform,
+      storage_limit_override_bytes: opts.storageLimitOverrideBytes,
+      settings: {
+        max_connections: getSetNum("max_connections") ?? undefined,
+        reserved_connections: getSetNum("reserved_connections") ?? undefined,
+        superuser_reserved_connections: getSetNum("superuser_reserved_connections") ?? undefined,
+        max_locks_per_transaction: getSetNum("max_locks_per_transaction") ?? undefined,
+        max_prepared_transactions: getSetNum("max_prepared_transactions") ?? undefined,
+        shared_buffers_bytes: getSetBytes("shared_buffers"),
+        work_mem_bytes: getSetBytes("work_mem"),
+        autovacuum_freeze_max_age: getSetNum("autovacuum_freeze_max_age") ?? undefined,
+        autovacuum_multixact_freeze_max_age: getSetNum("autovacuum_multixact_freeze_max_age") ?? undefined,
+        vacuum_failsafe_age: getSetNum("vacuum_failsafe_age") ?? undefined,
+        vacuum_multixact_failsafe_age: getSetNum("vacuum_multixact_failsafe_age") ?? undefined,
+        lock_timeout_ms: getSetMs("lock_timeout"),
+        deadlock_timeout_ms: getSetMs("deadlock_timeout"),
+        max_slot_wal_keep_size_bytes: getSetBytes("max_slot_wal_keep_size"),
+      },
+      snapshots: {
+        total_db_bytes: num(dbSizeRows[0]?.total_bytes),
+        table_bloat_bytes: sumBytes(tableBloatRows, ["extra_size", "bloat_size", "bloat_bytes"]),
+        index_bloat_bytes: sumBytes(btreeBloatRows, ["extra_size", "bloat_size", "bloat_bytes"]),
+        unused_indexes_bytes: sumBytes(unusedIdxRows, ["index_size_bytes", "size_bytes", "pg_relation_size"]),
+        redundant_indexes_bytes: sumBytes(redundantIdxRows, ["index_size_bytes", "size_bytes", "redundant_size_bytes"]),
+        invalid_indexes_count: invalidIdxRows.length,
+        invalid_indexes_bytes: sumBytes(invalidIdxRows, ["index_size_bytes", "size_bytes"]),
+
+        largest_relation_bytes: largestRel.bytes,
+        largest_relation_name: largestRel.name,
+        largest_index_bytes: largestIdx.bytes,
+        largest_index_name: largestIdx.name,
+
+        top_int4_headroom: topInt4,
+
+        max_xid_age: maxXidAge,
+        max_xid_db: maxXidDb,
+        max_mxid_age: maxMxidAge,
+        multixact_members_bytes: num(mx.members_bytes),
+        multixact_offsets_bytes: num(mx.offsets_bytes),
+
+        total_connections: num(act.total_conn),
+        active_connections: num(act.active_conn),
+        idle_in_tx_connections: num(act.idle_in_tx),
+        longest_tx_seconds: num(act.longest_tx_s),
+
+        total_locks: num(fp.total_locks),
+        non_fastpath_rel_locks: num(fp.non_fastpath_rel_locks),
+        max_indexes_per_table: num(fp.max_indexes_per_table),
+        tables_gte_14_indexes: num(fp.tables_gte_14_indexes),
+        tables_gte_50_indexes: num(fp.tables_gte_50_indexes),
+        max_partitions_per_table: num(fp.max_partitions_per_table),
+
+        pg_wal_bytes: num(walSizeRows[0]?.bytes),
+        inactive_replication_slots: inactiveSlots,
+        max_slot_wal_lag_bytes: maxSlotLag,
+
+        max_table_attnum: num(sch.max_table_attnum),
+        tables_gte_800_cols: num(sch.tables_gte_800_cols),
+        catalog_dead_tuples: num(sch.catalog_dead_tuples),
+        max_toast_size_bytes: num(sch.max_toast_size_bytes),
+        tables_gte_500gib: num(sch.tables_gte_500gib),
+
+        wait_lockmanager_aas: num(act.w_lockmanager),
+        wait_subtrans_aas: num(act.w_subtrans),
+        wait_sinval_aas: num(act.w_sinval),
+        wait_multixact_slru_aas: num(act.w_multixact),
+        wait_notify_aas: num(act.w_notify),
+        wait_wal_insert_aas: num(act.w_wal_insert),
+        wait_lock_relation_aas: num(act.w_lock_rel),
+
+        subtrans_overflowed_backends: num(subx.overflowed_backends),
+        subtrans_max_count: num(subx.max_subxact_count),
+        subtrans_slru_hit_ratio: slruHit("subtrans"),
+        multixact_slru_hit_ratio: slruHit("multixact"),
+
+        notify_queue_usage_ratio: num(notif.queue_usage_ratio),
+        notify_waiters: num(notif.notify_waiters),
+
+        max_replay_lag_bytes: hasReplicas ? num(repl.max_lag_bytes) : null,
+        max_replay_lag_seconds: hasReplicas ? num(repl.max_lag_s) : null,
+
+        autovacuum_active_workers: num(avw.active_workers),
+        autovacuum_max_workers: num(avw.max_workers) ?? getSetNum("autovacuum_max_workers"),
+        autovacuum_blocked_count: avBlockedRows.length,
+      },
+    };
+
+    return evaluateCliffsAndWalls(evalInput);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
