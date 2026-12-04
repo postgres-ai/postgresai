@@ -72,6 +72,7 @@ const ORG_AGNOSTIC_COMMANDS = [
   "mon targets list",
   "mon targets remove",
   "mon targets test",
+  "mon tenants run",
   "mon update",
   "mon update-config",
   "orgs create",

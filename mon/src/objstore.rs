@@ -368,6 +368,16 @@ pub fn open(url: &str, cfg: &S3Cfg) -> anyhow::Result<Arc<Remote>> {
     register(url, store, cfg.clone())
 }
 
+/// A read-only config on a remote store (a frozen shared tenant's reader, platform-all#1378): open
+/// the object store, as `serve --store` does before it builds its config. The writer opens it through
+/// `Bucket::open`; without this a read-only `run` fails with "no object store registered".
+pub fn open_for_read_only(store_dir: &Path, read_only: bool, cfg: &S3Cfg) -> anyhow::Result<()> {
+    if read_only && is_remote(store_dir) {
+        open(&store_dir.to_string_lossy(), cfg)?;
+    }
+    Ok(())
+}
+
 /// `AmazonS3Builder::from_env` without the empty variables: Compose passes `AWS_*: ${AWS_*:-}`,
 /// and an empty AWS_ACCESS_KEY_ID would count as a static credential and hide the instance role.
 pub fn s3_builder(vars: impl Iterator<Item = (String, String)>) -> object_store::aws::AmazonS3Builder {
@@ -2267,6 +2277,21 @@ mod tests {
         assert_eq!(l(&r.stats.gets) - g0, 2);
         assert_eq!(l(&r.stats.bytes) - b0, 300_000, "nothing the disk holds");
         assert_eq!(l(&r.stats.demand_gets), 0);
+    }
+
+    #[test]
+    fn a_read_only_config_on_a_remote_store_opens_it() {
+        // found by story F1/F2: the frozen tenant's reader (config, read_only) found no object store
+        let url = "file:///tmp/pgai-mon-test-readonly-remote";
+        let p = Path::new(url);
+        assert!(lookup(&p.join("catalog.json")).is_none());
+        open_for_read_only(p, false, &S3Cfg::default()).unwrap();
+        assert!(
+            lookup(&p.join("catalog.json")).is_none(),
+            "a writer's config opens its bucket itself"
+        );
+        open_for_read_only(p, true, &S3Cfg::default()).unwrap();
+        assert!(lookup(&p.join("catalog.json")).is_some());
     }
 
     #[test]

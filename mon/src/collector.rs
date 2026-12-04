@@ -1092,14 +1092,42 @@ struct Slot {
 /// A job's fixed offset in [0, min(interval, 60 s)) ms: FNV-1a of its name, so it is the
 /// same after a restart. Spreads the jobs of one tick over time: a sampler of instantaneous
 /// state (wait_events, pg_stat_activity, locks) then rarely sees a sibling job's query, and
-/// the database gets no burst of all jobs at once.
-fn job_phase_ms(name: &str, interval_s: u64) -> u64 {
+/// the database gets no burst of all jobs at once. With a schedule seed (a shared machine's
+/// tenant id), the seed is hashed in too, so two tenants rarely share a phase.
+fn job_phase_ms(seed: &str, name: &str, interval_s: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if !seed.is_empty() {
+        mix(seed.as_bytes());
+        mix(b"/");
+    }
+    mix(name.as_bytes());
+    h % (interval_s.clamp(1, 60) * 1000)
+}
+
+/// Jobs at least this long are anchored to the wall clock when a schedule seed is set.
+const WALL_CLOCK_MIN_INTERVAL_S: u64 = 3600;
+
+/// For a seeded job of an hour or longer: the wait until its next slot, where slots are the
+/// wall-clock instants with (epoch_ms mod interval) == hash(seed, name) mod interval. The
+/// first run waits for that slot instead of running at start, so a mass restart (a machine
+/// reboot, a rolling upgrade) does not run every tenant's bloat and index checks at once, and
+/// a restart never pushes a run past its slot.
+fn wall_clock_delay_ms(seed: &str, name: &str, interval_s: u64, now_epoch_ms: u64) -> u64 {
+    let period = interval_s.max(1) * 1000;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.bytes().chain(std::iter::once(b'/')).chain(name.bytes()) {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h % (interval_s.clamp(1, 60) * 1000)
+    let target = h % period;
+    let pos = now_epoch_ms % period;
+    (target + period - pos) % period
 }
 
 impl Slot {
@@ -1239,8 +1267,24 @@ fn build_slots(
                     }))
                 })
                 .clone();
+            let seed = cfg.schedule_seed.as_str();
+            if !seed.is_empty() && interval_s >= WALL_CLOCK_MIN_INTERVAL_S {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let delay = wall_clock_delay_ms(seed, &kind.name(), interval_s, now_ms);
+                return Slot {
+                    phase: Duration::ZERO,
+                    first: false,
+                    kind,
+                    interval_s,
+                    next: start + Duration::from_millis(delay),
+                    state,
+                };
+            }
             Slot {
-                phase: Duration::from_millis(job_phase_ms(&kind.name(), interval_s)),
+                phase: Duration::from_millis(job_phase_ms(seed, &kind.name(), interval_s)),
                 first: true,
                 kind,
                 interval_s,
@@ -2109,20 +2153,60 @@ mod tests {
 
     #[test]
     fn job_phase_is_stable_bounded_and_spread() {
-        assert_eq!(job_phase_ms("wait_events", 15), job_phase_ms("wait_events", 15));
-        assert_ne!(job_phase_ms("wait_events", 30), job_phase_ms("pg_stat_activity", 30));
+        assert_eq!(job_phase_ms("", "wait_events", 15), job_phase_ms("", "wait_events", 15));
+        assert_ne!(
+            job_phase_ms("", "wait_events", 30),
+            job_phase_ms("", "pg_stat_activity", 30)
+        );
         for name in ["wait_events", "pg_stat_activity", "locks", "up", ""] {
-            assert!(job_phase_ms(name, 15) < 15_000);
-            assert!(job_phase_ms(name, 3600) < 60_000, "capped at 60 s");
-            assert!(job_phase_ms(name, 1) < 1_000);
-            assert!(job_phase_ms(name, 0) < 1_000, "interval 0 runs every second");
+            assert!(job_phase_ms("", name, 15) < 15_000);
+            assert!(job_phase_ms("", name, 3600) < 60_000, "capped at 60 s");
+            assert!(job_phase_ms("", name, 1) < 1_000);
+            assert!(job_phase_ms("", name, 0) < 1_000, "interval 0 runs every second");
         }
+    }
+
+    #[test]
+    fn a_schedule_seed_spreads_tenants_and_keeps_the_old_phase_without_it() {
+        // without a seed the phase is exactly the pre-seed value (dedicated boxes unchanged)
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in "wait_events".bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(job_phase_ms("", "wait_events", 15), h % 15_000);
+        // with seeds, 100 tenants do not all land on one phase for the same job
+        let phases: std::collections::HashSet<u64> = (0..100)
+            .map(|t| job_phase_ms(&format!("tenant-{t}"), "wait_events", 15))
+            .collect();
+        assert!(phases.len() > 90, "seeded phases collide too often: {}", phases.len());
+        for t in 0..100 {
+            assert!(job_phase_ms(&format!("tenant-{t}"), "wait_events", 15) < 15_000);
+        }
+    }
+
+    #[test]
+    fn a_long_seeded_job_waits_for_its_wall_clock_slot() {
+        let iv = 7200;
+        let now = 1_700_000_000_123u64;
+        let d = wall_clock_delay_ms("tenant-1", "pg_table_bloat", iv, now);
+        assert!(d < iv * 1000);
+        // the slot is the same wall-clock instant whatever the start time
+        let slot = now + d;
+        let later = now + 1_234_567;
+        let d2 = wall_clock_delay_ms("tenant-1", "pg_table_bloat", iv, later);
+        assert_eq!((later + d2) % (iv * 1000), slot % (iv * 1000));
+        // tenants get different slots for the same job
+        let slots: std::collections::HashSet<u64> = (0..100)
+            .map(|t| (now + wall_clock_delay_ms(&format!("tenant-{t}"), "pg_table_bloat", iv, now)) % (iv * 1000))
+            .collect();
+        assert!(slots.len() > 95);
     }
 
     #[test]
     fn a_slot_runs_first_at_once_then_at_its_phase() {
         let start = tokio::time::Instant::now();
-        let phase = Duration::from_millis(job_phase_ms("locks", 30));
+        let phase = Duration::from_millis(job_phase_ms("", "locks", 30));
         let mut s = Slot {
             kind: JobKind::QueryTexts,
             interval_s: 30,

@@ -43,7 +43,11 @@ impl RdsTarget {
         };
         Some(Ok(Self {
             instance_id,
-            region: get("AWS_REGION").unwrap_or_default(),
+            // A shared machine's tenant keeps AWS_REGION for its S3 store (us-east-1) while the
+            // customer's RDS may be elsewhere: PGAI_MON_RDS_REGION wins when set.
+            region: get("PGAI_MON_RDS_REGION")
+                .or_else(|| get("AWS_REGION"))
+                .unwrap_or_default(),
             cluster: get("PGAI_CLUSTER").unwrap_or_default(),
             node_name: get("PGAI_NODE_NAME").unwrap_or_default(),
             role_arn: get("RDS_ROLE_ARN"),
@@ -154,6 +158,39 @@ pub async fn tick(
     Ok(n)
 }
 
+/// Credentials URL for RDS host stats only (a container-credentials endpoint returning the
+/// customer-role session), with its authorization token file in RDS_CREDENTIALS_TOKEN_FILE_ENV.
+/// The store keeps reading AWS_CONTAINER_CREDENTIALS_FULL_URI, a different session.
+pub const RDS_CREDENTIALS_URI_ENV: &str = "PGAI_MON_RDS_CREDENTIALS_FULL_URI";
+pub const RDS_CREDENTIALS_TOKEN_FILE_ENV: &str = "PGAI_MON_RDS_CREDENTIALS_TOKEN_FILE";
+
+type EnvFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The environment the host-stats client sees. With RDS_CREDENTIALS_URI_ENV set, its credential
+/// chain resolves to that endpoint only: the container-credentials variables point at it, and
+/// every other source (static keys, web identity, profiles, IMDS) is hidden.
+pub fn host_stats_env(get: EnvFn) -> EnvFn {
+    let uri = get(RDS_CREDENTIALS_URI_ENV).filter(|v| !v.is_empty());
+    let Some(uri) = uri else { return get };
+    let token_file = get(RDS_CREDENTIALS_TOKEN_FILE_ENV);
+    Box::new(move |k: &str| match k {
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI" => Some(uri.clone()),
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" => token_file.clone(),
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+        | "AWS_CONTAINER_AUTHORIZATION_TOKEN"
+        | "AWS_ACCESS_KEY_ID"
+        | "AWS_SECRET_ACCESS_KEY"
+        | "AWS_SESSION_TOKEN"
+        | "AWS_WEB_IDENTITY_TOKEN_FILE"
+        | "AWS_ROLE_ARN"
+        | "AWS_SHARED_CREDENTIALS_FILE"
+        | "AWS_PROFILE"
+        | "HOME" => None,
+        "AWS_EC2_METADATA_DISABLED" => Some("true".into()),
+        other => get(other),
+    })
+}
+
 /// Poll one target forever. An invalid configuration is logged once and the poller idles.
 pub async fn run(cfg: Result<RdsTarget, String>, ing: Arc<Ingest>) {
     let name = cfg.as_ref().map(|c| c.instance_id.clone()).unwrap_or_default();
@@ -168,11 +205,14 @@ pub async fn run(cfg: Result<RdsTarget, String>, ing: Arc<Ingest>) {
         }
     };
     let env = |k: &str| std::env::var(k).ok();
+    // A shared machine hands host stats their own, already-assumed customer-role session
+    // (RDS_CREDENTIALS_URI_ENV), separate from the S3 session the store uses; no AssumeRole here.
+    let own_session = env(RDS_CREDENTIALS_URI_ENV).is_some_and(|v| !v.is_empty());
     let make = || {
         aws::Client::new(
             aws::Endpoints::from_env(&cfg.region, &env),
-            cfg.role(),
-            Box::new(|k: &str| std::env::var(k).ok()),
+            if own_session { None } else { cfg.role() },
+            host_stats_env(Box::new(|k: &str| std::env::var(k).ok())),
         )
     };
     let mut client = make();
@@ -199,5 +239,64 @@ pub async fn run(cfg: Result<RdsTarget, String>, ing: Arc<Ingest>) {
             }
         }
         tokio::time::sleep(Duration::from_millis((next - now) as u64)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn envmap(pairs: &[(&str, &str)]) -> EnvFn {
+        let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Box::new(move |k: &str| m.get(k).cloned())
+    }
+
+    #[test]
+    fn rds_region_override_wins_over_aws_region() {
+        let e = envmap(&[
+            ("RDS_DB_INSTANCE_IDENTIFIER", "db1"),
+            ("AWS_REGION", "us-east-1"),
+            ("PGAI_MON_RDS_REGION", "eu-west-1"),
+        ]);
+        let t = RdsTarget::from_env(&*e).unwrap().unwrap();
+        assert_eq!(t.region, "eu-west-1");
+        let e = envmap(&[("RDS_DB_INSTANCE_IDENTIFIER", "db1"), ("AWS_REGION", "us-east-1")]);
+        assert_eq!(RdsTarget::from_env(&*e).unwrap().unwrap().region, "us-east-1");
+    }
+
+    #[test]
+    fn host_stats_use_their_own_session_when_given_one() {
+        let base = [
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/s3"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/run/s3.token"),
+            ("AWS_ACCESS_KEY_ID", "AKIA"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_REGION", "us-east-1"),
+        ];
+        // without the RDS variables: unchanged (dedicated boxes)
+        let e = host_stats_env(envmap(&base));
+        assert_eq!(
+            e("AWS_CONTAINER_CREDENTIALS_FULL_URI").as_deref(),
+            Some("http://169.254.170.2/s3")
+        );
+        assert_eq!(e("AWS_ACCESS_KEY_ID").as_deref(), Some("AKIA"));
+        // with them: the chain sees only the RDS endpoint, never the store's session or keys
+        let mut with = base.to_vec();
+        with.push((RDS_CREDENTIALS_URI_ENV, "http://169.254.170.2/rds"));
+        with.push((RDS_CREDENTIALS_TOKEN_FILE_ENV, "/run/rds.token"));
+        let e = host_stats_env(envmap(&with));
+        assert_eq!(
+            e("AWS_CONTAINER_CREDENTIALS_FULL_URI").as_deref(),
+            Some("http://169.254.170.2/rds")
+        );
+        assert_eq!(
+            e("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").as_deref(),
+            Some("/run/rds.token")
+        );
+        assert_eq!(e("AWS_ACCESS_KEY_ID"), None);
+        assert_eq!(e("AWS_SECRET_ACCESS_KEY"), None);
+        assert_eq!(e("AWS_EC2_METADATA_DISABLED").as_deref(), Some("true"));
+        assert_eq!(e("AWS_REGION").as_deref(), Some("us-east-1"));
     }
 }

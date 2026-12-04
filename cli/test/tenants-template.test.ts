@@ -1,0 +1,107 @@
+import { describe, expect, test } from "bun:test";
+import * as yaml from "js-yaml";
+import { composeFile, instancesYaml, pgaiMonConfig, pgwatchConfig, type HostSettings } from "../lib/tenants/template";
+
+const h: HostSettings = {
+  registry: "postgresai",
+  bucket: "bkt",
+  region: "us-east-1",
+  credsUrl: "http://169.254.170.2",
+  apiBaseUrl: "https://postgres.ai/api/general",
+  configRoot: "/var/lib/pgai-tenants/config",
+  dataRoot: "/mnt/nvme/tenants",
+};
+const spec = { tenantId: "0193a0b1-aaaa-bbbb-cccc-000000000001", uid: 70001, version: "4.0.0-rc.3", retentionDays: 14, takeover: false, rds: null };
+
+describe("tenant templates", () => {
+  test("pgai-mon config: own S3 prefix, seed, per-tenant compaction, one query slot", () => {
+    const c = yaml.load(pgaiMonConfig(h, spec)) as any;
+    expect(c.store_dir).toBe(`s3://bkt/tenants/${spec.tenantId}`);
+    expect(c.collector.schedule_seed).toBe(spec.tenantId);
+    expect(c.store.compact_grace_s).toBeGreaterThanOrEqual(300);
+    expect(c.store.s3.takeover).toBe(false);
+    expect(c.http.max_concurrent).toBe(1);
+    expect(c.scrape).toBeUndefined(); // no host exporters on a tenant network
+  });
+
+  test("compose: limits, no restart policy, files mounted one by one, min sslmode, own network", () => {
+    const d = yaml.load(composeFile(h, spec)) as any;
+    const m = d.services["pgai-mon"];
+    expect(d.name).toBe("pgai-t70001");
+    expect(d.networks.default.name).toBe("pgai-t70001");
+    expect(m.user).toBe("70001:70001");
+    expect(m.restart).toBe("no");
+    expect(m.cpus).toBe(1);
+    expect(m.mem_limit).toBe("512m");
+    expect(m.stop_grace_period).toBe("60s");
+    expect(m.cap_drop).toEqual(["ALL"]);
+    expect(m.environment.PGAI_MON_MIN_SSLMODE).toBe("require");
+    expect(m.environment.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBe("http://169.254.170.2/s3");
+    expect(m.environment.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE).toBe("/run/pgai/creds.token");
+    expect(m.environment.AWS_CONTAINER_AUTHORIZATION_TOKEN).toBeUndefined();
+    expect(m.environment.PGAI_MON_RDS_CREDENTIALS_FULL_URI).toBeUndefined();
+    // no directory of secrets is mounted: each file separately, read-only
+    for (const v of m.volumes.slice(1)) expect(v).toEndWith(":ro");
+    const j = d.services["instance-jobs"];
+    expect(j.volumes).toEqual([
+      "/var/lib/pgai-tenants/config/t70001/pgwatch-config:/app/.pgwatch-config:ro",
+      "/var/lib/pgai-tenants/config/t70001/mon-read.token:/run/pgai/mon-read.token:ro",
+    ]);
+    expect(j.read_only).toBe(true);
+  });
+
+  test("RDS tenants get the /rds session, the RDS region and labels matching instances.yml", () => {
+    const d = yaml.load(composeFile(h, { ...spec, rds: { region: "eu-west-1", instance_id: "db1" } })) as any;
+    const e = d.services["pgai-mon"].environment;
+    expect(e.PGAI_MON_RDS_CREDENTIALS_FULL_URI).toBe("http://169.254.170.2/rds");
+    expect(e.PGAI_MON_RDS_REGION).toBe("eu-west-1");
+    expect(e.AWS_REGION).toBe("us-east-1");
+    const src = yaml.load(instancesYaml(spec.tenantId, ["postgresql://a/b"])) as any[];
+    expect(e.PGAI_CLUSTER).toBe(src[0].custom_tags.cluster);
+    // the customer's cluster name, made label-safe, in both files
+    const named = yaml.load(composeFile(h, { ...spec, rds: { region: "eu-west-1", instance_id: "db1" }, cluster: "prod main/1" })) as any;
+    const nsrc = yaml.load(instancesYaml(spec.tenantId, ["postgresql://a/b", "postgresql://c/b"], "prod main/1")) as any[];
+    expect(named.services["pgai-mon"].environment.PGAI_CLUSTER).toBe("prod-main-1");
+    expect(nsrc.map((x) => [x.name, x.custom_tags.cluster])).toEqual([["prod-main-1", "prod-main-1"], ["prod-main-1-1", "prod-main-1"]]);
+  });
+
+  test("instance-jobs config carries the instance-scoped token, never an org token file", () => {
+    expect(pgwatchConfig(h, spec.tenantId, "tok", "42")).toBe(`api_key=tok\ninstance_id=${spec.tenantId}\napi_base_url=${h.apiBaseUrl}\nproject_name=42\n`);
+  });
+
+  test("a development S3 endpoint is passed through; http needs AWS_ALLOW_HTTP", () => {
+    const d = yaml.load(composeFile({ ...h, s3Endpoint: "http://172.17.0.1:9000" }, spec)) as any;
+    expect(d.services["pgai-mon"].environment.AWS_ENDPOINT).toBe("http://172.17.0.1:9000");
+    expect(d.services["pgai-mon"].environment.AWS_ALLOW_HTTP).toBe("true");
+  });
+});
+
+describe("frozen tenant reader", () => {
+  test("the reader reads the same store read-only, under the name instance-jobs calls, only in the reader profile", async () => {
+    const { pgaiMonReaderConfig, composeFile } = await import("../lib/tenants/template");
+    const h = { registry: "r", bucket: "b", region: "us-east-1", credsUrl: "http://169.254.170.2", apiBaseUrl: "https://api", configRoot: "/etc/pgai/tenants", dataRoot: "/data" };
+    const spec = { tenantId: "t-1", uid: 70002, version: "4.0.0", retentionDays: 14, takeover: false, rds: null };
+    const c = yaml.load(pgaiMonReaderConfig(h, spec)) as any;
+    expect(c).toEqual(expect.objectContaining({ store_dir: "s3://b/tenants/t-1", read_only: true }));
+    expect(c.sources_file).toBeUndefined();
+    const d = yaml.load(composeFile(h, spec)) as any;
+    const r = d.services["pgai-mon-reader"];
+    expect(r.profiles).toEqual(["reader"]);
+    // DuckDB loads its extensions from HOME: a noexec HOME failed every query (found by story F2)
+    const home = (r.tmpfs as string[]).find((m) => m.startsWith(`${r.environment.HOME}:`));
+    expect(home).toBeDefined();
+    // Docker mounts a tmpfs noexec unless "exec" is given
+    expect(home!.split(":")[1].split(",")).toContain("exec");
+    expect(r.networks.default.aliases).toEqual(["pgai-mon"]);
+    expect(r.read_only).toBe(true);
+    expect(r.volumes).toContain("/etc/pgai/tenants/t70002/reader.yml:/etc/pgai-mon/pgai-mon.yml:ro");
+    expect(r.volumes.some((v: string) => v.startsWith("/data/"))).toBe(false);
+  });
+});
+
+describe("tenant network (REV ansible !81)", () => {
+  test("the tenant's own network has IPv6 (Supabase direct hosts are IPv6-only)", () => {
+    const d = yaml.load(composeFile(h, spec)) as any;
+    expect(d.networks.default.enable_ipv6).toBe(true);
+  });
+});

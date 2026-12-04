@@ -3340,8 +3340,9 @@ describe("where the box runs: the platform decides (platform-all#972)", () => {
     f.deps.quote = async () => { f.calls.push("quote"); return FREE_QUOTE; };
     f.deps.deployOptions = async (args) => { f.calls.push(`options ${JSON.stringify(args)}`); return choice("aws", "us-east-2", "source_region", "same region as your database"); };
     const result = await connect(RDS, { waitMs: 0, vcpus: 2, yes: true }, f.deps);
-    expect(f.calls.slice(0, 4)).toEqual(["list", "check self-managed",
-      `options ${JSON.stringify({ db_host: "ec2-3-15-1-2.us-east-2.compute.amazonaws.com", check_stock: true })}`, "quote"]);
+    // platform-all#1378: the quote (read-only) comes first: it says whether there is a box to place at all.
+    expect(f.calls.slice(0, 4)).toEqual(["list", "check self-managed", "quote",
+      `options ${JSON.stringify({ db_host: "ec2-3-15-1-2.us-east-2.compute.amazonaws.com", check_stock: true })}`]);
     expect(f.calls.find((c) => c.startsWith("options"))).not.toContain("adminpw");
     expect(f.calls.find((c) => c.startsWith("create "))).toContain(`"cloud":"aws","server_location":"us-east-2"`);
     expect(lines[0]).toBe("Monitoring box: AWS, us-east-2 (same region as your database)");

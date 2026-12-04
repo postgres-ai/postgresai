@@ -54,6 +54,54 @@ const KNOWN: &[&str] = &[
 
 /// Unsupported keys of `p` not reported before for its host and database: the warning comes
 /// once, not at every connect.
+/// Environment variable with the weakest sslmode a connection may use. A shared machine's
+/// tenant template sets it to `require`: a missing sslmode then means `require`, anything
+/// weaker is refused, and hosts of known providers are verified against their CA. Unset (a
+/// dedicated box), nothing changes.
+pub const MIN_SSLMODE_ENV: &str = "PGAI_MON_MIN_SSLMODE";
+
+/// CA bundles the image ships for providers whose certificates are not in the system store.
+const RDS_CA: &str = "/etc/ssl/certs/rds-global-bundle.pem";
+const SUPABASE_CA: &str = "/etc/ssl/certs/supabase-prod-ca-2021.pem";
+
+fn provider_ca(host: &str) -> Option<&'static str> {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.ends_with(".rds.amazonaws.com") {
+        Some(RDS_CA)
+    } else if h.ends_with(".supabase.co") && h.starts_with("db.") {
+        // direct hosts (db.<ref>.supabase.co); poolers present a different certificate
+        Some(SUPABASE_CA)
+    } else {
+        None
+    }
+}
+
+/// Applies `MIN_SSLMODE_ENV`. Only `require` is understood as a minimum; any other value is a
+/// configuration error, so a typo never silently weakens the check.
+fn apply_min_sslmode(p: &mut ConnParams, min: Option<&str>) -> anyhow::Result<()> {
+    match min.map(str::trim) {
+        None | Some("") => return Ok(()),
+        Some("require") => {}
+        Some(m) => anyhow::bail!("{MIN_SSLMODE_ENV}={m}: only `require` is supported"),
+    }
+    match p.get("sslmode") {
+        None => p.set("sslmode", "require"),
+        Some("require" | "verify-ca" | "verify-full") => {}
+        Some(m) => anyhow::bail!("sslmode={m} is not allowed here: use sslmode=require or stronger"),
+    }
+    if p.get("sslmode") == Some("require") && p.get("sslrootcert").is_none() {
+        let hosts: Vec<&str> = p.get("host").unwrap_or("").split(',').collect();
+        let cas: Vec<Option<&str>> = hosts.iter().map(|h| provider_ca(h)).collect();
+        if let Some(Some(ca)) = cas.first() {
+            if cas.iter().all(|c| *c == Some(*ca)) {
+                p.set("sslmode", "verify-full");
+                p.set("sslrootcert", *ca);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn first_unknown(p: &ConnParams) -> Vec<String> {
     static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -170,6 +218,7 @@ impl ConnParams {
                 Some(m) => anyhow::bail!("sslrootcert=system requires sslmode=verify-full, not {m}"),
             }
         }
+        apply_min_sslmode(&mut p, std::env::var(MIN_SSLMODE_ENV).ok().as_deref())?;
         match p.get("channel_binding") {
             None | Some("prefer") | Some("disable") => {}
             Some("require") => anyhow::bail!("channel_binding=require is not supported (no SCRAM channel binding)"),
@@ -863,6 +912,68 @@ mod tests {
             let p = ConnParams::parse("dbname=app").unwrap().resolve(&env).unwrap();
             assert_eq!(p.get("password"), None, "a world-readable password file is ignored");
         }
+    }
+
+    #[test]
+    fn min_sslmode_require_refuses_weak_modes_and_verifies_known_providers() {
+        let ap = |s: &str, m: Option<&str>| {
+            let mut p = ConnParams::parse(s).unwrap();
+            // parse() read the real environment; reset to what the string said, then apply
+            p.0.remove("sslmode");
+            p.0.remove("sslrootcert");
+            for kv in s.split_whitespace() {
+                if let Some(v) = kv.strip_prefix("sslmode=") {
+                    p.set("sslmode", v);
+                }
+                if let Some(v) = kv.strip_prefix("sslrootcert=") {
+                    p.set("sslrootcert", v);
+                }
+            }
+            apply_min_sslmode(&mut p, m).map(|_| {
+                (
+                    p.get("sslmode").map(String::from),
+                    p.get("sslrootcert").map(String::from),
+                )
+            })
+        };
+        // unset: unchanged
+        assert_eq!(ap("host=h", None).unwrap(), (None, None));
+        assert_eq!(
+            ap("host=h sslmode=disable", None).unwrap(),
+            (Some("disable".into()), None)
+        );
+        // require: a missing sslmode becomes require; weaker ones are refused
+        assert_eq!(ap("host=h", Some("require")).unwrap(), (Some("require".into()), None));
+        for m in ["disable", "allow", "prefer"] {
+            let e = ap(&format!("host=h sslmode={m}"), Some("require"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not allowed"), "{m}: {e}");
+        }
+        assert_eq!(
+            ap("host=h sslmode=verify-ca", Some("require")).unwrap().0.as_deref(),
+            Some("verify-ca")
+        );
+        // known providers are verified against their CA
+        assert_eq!(
+            ap("host=db.abc.supabase.co", Some("require")).unwrap(),
+            (Some("verify-full".into()), Some(SUPABASE_CA.into()))
+        );
+        assert_eq!(
+            ap("host=x.c1.us-east-1.rds.amazonaws.com sslmode=require", Some("require")).unwrap(),
+            (Some("verify-full".into()), Some(RDS_CA.into()))
+        );
+        // poolers and an explicit sslrootcert are left alone
+        assert_eq!(
+            ap("host=aws-0-eu.pooler.supabase.com", Some("require")).unwrap().1,
+            None
+        );
+        assert_eq!(
+            ap("host=db.abc.supabase.co sslrootcert=/mine.pem", Some("require")).unwrap(),
+            (Some("require".into()), Some("/mine.pem".into()))
+        );
+        // a typo in the setting is an error, never a weaker check
+        assert!(ap("host=h", Some("prefer")).is_err());
     }
 
     #[test]

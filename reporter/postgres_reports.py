@@ -8626,7 +8626,9 @@ def main():
     parser.add_argument('--output', default='-',
                         help='Output file (default: stdout)')
     parser.add_argument('--api-url', default='https://postgres.ai/api/general')
-    parser.add_argument('--token', default='')
+    # The API token from the environment when not given: a token in argv is visible to every
+    # process on the host (ps), as on the shared monitoring machine (platform-all#1378).
+    parser.add_argument('--token', default=os.environ.get('PGAI_API_TOKEN') or '')
     parser.add_argument('--project-name', default=None,
                         help='Project name for API upload (required when uploading)')
     parser.add_argument('--epoch', default='1')
