@@ -53,7 +53,7 @@ export function renderCliffsReport(
   const s = report.summary;
 
   lines.push(
-    `Cliffs & Walls v2  |  PostgreSQL ${t.pg_version}  |  Platform: ${t.platform}  |  Source: ${report.source} (${t.history_days}d history)`,
+    `Cliffs & Walls  |  PostgreSQL ${t.pg_version}  |  Platform: ${t.platform}  |  Source: ${report.source} (${t.history_days}d history)`,
   );
   lines.push(
     `Summary: ${s.firing} firing · ${s.critical} critical · ${s.armed} armed · ${s.warning} warning · ${s.watch} watch · ${s.safe} safe · ${s.unknown} unknown`,
@@ -120,8 +120,16 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
     lines.push(`  Data quality: ${f.data_quality} (${f.regime_days}d regime, ${f.sample_count} daily samples)`);
     if (f.days_to_limit_p50 !== null) {
       lines.push(
-        `  Projected crossing: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
+        `  Hard wall crossing: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
       );
+    }
+    if (f.days_to_soft_limit_p50 !== null) {
+      lines.push(
+        `  Action SLO (start work): ${f.days_to_soft_limit_p50 === 0 ? "ALREADY CROSSED" : `~${f.days_to_soft_limit_p50}d (${f.soft_breach_date_p50})`}`,
+      );
+    }
+    if (f.changepoint_detected && f.changepoint_date) {
+      lines.push(`  Changepoint detected: ${f.changepoint_date} (fitting post-reset regime only)`);
     }
     lines.push(`  Note: ${f.confidence_note}`);
   }

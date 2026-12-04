@@ -68,18 +68,22 @@ export interface ForecastResult {
   regime_days: number;
   sample_count: number;
   changepoint_detected: boolean;
+  changepoint_date: string | null;
   seasonal_adjusted: boolean;
   data_quality: DataQuality;
   slope_per_day: number | null;
-  /** Conservative (earliest) days to limit at 80% upper bound */
+  /** Conservative (earliest) days to hard limit at 80% upper bound */
   days_to_limit_p10: number | null;
-  /** Expected (median) days to limit */
+  /** Expected (median) days to hard limit */
   days_to_limit_p50: number | null;
-  /** Optimistic (latest) days to limit at 80% lower bound */
+  /** Optimistic (latest) days to hard limit at 80% lower bound */
   days_to_limit_p90: number | null;
   breach_date_p10: string | null;
   breach_date_p50: string | null;
   breach_date_p90: string | null;
+  /** Days to soft / action SLO threshold (when engineering work should start) */
+  days_to_soft_limit_p50: number | null;
+  soft_breach_date_p50: string | null;
   confidence_note: string;
   projected_points?: ForecastConePoint[];
 }
@@ -121,6 +125,8 @@ export interface CliffAssessmentItem {
   status: ItemStatus;
   unit: string;
   current_value: number | null;
+  /** Soft / action SLO threshold (start mitigation before hitting hard wall) */
+  soft_limit_value?: number | null;
   limit_value: number | null;
   utilization_pct: number | null;
   summary: string;
@@ -133,7 +139,7 @@ export interface CliffAssessmentItem {
 }
 
 export interface CliffsReport {
-  schema_version: "cliffs-and-walls/v2";
+  schema_version: "cliffs-and-walls/v1";
   generated_at: string;
   source: "monitoring_v4" | "monitoring_v3" | "direct_postgres";
   target: {

@@ -83,9 +83,9 @@ export function aggregateDaily(
 export function sliceLatestRegime(
   points: TimeSeriesPoint[],
   dropRatioThreshold = 0.15,
-): { regime: TimeSeriesPoint[]; changepointDetected: boolean } {
+): { regime: TimeSeriesPoint[]; changepointDetected: boolean; changepointDate: string | null } {
   if (points.length < 3) {
-    return { regime: points, changepointDetected: false };
+    return { regime: points, changepointDetected: false, changepointDate: null };
   }
 
   let cutIndex = 0;
@@ -97,11 +97,15 @@ export function sliceLatestRegime(
     }
   }
 
-  // Only accept the cut if enough points remain after it, otherwise keep full series
   if (cutIndex > 0 && points.length - cutIndex >= 3) {
-    return { regime: points.slice(cutIndex), changepointDetected: true };
+    const regime = points.slice(cutIndex);
+    return {
+      regime,
+      changepointDetected: true,
+      changepointDate: new Date(regime[0].ts).toISOString().slice(0, 10),
+    };
   }
-  return { regime: points, changepointDetected: false };
+  return { regime: points, changepointDetected: false, changepointDate: null };
 }
 
 /**
@@ -188,8 +192,12 @@ function theilSenSlope(points: TimeSeriesPoint[], t0Ms: number): {
 }
 
 export interface ForecastOptions {
-  /** Threshold / wall value to forecast crossing against */
+  /** Hard threshold / wall value to forecast crossing against */
   limit: number;
+  /** Optional soft / action SLO threshold (start engineering work before hitting wall) */
+  softLimit?: number | null;
+  /** Optional manual baseline override (Unix ms) — ignores samples before this timestamp */
+  sinceTs?: number | null;
   /** Daily aggregation mode ("max" for peak/saturation, "last" for monotonic counters) */
   aggregation?: "max" | "last";
   /** Minimum regime days before emitting a calendar ETA (default: 7) */
@@ -201,13 +209,16 @@ export interface ForecastOptions {
 }
 
 /**
- * Forecast when a time series will cross `limit`.
+ * Forecast when a time series will cross `limit` (and optional `softLimit`).
  */
 export function forecastTimeToLimit(
   rawPoints: TimeSeriesPoint[],
   opts: ForecastOptions,
 ): ForecastResult {
-  const daily = aggregateDaily(rawPoints, opts.aggregation ?? "max");
+  const filteredRaw = opts.sinceTs
+    ? rawPoints.filter((p) => p.ts >= opts.sinceTs!)
+    : rawPoints;
+  const daily = aggregateDaily(filteredRaw, opts.aggregation ?? "max");
   const minDays = opts.minDaysForForecast ?? 7;
 
   if (daily.length === 0) {
@@ -216,6 +227,7 @@ export function forecastTimeToLimit(
       regime_days: 0,
       sample_count: 0,
       changepoint_detected: false,
+      changepoint_date: null,
       seasonal_adjusted: false,
       data_quality: "insufficient",
       slope_per_day: null,
@@ -225,6 +237,8 @@ export function forecastTimeToLimit(
       breach_date_p10: null,
       breach_date_p50: null,
       breach_date_p90: null,
+      days_to_soft_limit_p50: null,
+      soft_breach_date_p50: null,
       confidence_note: "No historical time-series samples available.",
     };
   }
@@ -233,7 +247,7 @@ export function forecastTimeToLimit(
     0,
     Math.round((daily[daily.length - 1].ts - daily[0].ts) / MS_PER_DAY),
   );
-  const { regime, changepointDetected } = sliceLatestRegime(daily);
+  const { regime, changepointDetected, changepointDate } = sliceLatestRegime(daily);
   const regimeDays = Math.max(
     0,
     Math.round((regime[regime.length - 1].ts - regime[0].ts) / MS_PER_DAY),
@@ -257,6 +271,7 @@ export function forecastTimeToLimit(
       regime_days: regimeDays,
       sample_count: regime.length,
       changepoint_detected: changepointDetected,
+      changepoint_date: changepointDate,
       seasonal_adjusted: false,
       data_quality: dataQuality === "insufficient" ? "instant" : dataQuality,
       slope_per_day: null,
@@ -266,6 +281,8 @@ export function forecastTimeToLimit(
       breach_date_p10: addDaysIso(lastPt.ts, 0),
       breach_date_p50: addDaysIso(lastPt.ts, 0),
       breach_date_p90: addDaysIso(lastPt.ts, 0),
+      days_to_soft_limit_p50: opts.softLimit ? 0 : null,
+      soft_breach_date_p50: opts.softLimit ? addDaysIso(lastPt.ts, 0) : null,
       confidence_note: "Current value has already reached or exceeded the limit.",
     };
   }
@@ -280,6 +297,7 @@ export function forecastTimeToLimit(
       regime_days: regimeDays,
       sample_count: regime.length,
       changepoint_detected: changepointDetected,
+      changepoint_date: changepointDate,
       seasonal_adjusted: false,
       data_quality: "insufficient",
       slope_per_day: roughSlope !== null ? Number(roughSlope.toPrecision(4)) : null,
@@ -289,6 +307,8 @@ export function forecastTimeToLimit(
       breach_date_p10: null,
       breach_date_p50: null,
       breach_date_p90: null,
+      days_to_soft_limit_p50: null,
+      soft_breach_date_p50: null,
       confidence_note: `Need at least ${minDays} days of continuous post-reset history (have ${regimeDays}d, ${regime.length} daily samples).`,
     };
   }
@@ -312,6 +332,12 @@ export function forecastTimeToLimit(
   const daysP90 =
     slopeLow > 0 ? Math.min(MAX_DAYS, Math.round(remaining / slopeLow)) : null;
 
+  let daysSoftP50: number | null = null;
+  if (opts.softLimit && opts.softLimit > 0) {
+    if (currentValue >= opts.softLimit) daysSoftP50 = 0;
+    else if (slopePerDay > 0) daysSoftP50 = Math.min(MAX_DAYS, Math.round((opts.softLimit - currentValue) / slopePerDay));
+  }
+
   let projectedPoints: ForecastConePoint[] | undefined;
   if (opts.includeConePoints) {
     const horizon = opts.coneHorizonDays ?? 180;
@@ -330,7 +356,8 @@ export function forecastTimeToLimit(
   }
 
   const parts: string[] = [];
-  if (changepointDetected) parts.push(`post-reset regime (${regimeDays}d)`);
+  if (opts.sinceTs) parts.push(`baseline pinned from ${new Date(opts.sinceTs).toISOString().slice(0, 10)}`);
+  if (changepointDetected) parts.push(`post-reset regime since ${changepointDate} (${regimeDays}d)`);
   else parts.push(`${regimeDays}d history`);
   if (seasonalAdjusted) parts.push("weekly seasonality adjusted");
   if (slopePerDay <= 0) parts.push("flat or declining trend — no crossing projected");
@@ -341,6 +368,7 @@ export function forecastTimeToLimit(
     regime_days: regimeDays,
     sample_count: regime.length,
     changepoint_detected: changepointDetected,
+    changepoint_date: changepointDate,
     seasonal_adjusted: seasonalAdjusted,
     data_quality: dataQuality,
     slope_per_day: Number(slopePerDay.toPrecision(4)),
@@ -350,6 +378,8 @@ export function forecastTimeToLimit(
     breach_date_p10: daysP10 !== null ? addDaysIso(lastPt.ts, daysP10) : null,
     breach_date_p50: daysP50 !== null ? addDaysIso(lastPt.ts, daysP50) : null,
     breach_date_p90: daysP90 !== null ? addDaysIso(lastPt.ts, daysP90) : null,
+    days_to_soft_limit_p50: daysSoftP50,
+    soft_breach_date_p50: daysSoftP50 !== null ? addDaysIso(lastPt.ts, daysSoftP50) : null,
     confidence_note: parts.join("; "),
     ...(projectedPoints ? { projected_points: projectedPoints } : {}),
   };

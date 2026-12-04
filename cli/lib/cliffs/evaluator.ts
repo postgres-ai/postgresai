@@ -52,6 +52,8 @@ export interface CliffsEvaluationInput {
   platform: CloudPlatform;
   /** Optional explicit storage ceiling override in bytes */
   storage_limit_override_bytes?: number | null;
+  /** Optional manual baseline override (Unix ms) — ignores samples before this timestamp */
+  since_ts?: number | null;
   include_cone_points?: boolean;
 
   // Settings (bytes / counts / ms)
@@ -224,7 +226,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   const cfg = input.settings;
   const ts = input.series ?? {};
   const includeCone = Boolean(input.include_cone_points);
-  const items: CliffAssessmentItem[] = [];
+  const sinceTs = input.since_ts ?? null;
+  const rawItems: Array<Omit<CliffAssessmentItem, "soft_limit_value"> & { soft_limit_value?: number | null }> = [];
+  const items = rawItems as CliffAssessmentItem[];
 
   const maxLocksPerTx = cfg.max_locks_per_transaction ?? 64;
   const fastPathSlots = getFastPathSlots(pgMajor, maxLocksPerTx);
@@ -253,10 +257,13 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           : null;
 
     const util = pct(currentBytes, limitBytes);
+    const softLimitBytes = limitBytes ? Math.round(limitBytes * 0.75) : null;
     const forecast =
       limitBytes && ts.total_db_bytes?.length
         ? forecastTimeToLimit(ts.total_db_bytes, {
             limit: limitBytes,
+            softLimit: softLimitBytes,
+            sinceTs,
             aggregation: "last",
             includeConePoints: includeCone,
           })
@@ -316,6 +323,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       status: statusFromRunwayAndPct(util, forecast, 65, 80),
       unit: meta.unit,
       current_value: currentBytes,
+      soft_limit_value: softLimitBytes,
       limit_value: limitBytes,
       utilization_pct: util,
       summary:
@@ -352,6 +360,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const forecast = ts.largest_relation_bytes?.length
       ? forecastTimeToLimit(ts.largest_relation_bytes, {
           limit: RELATION_MAX_BYTES,
+          softLimit: Math.round(RELATION_MAX_BYTES * 0.65),
+          sinceTs,
           aggregation: "last",
           includeConePoints: includeCone,
         })
@@ -395,6 +405,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const forecast = ts.top_int4_used_pct?.length
       ? forecastTimeToLimit(ts.top_int4_used_pct, {
           limit: 100,
+          softLimit: 75,
+          sinceTs,
           aggregation: "last",
           includeConePoints: includeCone,
         })
@@ -445,6 +457,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const forecast = ts.max_xid_age?.length
       ? forecastTimeToLimit(ts.max_xid_age, {
           limit: XID_STOP_LIMIT,
+          softLimit: failsafe,
+          sinceTs,
           aggregation: "last",
           includeConePoints: includeCone,
         })
@@ -530,6 +544,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       const forecast = ts.multixact_members_bytes?.length
         ? forecastTimeToLimit(ts.multixact_members_bytes, {
             limit: MULTIXACT_MEMBERS_MAX_BYTES,
+            softLimit: 1 * GIB,
+            sinceTs,
             aggregation: "last",
             includeConePoints: includeCone,
           })
@@ -602,6 +618,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       ceiling && ts.total_connections_daily_max?.length
         ? forecastTimeToLimit(ts.total_connections_daily_max, {
             limit: ceiling,
+            softLimit: Math.round(ceiling * 0.8),
+            sinceTs,
             aggregation: "max",
             includeConePoints: includeCone,
           })
@@ -1107,6 +1125,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         ramLimit && ts.largest_uuid_index_bytes?.length
           ? forecastTimeToLimit(ts.largest_uuid_index_bytes, {
               limit: ramLimit,
+              softLimit: sharedBuf ?? Math.round(ramLimit * 0.75),
+              sinceTs,
               aggregation: "last",
               includeConePoints: includeCone,
             })
@@ -1665,6 +1685,18 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     });
   }
 
+  // Ensure every item has an explicit soft_limit_value (default 75% of limit for Class A/B)
+  for (const item of items) {
+    if (item.soft_limit_value === undefined) {
+      item.soft_limit_value =
+        (item.predictability_class === "A" || item.predictability_class === "B") &&
+        item.limit_value !== null &&
+        item.limit_value > 0
+          ? Number((item.limit_value * 0.75).toPrecision(4))
+          : null;
+    }
+  }
+
   // Sort by urgency rank, then soonest breach p50, then highest utilization
   items.sort((a, b) => {
     const rDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
@@ -1697,7 +1729,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   }
 
   return {
-    schema_version: "cliffs-and-walls/v2",
+    schema_version: "cliffs-and-walls/v1",
     generated_at: new Date().toISOString(),
     source: input.source,
     target: {

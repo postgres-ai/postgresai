@@ -172,7 +172,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
 
   test("evaluates PG17 RDS cluster with Buy Runway, MultiXact blind spot, LockManager, Subtrans, and lock_timeout hazard", () => {
     const report = evaluateCliffsAndWalls(baseInput);
-    expect(report.schema_version).toBe("cliffs-and-walls/v2");
+    expect(report.schema_version).toBe("cliffs-and-walls/v1");
     expect(report.target.pg_major).toBe(17);
 
     const byId = new Map(report.items.map((i) => [i.id, i]));

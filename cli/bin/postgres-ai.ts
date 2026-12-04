@@ -5205,10 +5205,11 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
   .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset (use --list-fixtures to see all)")
   .option("--list-fixtures", "list all built-in v4 monitoring fixture datasets")
   .option("--days <n>", "days of monitoring history to fetch for forecasting (default: 30)", "30")
+  .option("--since <YYYY-MM-DD>", "pin forecast baseline date (ignore history before this date)")
   .option("--platform <type>", "cloud platform ceiling (aws_rds|aws_aurora|gcp_cloudsql|supabase|azure_flex|self_hosted)")
   .option("--storage-limit-gib <n>", "override hard storage ceiling in GiB")
   .option("--all", "include SAFE and UNKNOWN items in table output")
-  .option("--json", "output canonical cliffs-and-walls/v2 JSON")
+  .option("--json", "output canonical cliffs-and-walls/v1 JSON")
   .action(async (opts: {
     project?: string;
     instance?: string;
@@ -5216,6 +5217,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
     fixture?: string;
     listFixtures?: boolean;
     days?: string;
+    since?: string;
     platform?: string;
     storageLimitGib?: string;
     all?: boolean;
@@ -5237,6 +5239,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
       const storageLimitOverrideBytes = opts.storageLimitGib
         ? Number(opts.storageLimitGib) * 1024 ** 3
         : null;
+      const sinceTs = opts.since ? Date.parse(opts.since) : null;
       const platform = opts.platform as CloudPlatform | undefined;
 
       let report;
@@ -5253,6 +5256,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
           ...fx.input,
           ...(platform ? { platform } : {}),
           ...(storageLimitOverrideBytes ? { storage_limit_override_bytes: storageLimitOverrideBytes } : {}),
+          ...(sinceTs && Number.isFinite(sinceTs) ? { since_ts: sinceTs } : {}),
         });
       } else if (opts.db) {
         report = await collectDirectCliffsReport({
