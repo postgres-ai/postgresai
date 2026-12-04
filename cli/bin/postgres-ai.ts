@@ -1553,7 +1553,9 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
   const initPointsToConnect = actionCommand.parent === program && actionCommand.name() === "init" && !interactive(actionCommand.opts().json);
   // checkup --no-upload runs offline: nothing goes to the API, so no org is needed.
   const offlineCheckup = actionCommand.parent === program && actionCommand.name() === "checkup" && actionCommand.opts().upload === false;
-  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup) {
+  // Local SQL goes directly to pgai-mon, using the project token rather than the platform API.
+  const localSql = actionCommand.parent?.name() === "mon" && actionCommand.name() === "sql" && actionCommand.opts().local === true;
+  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || localSql) {
     setActiveOrgScope(undefined);
     return;
   }

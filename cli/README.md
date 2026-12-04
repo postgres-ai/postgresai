@@ -91,145 +91,10 @@ npx pgai --help
 
 ## prepare-db (create monitoring user in Postgres)
 
-This command creates (or updates) the `postgres_ai_mon` user, creates the required view(s), and grants the permissions described in the root `README.md` (it is idempotent). Where supported, it also enables observability extensions described there.
-
-Run without installing (positional connection string):
-
-```bash
-npx postgresai prepare-db postgresql://admin@host:5432/dbname
-```
-
-It also accepts libpq "conninfo" syntax:
-
-```bash
-npx postgresai prepare-db "dbname=dbname host=host user=admin"
-```
-
-And psql-like options:
-
-```bash
-npx postgresai prepare-db -h host -p 5432 -U admin -d dbname
-```
-
-Password input options (in priority order):
-- `--password <password>`
-- `PGAI_MON_PASSWORD` environment variable
-- if not provided: a new role gets a strong generated password; an existing role keeps its password (re-running `prepare-db` is safe). To set a new password on an existing role, pass `--reset-password` (with `--password`/`PGAI_MON_PASSWORD`, or without to generate one).
-
-`--json` output has `passwordChanged`: whether this run set the role's password.
-
-If `prepare-db` creates the role with a generated password and a later step fails, it drops the role again, so a re-run starts clean (if the drop fails, the `--json` error carries `generatedPassword`). If the role appears or disappears while `prepare-db` runs, the role step fails: re-run it.
-
-Monitoring passwords must use printable ASCII characters; non-ASCII passwords are rejected until SASLprep normalization is supported. Role creation and password resets send a SCRAM-SHA-256 verifier instead of the cleartext password, including when the server uses `password_encryption=md5`. Printed SQL redacts the verifier as well. Server statement logging can still record the verifier; treat it as sensitive.
-
-By default, the generated password is printed **only in interactive (TTY) mode**, with `--json` too (`generatedPassword`). In non-interactive mode, you must either provide the password explicitly, or opt-in to printing it:
-- `--print-password` (dangerous in CI logs)
-
-Optional permissions (RDS/self-managed extras from the root `README.md`) are enabled by default. To skip them:
-
-```bash
-npx postgresai prepare-db postgresql://admin@host:5432/dbname --skip-optional-permissions
-```
-
-### Print SQL / dry run
-
-To see what SQL would be executed (passwords redacted by default; no monitoring password is needed):
-
-```bash
-npx postgresai prepare-db postgresql://admin@host:5432/dbname --print-sql
-```
-
-### Supabase mode
-
-For Supabase projects, you can use the Management API instead of direct PostgreSQL connections. This is useful when direct database access is restricted.
-
-```bash
-# Using environment variables
-export SUPABASE_ACCESS_TOKEN='your_management_api_token'
-export SUPABASE_PROJECT_REF='your_project_ref'
-npx postgresai prepare-db --supabase
-
-# Using command-line options
-npx postgresai prepare-db --supabase \
-  --supabase-access-token 'your_token' \
-  --supabase-project-ref 'your_project_ref'
-
-# Auto-detect project ref from a Supabase database URL
-npx postgresai prepare-db postgresql://postgres:password@db.abc123.supabase.co:5432/postgres \
-  --supabase --supabase-access-token 'your_token'
-```
-
-The Supabase access token can be created at https://supabase.com/dashboard/account/tokens.
-
-Options:
-- `--supabase` - Enable Supabase Management API mode
-- `--supabase-access-token <token>` - Supabase Management API access token (or use `SUPABASE_ACCESS_TOKEN` env var)
-- `--supabase-project-ref <ref>` - Supabase project reference (or use `SUPABASE_PROJECT_REF` env var)
-
-Notes:
-- The project reference can be auto-detected from Supabase database URLs
-- All standard options work with Supabase mode (`--verify`, `--print-sql`, `--skip-optional-permissions`, etc.)
-- When using `--verify`, the tool checks if all required setup is in place
-
-### ClickHouse Managed Postgres
-
-Hosts ending in `.pg.clickhouse.cloud` are auto-detected; `--provider clickhouse` forces it.
-The plan is the same superuser plan as self-managed Postgres (`--print-sql` shows it).
-
-```bash
-npx postgresai prepare-db 'postgres://postgres:...@xxx.pg.clickhouse.cloud:5432/postgres?channel_binding=require'
-```
-
-Before any grant runs, one `-- scope:` line lists exactly what the run grants the
-monitoring role, derived from the steps about to run (so it shrinks under `--skip-optional-permissions`
-and is not printed on `--reset-password`, which grants nothing). With `--json` it goes to stderr.
-
-For `prepare-db`, `channel_binding=require` in a URI or conninfo string enables SCRAM-SHA-256-PLUS when the server
-offers it, disables the plaintext retry that `sslmode=prefer` would otherwise do, and is rejected
-together with `sslmode=disable`. The mechanism actually negotiated is not enforced by the driver.
-
-The collector cannot do channel binding. `mon targets add`, `mon local-install --db-url`, and
-`pgai mon deploy` remove `channel_binding` from the saved/box URL. With `require`, they refuse
-`sslmode=disable` or `allow`; keep `verify-full` with a warning; and upgrade `require`, `prefer`,
-`verify-ca` or unset to `verify-full` after testing certificate and hostname verification with
-Node's default trust store (or the CA file in `sslrootcert`). Authentication or other errors after
-a verified TLS handshake do not block the upgrade. If verification fails, provide
-`sslrootcert=<CA file>` with `sslmode=verify-full`, or explicitly accept the downgrade by removing
-`channel_binding=require`. Successful upgrades print the collector warning and
-`upgraded to sslmode=verify-full`. `channel_binding=prefer` or `disable` is removed with a note.
-
-### ClickHouse Cloud host metrics
-
-For a ClickHouse Managed Postgres target, `mon local-install --db-url` and `mon targets add` also set up
-host metrics (CPU, memory, disk, I/O) from the ClickHouse Cloud Prometheus endpoint when these are set:
-
-```bash
-export CLICKHOUSE_ORG_ID='<org-id>' CLICKHOUSE_KEY_ID='<key-id>' CLICKHOUSE_KEY_SECRET='<key-secret>'
-npx postgresai mon local-install --db-url 'postgres://postgres_ai_mon:...@xxx.pg.clickhouse.cloud:5432/postgres?sslmode=require'
-```
-
-Use an organization API key with the **Basic Service API Reader** role: it is the least privilege that
-works (it can list Postgres services and read `/prometheus`, and cannot change anything or create keys).
-The CLI does not need an Admin key.
-
-The key secret is stored in plaintext in `host-metrics/clickhouse-<name>.secret` in the monitoring
-project directory (file 0600, directory 0700), because pgai-mon's scraper reads it from a file
-(`password_file`) for basic auth. It is never printed or logged. `mon targets remove <name>` deletes it. To rotate the key, re-run
-`mon targets add` with the new key.
-
-### Verify and password reset
-
-Verify that everything is configured as expected (no changes):
-
-```bash
-npx postgresai prepare-db postgresql://admin@host:5432/dbname --verify
-```
-
-Reset monitoring user password only (no other changes):
-
-```bash
-npx postgresai prepare-db postgresql://admin@host:5432/dbname --reset-password --password 'new_password'
-```
+Create or update the `postgres_ai_mon` user and its monitoring permissions.
+The command is idempotent and enables supported observability extensions.
+Use it to print SQL, configure managed Postgres, verify access, or reset passwords.
+See the [prepare-db guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/prepare-db.md) for commands and options.
 
 ## Quick start
 
@@ -406,7 +271,7 @@ printed and nothing is created.
 
 The host and the port are the ones in the URL: `host` or `port` in the query string is refused.
 Of the query string, the monitoring box gets `sslmode` and `application_name`; `channel_binding`
-is removed using the collector rule above, before a price is quoted or anything is changed.
+is removed using the [collector rule](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/prepare-db.md#clickhouse-managed-postgres), before a price is quoted or anything is changed.
 Certificate files (`sslrootcert`, `sslcert`, `sslkey`) are used for the connections from this
 machine only; with `sslmode=verify-ca` or `verify-full` and a private CA in `sslrootcert`, `next`
 says that the box has no copy of that CA.
@@ -675,6 +540,8 @@ missing rather than claiming there are no issues. Index checks say `available: t
 found" only when their source returned rows for every covered database and all were excluded as
 system indexes. A failed, missing, or empty source result for any database keeps it unavailable.
 
+For ClickHouse Cloud host metrics, see the [setup and credential storage guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/prepare-db.md#clickhouse-cloud-host-metrics): the key secret is stored in plaintext in `host-metrics/clickhouse-<name>.secret` (mode 0600).
+
 #### Configuration and maintenance
 ```bash
 postgresai mon config                         # Show monitoring configuration
@@ -775,41 +642,9 @@ With `--local` a refused query is printed as `Query refused (HTTP 403)` with the
 
 #### PromQL to SQL
 
-Conventions of the `prom_*` functions:
-
-- Times (`start`, `end`, `step`, `window`) are Unix milliseconds. `epoch_ms(now())` gives the
-  current time. Below, `S` and `E` stand for the start and end of the range.
-- Matchers are a list of `[label, operator, value]` triples; operators are `=`, `!=`, `=~`,
-  `!~`. `[]` selects every series of the metric. Regular expressions are anchored, as in
-  PromQL.
-- The result columns are `series_id`, `labels` (a map: `labels['datname']`), `t` (the step
-  time, ms) and `value`. `prom_agg` returns `labels`, `t`, `value`.
-- An instant query at time `T` is a range query with `start = end = T` and `step = 300000`.
-
-| PromQL | SQL |
-|---|---|
-| `m{cluster="c"}` at time T | `SELECT labels, value FROM prom_last('m', [['cluster','=','c']], T, T, 300000)` |
-| `m` as a range query, step 1m | `SELECT labels, t, value FROM prom_last('m', [], S, E, 60000)` |
-| `m{datname=~"a\|b", mode!="idle"}` | matchers `[['datname','=~','a\|b'], ['mode','!=','idle']]` |
-| `rate(m[5m])`, step 1m | `SELECT labels, t, value FROM prom_rate('m', [], S, E, 60000, 300000)` |
-| `irate(m[5m])`, `increase(m[1h])`, `delta(m[1h])` | `prom_irate`, `prom_increase`, `prom_delta`, same arguments as `prom_rate` |
-| `max_over_time(m[1h])` | `SELECT labels, t, value FROM prom_max_over_time('m', [], S, E, 60000, 3600000)` |
-| `avg_`, `min_`, `sum_`, `count_`, `stddev_`, `last_`, `first_over_time` | `prom_avg_over_time`, ... same arguments |
-| `quantile_over_time(0.95, m[1h])` | `SELECT labels, t, value FROM prom_quantile_over_time(0.95, 'm', [], S, E, 60000, 3600000)` |
-| `sum by (datname) (rate(m[5m]))` | `SELECT labels['datname'] AS datname, t, value FROM prom_agg('sum', 'rate', 'm', [], S, E, 60000, 300000, p_by := ['datname'])` |
-| `avg`, `min`, `max`, `count by (...)` | `prom_agg` with `'avg'`, `'min'`, `'max'`, `'count'` |
-| `topk(10, rate(m[5m]))` | `SELECT labels, t, value FROM prom_topk(10, 'rate', 'm', [], S, E, 60000, 300000)` |
-| `bottomk(10, ...)` | `prom_topk(..., p_bottom := true)` |
-| last value of every series now | `SELECT labels, value FROM prom_last('m', [], epoch_ms(now()), epoch_ms(now()), 300000)` |
-| raw samples (no PromQL equivalent) | `SELECT ts, labels, value FROM pgai_samples('m', [], S, E) ORDER BY ts` |
-| label values: `label_values(m, datname)` | `SELECT DISTINCT labels['datname'] FROM series WHERE metric = 'm'` |
-| metric names with type and interval | `SELECT metric, type, interval_s FROM metric_dict` |
-| `histogram_quantile(...)` | Not available. |
-
-A window of `0` means no `[d]` was given. Expressions over several series (a ratio of two
-rates, for example) are written as an SQL join of two calls on `labels` and `t`.
-
-`pgai promql` was removed with VictoriaMetrics; it exits 1 and points here.
+Query monitoring metrics with the `prom_*` SQL functions.
+See the [PromQL-to-SQL reference](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/promql-to-sql.md) for conventions and examples.
+`pgai promql` was removed with VictoriaMetrics; use `pgai mon sql` instead.
 
 ### MCP server (`mcp` group)
 
@@ -1120,21 +955,6 @@ Notes:
 Embed Express checkup in your application using the CLI's JSON output.
 Use the versioned report schemas to parse findings and render results locally.
 See [Embedding PostgresAI checkup](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/embedding-checkup.md) for the full integration guide.
-
-### Node result fields
-
-`results` maps each node name to a node result:
-
-| Field | Meaning |
-|-------|---------|
-| `data` | The check's findings, usually keyed by database. `{}` when there are none. |
-| `postgres_version` | `{ version, server_version_num, server_major_ver, server_minor_ver }` (most checks). |
-| `available` | Full mode only, and only when `data` is empty (contract 1.3.0). `false`: the report cannot say — not collected yet, the query failed, or a metric that records only findings has none. `true`: the check's metric returned rows for every covered database on the node and none was a finding. |
-| `reason` | Full mode only, next to `available`: one plain sentence for the reader. |
-
-Express mode does not emit `available` or `reason`: it queries the database directly, and its
-H00x/F00x results list each database with empty lists when nothing is found. I001 on PostgreSQL < 16
-also has `data.available: false` (no `pg_stat_io`); that field describes the data, not the node.
 
 ## Development
 
