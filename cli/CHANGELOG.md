@@ -109,6 +109,12 @@
 
 ### Fixed
 
+- On a monitoring v4 install (its `docker-compose.yml` defines `pgai-mon`, or `PGAI_TAG` is 4.x), `mon update`,
+  `mon update-config` and `mon local-install` now stop before changing anything and exit 1, printing how to stay on
+  v4 (the 4.x CLI) and the steps back to the old stack. `mon deploy --self-hosted` returns the same as an
+  `action_required` result (exit 3) before it touches the database. Before, `mon update` put the old stack's compose
+  file over the v4 one and left the box half-switched. `mon local-install --tag 4.x` is refused with exit 1
+  (https://gitlab.com/postgres-ai/postgresai/-/work_items/572).
 - First-install fixes (https://gitlab.com/postgres-ai/postgresai/-/work_items/529):
   - `checkup --no-upload` no longer needs an organization when a global token is stored.
   - Re-running `prepare-db` without a monitoring password keeps an existing role's password; only `--reset-password`

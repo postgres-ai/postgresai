@@ -1,3 +1,12 @@
+/** The last assignment of `key` in .env content, as compose reads it: unquoted, without an inline comment (" #"; a tab before "#" is part of the value). */
+export function parseEnvValue(content: string, key: string): string | undefined {
+  const last = [...content.matchAll(new RegExp(`^[ \\t]*(?:export[ \\t]+)?${key}=(.*)$`, "gm"))].at(-1);
+  if (!last) return undefined;
+  const raw = last[1].trim();
+  const quoted = raw.match(/^"((?:\\.|[^"\\])*)"/)?.[1]?.replace(/\\(["\\])/g, "$1") ?? raw.match(/^'([^']*)'/)?.[1];
+  return quoted ?? raw.replace(/ #.*$/, "").trimEnd();
+}
+
 /**
  * Map of HTTP status codes to human-friendly messages.
  */

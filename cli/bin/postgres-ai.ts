@@ -41,7 +41,7 @@ import {
   createSnapshot,
   destroySnapshot,
 } from "../lib/dblab";
-import { canOpenBrowser, resolveBaseUrls, requestTimeoutSignal } from "../lib/util";
+import { canOpenBrowser, parseEnvValue, resolveBaseUrls, requestTimeoutSignal } from "../lib/util";
 import { registerDblabDeployCommands, type DeployCliDeps } from "../lib/deploy-commands";
 import { registerBillingCommands } from "../lib/billing";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
@@ -57,6 +57,7 @@ import {
 import { registerAasCollection, parseVcpus, aasSuccessMessage } from "../lib/aas-onboard";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "../lib/storage";
 import { addHostMetrics, removeHostMetrics } from "../lib/clickhouse";
+import { v4InstallRefusal, v4TagRefusal } from "../lib/v4-install";
 import { HOST_METRICS_VERIFY_SCRIPT, hostMetricsDir, rdsInstance, renderSupabaseScrapeConfig, scrapeRevision, SUPABASE_JOB, writeScrapeFile } from "../lib/host-metrics";
 import { detectProvider, applyInitPlan, applyUninitPlan, buildInitPlan, buildUninitPlan, checkCurrentUserPermissions, connectWithSslFallback, DEFAULT_MONITORING_USER, formatPermissionCheckMessages, KNOWN_PROVIDERS, maskConnectionString, renderInitPlanSql, describeInitScope, type InitPlan, resolveAdminConnection, resolvePrepareDbPassword, monitoringRoleExists, resolveProvider, validateProvider, verifyInitSetup, legacyHelperWarnings } from "../lib/init";
 import { SupabaseClient, resolveSupabaseConfig, extractProjectRefFromUrl, applyInitPlanViaSupabase, verifyInitSetupViaSupabase, fetchPoolerDatabaseUrl, type PgCompatibleError } from "../lib/supabase";
@@ -3197,6 +3198,90 @@ async function resolveOrInitPaths(): Promise<PathResolution> {
   return paths;
 }
 
+/**
+ * The project directory resolveOrInitPaths would use, when it has a
+ * docker-compose.yml already; null for a green-field install. Writes nothing.
+ */
+function existingProjectDir(): string | null {
+  try {
+    return resolvePaths().projectDir;
+  } catch {
+    const dir = getDefaultMonitoringProjectDir();
+    return fs.existsSync(path.resolve(dir, "docker-compose.yml")) ? dir : null;
+  }
+}
+
+/**
+ * COMPOSE_PROJECT_NAME from the environment, unless it is the value of the
+ * cwd's .env (which Bun loads into process.env; the published CLI runs on
+ * Node, which does not) and the cwd is not the project. Bun's other dotenv
+ * files (.env.local, ...) are not checked.
+ */
+function shellComposeProjectName(projectDir: string): string | undefined {
+  const value = process.env.COMPOSE_PROJECT_NAME;
+  const cwd = path.resolve(process.cwd());
+  if (value === undefined || cwd === path.resolve(projectDir)) return value;
+  try {
+    return readEnvValue(cwd, "COMPOSE_PROJECT_NAME") === value ? undefined : value;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * What to print instead of running `mon <command>` on a monitoring v4 install
+ * (postgresai#572), where this CLI would put the old stack's compose file over
+ * it and leave the box half-switched; null on any other install. Reads only.
+ */
+function monitoringV4Refusal(command: string): string[] | null {
+  const projectDir = existingProjectDir();
+  if (!projectDir) return null;
+  let composeText = "";
+  let pgaiTag: string | null = null;
+  let projectName: string | null = null;
+  try {
+    composeText = fs.readFileSync(path.resolve(projectDir, "docker-compose.yml"), "utf8");
+  } catch {
+    // unreadable: the PGAI_TAG check below still applies
+  }
+  let envText: string | null = "";
+  try {
+    // PGAI_TAG from the project's file, never process.env: under Bun that
+    // holds the cwd's .env, which need not be the project's.
+    envText = fs.readFileSync(path.resolve(projectDir, ".env"), "utf8");
+    pgaiTag = parseEnvValue(envText, "PGAI_TAG") ?? null;
+    projectName = parseEnvValue(envText, "COMPOSE_PROJECT_NAME") ?? null;
+  } catch (err) {
+    // Decide on the compose file alone. No .env is an empty one; one that
+    // cannot be read (another owner) is unknown, not empty.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") envText = null;
+  }
+  return v4InstallRefusal({
+    projectDir,
+    composeText,
+    pgaiTag,
+    envText,
+    // As compose reads it, and as the 4.x CLI names the volume: the
+    // environment first, then the project's .env.
+    explicitProjectName: shellComposeProjectName(projectDir) ?? projectName,
+    cliVersion: pkg.version,
+    command,
+  });
+}
+
+/**
+ * Refuse `mon <command>` on a monitoring v4 install (see monitoringV4Refusal),
+ * before anything is written. True, having printed what to run instead and set
+ * exit code 1, when the command must stop.
+ */
+function refuseOnMonitoringV4(command: string): boolean {
+  const lines = monitoringV4Refusal(command);
+  if (!lines) return false;
+  for (const line of lines) console.error(line);
+  process.exitCode = 1;
+  return true;
+}
+
 // Created before any `docker compose up`, which would otherwise create the
 // bind-mount source itself, owned by root. Best effort: every command resolves
 // paths, and a read-only one must work in a directory it cannot write.
@@ -4646,6 +4731,13 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   } catch (err) {
     return optionError({ status: "failed", provider, name, next: errorText(err) }, opts.json);
   }
+  // --self-hosted ends in a child `mon local-install`, which refuses a v4
+  // install: refuse here, as a deploy result, before the database is prepared
+  // (postgresai#572).
+  const v4Refusal = opts.selfHosted ? monitoringV4Refusal("deploy --self-hosted") : null;
+  if (v4Refusal) {
+    return emitConnect({ status: "action_required", provider, name, next: v4Refusal.join("\n").replace(/^✗ /, "") }, opts.json, true);
+  }
   // The step view, once shown: a refusal must stop it, or it redraws over the reason and keeps the process alive.
   let shownView: (() => StepView | undefined) | undefined;
   try {
@@ -5234,6 +5326,16 @@ mon
     // in argv. PGAI_API_KEY alone (agents export it) must not reach --demo.
     let apiKey = opts.apiKey || globalOpts.apiKey || (process.env.PGAI_DB_URL ? process.env.PGAI_API_KEY : undefined);
     opts.dbUrl ??= process.env.PGAI_DB_URL;
+
+    // This CLI installs the old stack only: refuse a v4 image tag, and a v4
+    // install, before anything is written or printed (postgresai#572).
+    const tagRefusal = v4TagRefusal(opts.tag, pkg.version);
+    if (tagRefusal) {
+      for (const line of tagRefusal) console.error(line);
+      process.exitCode = 1;
+      return;
+    }
+    if (refuseOnMonitoringV4("local-install")) return;
 
     console.log("\n=================================");
     console.log("  PostgresAI monitoring local install");
@@ -6111,6 +6213,7 @@ mon
   .command("update-config")
   .description("apply monitoring services configuration (generate sources, migrate .env)")
   .action(async () => {
+    if (refuseOnMonitoringV4("update-config")) return;
     let projectDir: string;
     try {
       ({ projectDir } = await resolveOrInitPaths());
@@ -6153,6 +6256,7 @@ mon
   .command("update")
   .description("update monitoring stack (migrate .env, pull images)")
   .action(async () => {
+    if (refuseOnMonitoringV4("update")) return;
     console.log("Updating PostgresAI monitoring stack...\n");
 
     try {
@@ -6482,15 +6586,6 @@ function defaultTargetName(connStr: string): { name: string } | { error: string 
   const db = url.pathname.slice(1);
   if (!db) return { error: CONN_STR_FORMAT };
   return { name: `${url.hostname}-${db}`.replace(/[^a-zA-Z0-9-]/g, "-") };
-}
-
-/** The last assignment of `key` in .env content, as compose reads it: unquoted, without an inline comment (" #"; a tab before "#" is part of the value). */
-function parseEnvValue(content: string, key: string): string | undefined {
-  const last = [...content.matchAll(new RegExp(`^[ \\t]*(?:export[ \\t]+)?${key}=(.*)$`, "gm"))].at(-1);
-  if (!last) return undefined;
-  const raw = last[1].trim();
-  const quoted = raw.match(/^"((?:\\.|[^"\\])*)"/)?.[1]?.replace(/\\(["\\])/g, "$1") ?? raw.match(/^'([^']*)'/)?.[1];
-  return quoted ?? raw.replace(/ #.*$/, "").trimEnd();
 }
 
 /** The last assignment of `key` in the project's .env, as compose reads it. */
