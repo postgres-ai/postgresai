@@ -2980,3 +2980,90 @@ describe("MCP Server", () => {
   });
 
 });
+
+describe("mon_sql", () => {
+  let configSpy: ReturnType<typeof spyOn>;
+  const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+  beforeEach(() => {
+    calls.length = 0;
+    delete process.env.PGAI_API_KEY;
+    configSpy = spyOn(config, "readConfig").mockReturnValue({ apiKey: "per-org-key", baseUrl: null, storageBaseUrl: null, orgId: 7, defaultProject: null, projectName: null });
+    globalThis.fetch = mock(async (url: any, opts: any) => {
+      calls.push({ url: String(url), headers: opts.headers, body: JSON.parse(opts.body) });
+      if (String(url).endsWith("projects_list")) return Response.json([{ project_id: 12, name: "app", alias: "app", monitoring_instance_ids: ["instance-1"] }]);
+      if (String(url).endsWith("instance_query_enqueue")) return Response.json({ job_id: "job-1", first_answer_estimate_s: 1 });
+      return new Response('{"status":"done","outcome":"ok","result":{"columns":["queryid"],"rows":[[9223372036854775807],[42]],"row_count":2,"truncated":false},"error":null,"failure_class":null}');
+    }) as any;
+  });
+  afterEach(() => { configSpy.mockRestore(); globalThis.fetch = originalFetch; process.env = { ...originalEnv }; });
+
+  test("project discovery, enqueue and polling preserve SQL and 64-bit IDs", async () => {
+    const query = "select queryid from query_text_names where query = 'a\\nb'";
+    const res = await handleToolCall(createRequest("mon_sql", { query, project: "app" }));
+    expect(res.isError).not.toBe(true);
+    expect(getResponseText(res)).toContain("9223372036854775807");
+    expect(calls.map(c => c.url.split('/').pop())).toEqual(["projects_list", "instance_query_enqueue", "instance_query_result"]);
+    expect(calls[0]!.body.org_id).toBe(7);
+    expect(calls[1]!.body).toEqual({ p_instance_id: "instance-1", p_kind: "sql", p_query: query });
+  });
+  test("global token org selection reaches every remote request", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", project: "app", org_id: 23 }), { apiKey: "pai_global_test" });
+    expect(res.isError).not.toBe(true);
+    expect(calls).toHaveLength(3);
+    for (const call of calls) expect(call.headers['x-pgai-org-id']).toBe('23');
+  });
+  test("global token requires explicit org before sending anything", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }), { apiKey: "pai_global_test" });
+    expect(res.isError).toBe(true); expect(getResponseText(res)).toContain("org_id is required"); expect(calls).toHaveLength(0);
+  });
+  test.each([
+    {}, { query: "" }, { query: 42, instance_id: "i" }, { query: "select 1" },
+    { query: "select 1", project: "app", instance_id: "i" },
+    { query: "select 1", instance_id: "i", limit: 0 },
+    { query: "select 1", instance_id: "i", timeout_seconds: "2" },
+    { query: "select 1", instance_id: "i", timeout_seconds: 0.5 },
+    { query: "select 1", instance_id: "i", timeout_seconds: 1801 },
+    { query: "select 1", instance_id: "i", timeout_seconds: Number.MAX_SAFE_INTEGER },
+  ])("rejects invalid input before any RPC: %j", async args => {
+    expect((await handleToolCall(createRequest("mon_sql", args))).isError).toBe(true); expect(calls).toHaveLength(0);
+  });
+  test("optional result limit preserves total and marks truncation", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", limit: 1 }));
+    expect(res.isError).not.toBe(true);
+    const payload = JSON.parse(getResponseText(res));expect(payload.rows).toHaveLength(1);expect(payload.row_count).toBe(2);expect(payload.truncated).toBe(true);
+  });
+  test("null optionals are absent; successful results are compact lossless JSON", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", project: "app", instance_id: null, limit: null, timeout_seconds: null }));
+    expect(res.isError).not.toBe(true);
+    expect(getResponseText(res)).not.toContain("\n");
+    expect(getResponseText(res)).toContain("9223372036854775807");
+  });
+  test("malformed remote results get an actionable error, not a TypeError", async () => {
+    globalThis.fetch = mock(async (url: any) => String(url).endsWith("instance_query_enqueue")
+      ? Response.json({ job_id: "bad-result" })
+      : Response.json({ status: "done", outcome: "ok", result: { columns: [], rows: null } })) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", limit: 1 }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("expected columns and rows arrays");expect(getResponseText(res)).not.toContain("was queued");
+  });
+  test("oversized non-JSON HTTP errors are redacted and bounded", async () => {
+    globalThis.fetch = mock(async () => new Response('password=supersecret ' + 'x'.repeat(200000), {status: 502})) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }));
+    expect(res.isError).toBe(true);expect(getResponseText(res).length).toBeLessThanOrEqual(500);expect(getResponseText(res)).not.toContain("supersecret");
+  });
+  test("unknown_kind explains v3 to v4 upgrade and retains job id", async () => {
+    globalThis.fetch = mock(async (url: any) => String(url).endsWith("instance_query_enqueue")
+      ? Response.json({ job_id: "upgrade-job" })
+      : Response.json({ status: "failed", outcome: "error", result: null, failure_class: "unknown_kind", error: "unsupported sql" })) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("v3 VictoriaMetrics");expect(getResponseText(res)).toContain("v4");expect(getResponseText(res)).not.toContain("was queued");
+  });
+  test("queued timeout is actionable and does not enqueue again", async () => {
+    let enqueued = 0;
+    globalThis.fetch = mock(async (url: any) => {
+      if (String(url).endsWith("instance_query_enqueue")) { enqueued++; return Response.json({ job_id: "slow-job" }); }
+      return Response.json({ status: "queued", outcome: null, result: null });
+    }) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", timeout_seconds: 1 }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("slow-job");expect(getResponseText(res)).toContain("instance-jobs");expect(enqueued).toBe(1);
+  });
+});

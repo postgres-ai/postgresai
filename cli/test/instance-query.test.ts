@@ -1,3 +1,4 @@
+import { queryTimeoutSeconds } from "../lib/instance-query";
 import { describe, test, expect, afterEach } from "bun:test";
 import {
   enqueueQuery,
@@ -495,4 +496,8 @@ describe("resolveMonitoringInstanceId", () => {
     stubFetch(() => ({ body: [old] }));
     await expect(resolve("2310")).rejects.toThrow("Pass --instance <uuid> instead");
   });
+});
+
+test.each([[null, 660], [1, 60], [100, 180], [10000, 1800]] as const)("remote wait budget for %p is %p seconds", (estimate, expected) => {
+  expect(queryTimeoutSeconds(estimate)).toBe(expected);
 });

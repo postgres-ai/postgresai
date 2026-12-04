@@ -4,6 +4,8 @@
 
 ### Added
 
+- Read-only `mon_sql` MCP tool with lossless SQL results and explicit organization scoping; interactive `pgai init` now signs in inline and continues to setup ([work item](https://gitlab.com/postgres-ai/postgresai/-/work_items/571)).
+
 - `pgai issues update <id> --no-hidden --notify` (MCP `update_issue` with `is_hidden: false, notify: true`) makes
   a hidden issue visible and sends the new-issue email and Slack post, like "Make visible and notify" in the Console
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/520). The platform sends them only the first time an

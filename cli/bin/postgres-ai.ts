@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { ensureInitAuth } from "../lib/init-auth";
 
 import { Command, Option } from "commander";
 import pkg from "../package.json";
@@ -48,6 +49,8 @@ import { registerBillingCommands } from "../lib/billing";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
 import { DEPLOY_EXIT, databaseUrlArg, jsonOutput as deployJsonOutput, monitoringStatus, pickInstance, sharedDeployOptions, vcpusArg, waitMinutes } from "../lib/deploy-surface";
 import {
+  queryFailureMessage,
+  queryTimeoutSeconds,
   enqueueQuery,
   awaitQueryResult,
   isTerminal,
@@ -3652,16 +3655,6 @@ interface SqlOptions extends OrgOptions {
   json?: boolean;
 }
 
-/**
- * How long to wait when the platform does not tell us the instance's pacing.
- *
- * `instance_job_poll_idle_ms` defaults to 600000, so the first answer can be
- * ten minutes away; a shorter default timed out on a perfectly healthy box.
- * Used only as the fallback now -- when the platform sends an estimate, the
- * wait is sized from that instead.
- */
-const DEFAULT_SQL_TIMEOUT_S = 11 * 60;
-
 /** "90s", "4m", "1h10m" — for telling a human how long they are waiting. */
 function formatSeconds(total: number): string {
   const s = Math.max(0, Math.round(total));
@@ -5309,11 +5302,22 @@ function jsonOutput(json?: boolean): boolean {
 withOrgOptions(program.command("init"))
   .description("first run for a person at a terminal: sign in, ask for the database URL, then pgai mon deploy")
   .option("--json", "JSON output (init is interactive: prints the pgai mon deploy command to use instead)")
-  .action(async (opts: { json?: boolean }) => {
-    if (!interactive(opts.json)) {
+  .action(async (opts: { json?: boolean } & OrgOptions) => {
+    const authState = await ensureInitAuth(interactive(opts.json), {
+      signedIn: () => !!cloudApi().apiKey,
+      login: () => runAuthLogin({ continueAfterLogin: true }),
+    });
+    if (authState === "non-interactive") {
       return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "pgai init is for a person at a terminal; agents and scripts: pgai mon deploy <database-url>" }, opts.json);
     }
-    if (!signedIn({})) return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "Sign in: pgai auth login, then re-run pgai init" });
+    if (authState !== "ready") return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "Sign in: pgai auth login, then re-run pgai init" });
+    // Login can introduce a global token; enforce org selection again with the new credential.
+    try {
+      setActiveOrgScope(requireOrgScope(opts, cloudApi().apiKey));
+    } catch (err) {
+      if (!(err instanceof OrgScopeError)) throw err;
+      return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: `${err.message}\nRe-run: pgai init --org <alias> (pgai orgs lists them)` });
+    }
     process.exitCode = 130; // Ctrl-C / Ctrl-D at a prompt; runConnect sets the real code
     // The URL carries the admin password: not shown, as the key (deploy prints it masked).
     const url = (await questionHidden("Database URL (postgresql://...; not shown): ")).trim();
@@ -7303,7 +7307,7 @@ targets
 
 const auth = program.command("auth").description("authentication and API key management");
 
-type AuthLoginOptions = { setKey?: string; port?: number; debug?: boolean };
+type AuthLoginOptions = { setKey?: string; port?: number; debug?: boolean; continueAfterLogin?: boolean };
 
 async function runAuthLogin(opts: AuthLoginOptions) {
     // If --set-key is provided, store it directly without OAuth
@@ -7569,6 +7573,7 @@ async function runAuthLogin(opts: AuthLoginOptions) {
             console.log("  pgai issues list --org <alias>       # or --org-id <id>");
             console.log("  PGAI_ORG=<alias> pgai issues list    # for scripts and agents");
             console.log("\nRun 'pgai orgs' to list the organizations this token can reach.");
+            if (opts.continueAfterLogin) return;
             process.exit(0);
           }
 
@@ -7594,6 +7599,7 @@ async function runAuthLogin(opts: AuthLoginOptions) {
             console.log(`Default project: ${existingProject} (preserved)`);
           }
           console.log(`\nYou can now use the CLI without specifying an API key.`);
+          if (opts.continueAfterLogin) return;
           process.exit(0);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -8011,9 +8017,7 @@ Example:
       // does not send it -- falls back to the default, never to zero.
       const timeoutS =
         explicitTimeoutS ??
-        (firstAnswerEstimateS === null
-          ? DEFAULT_SQL_TIMEOUT_S
-          : Math.min(Math.max(Math.ceil(firstAnswerEstimateS * 1.5) + 30, 60), 1800));
+        queryTimeoutSeconds(firstAnswerEstimateS);
 
       // One line, not three: the id makes the answer recoverable if the user
       // interrupts, and the pacing is why the wait is long. Both on stderr so
@@ -8052,8 +8056,7 @@ Example:
       if (res.status !== "done" || res.outcome !== "ok") {
         // Verbatim: the box's own words about what went wrong are the useful
         // part, and paraphrasing them loses the store's error text.
-        console.error(`Query ${res.status}${res.failure_class ? ` (${res.failure_class})` : ""}.`);
-        if (res.error) console.error(res.error);
+        console.error(queryFailureMessage(res));
         process.exitCode = 1;
         return;
       }

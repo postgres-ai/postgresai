@@ -11,8 +11,8 @@
  * the job kind `sql`.
  */
 
-import { asyncPollDelayMs, resolveBaseUrls, SLOW_ANSWER_MS } from "./util";
-import { orgScopeHeaders, getActiveOrgScope } from "./org-scope";
+import { asyncPollDelayMs, resolveBaseUrls, SLOW_ANSWER_MS, redactSecretsForLog } from "./util";
+import { orgScopeHeaders, getActiveOrgScope, type OrgScope } from "./org-scope";
 import { listProjects, isNumericProjectRef } from "./joe";
 import { parseLossless, stringifyLossless } from "./lossless-json";
 
@@ -53,18 +53,18 @@ function describeRpcError(status: number, body: string): string {
   try {
     const parsed = JSON.parse(body) as { message?: string; details?: string; hint?: string };
     const parts = [parsed.message, parsed.details, parsed.hint].filter(Boolean);
-    if (parts.length) return parts.join(" — ");
+    if (parts.length) return redactSecretsForLog(parts.join(" — ")).slice(0, 500);
   } catch {
     // not JSON; fall through to the raw body
   }
-  return body.trim() || `HTTP ${status}`;
+  return redactSecretsForLog(body.trim()).slice(0, 500) || `HTTP ${status}`;
 }
 
 async function callRpc(
   name: string,
   apiKey: string,
   body: Record<string, unknown>,
-  opts?: { apiBaseUrl?: string; timeoutMs?: number },
+  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope },
   parse: (text: string) => unknown = JSON.parse,
 ): Promise<unknown> {
   const { apiBaseUrl } = resolveBaseUrls(opts);
@@ -76,7 +76,7 @@ async function callRpc(
       // a bind parameter, and Postgres writes those into the server log for any
       // statement over log_min_duration_statement.
       "access-token": apiKey,
-      ...orgScopeHeaders(getActiveOrgScope()),
+      ...orgScopeHeaders(opts?.orgScope ?? getActiveOrgScope()),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(opts?.timeoutMs ?? 30_000),
@@ -119,6 +119,7 @@ export interface ResolveMonitoringInstanceParams {
   apiBaseUrl: string;
   project: string;
   orgId?: number;
+  orgScope?: OrgScope;
 }
 
 /**
@@ -135,6 +136,7 @@ export async function resolveMonitoringInstanceId(params: ResolveMonitoringInsta
     apiKey: params.apiKey,
     apiBaseUrl: params.apiBaseUrl,
     orgId: params.orgId,
+    orgScope: params.orgScope,
   });
   const needle = ref.toLowerCase();
   // BigInt, not the raw text: `--project 007` means project 7.
@@ -179,7 +181,7 @@ export async function resolveMonitoringInstanceId(params: ResolveMonitoringInsta
 export async function enqueueQuery(
   apiKey: string,
   args: EnqueueArgs,
-  opts?: { apiBaseUrl?: string },
+  opts?: { apiBaseUrl?: string; orgScope?: OrgScope },
 ): Promise<EnqueuedQuery> {
   // Only the keys a `sql` job uses are sent: PostgREST resolves an RPC by the
   // exact set of argument names in the body, so a stray null would not match.
@@ -216,7 +218,7 @@ function positiveSeconds(v: unknown): number | null {
 export async function readQueryResult(
   apiKey: string,
   jobId: string,
-  opts?: { apiBaseUrl?: string },
+  opts?: { apiBaseUrl?: string; orgScope?: OrgScope },
 ): Promise<QueryJobResult> {
   // Lossless: a result's 64-bit integers (a queryid) must keep every digit.
   const reply = (await callRpc("instance_query_result", apiKey, { p_job_id: jobId }, opts, parseLossless)) as
@@ -252,6 +254,7 @@ export async function awaitQueryResult(
   jobId: string,
   opts: {
     apiBaseUrl?: string;
+    orgScope?: OrgScope;
     timeoutMs: number;
     sleep?: (ms: number) => Promise<void>;
     // Injectable so a test can drive the deadline deterministically instead of
@@ -372,4 +375,17 @@ export async function runLocalSql(
   }
   payload.truncated = !!payload.truncated;
   return payload;
+}
+
+/** Shared CLI/MCP remote wait budget, including older platforms without pacing. */
+export function queryTimeoutSeconds(estimate: number | null): number {
+  return estimate === null ? 11 * 60 : Math.min(Math.max(Math.ceil(estimate * 1.5) + 30, 60), 1800);
+}
+
+/** Share the v3-box remedy across CLI and MCP. */
+export function queryFailureMessage(res: QueryJobResult): string {
+  const hint = res.failure_class === "unknown_kind"
+    ? " This may be a v3 VictoriaMetrics box: upgrade the monitoring instance to v4 (pgai-mon) to use SQL queries."
+    : "";
+  return `Query ${res.status}${res.failure_class ? ` (${res.failure_class})` : ""}.${res.error ? ` ${res.error}` : ""}${hint}`;
 }

@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpServer } from "../lib/mcp-server";
 
-test("tools/list exposes all 16 tools with explicit safety hints and useful descriptions", async () => {
+test("tools/list exposes all 17 tools with explicit safety hints and useful descriptions", async () => {
   // Exercise the registered tools/list handler without stdio, credentials, or API calls.
   let listTools: (() => unknown) | undefined;
   const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
@@ -16,6 +16,7 @@ test("tools/list exposes all 16 tools with explicit safety hints and useful desc
     const { tools } = ListToolsResultSchema.parse(await listTools!());
     // [readOnlyHint, idempotentHint]; all tools are non-destructive and open-world.
     const expected: Record<string, [boolean, boolean]> = {
+      mon_sql: [true, true],
       list_issues: [true, true], view_issue: [false, true],
       post_issue_comment: [false, false], create_issue: [false, false],
       update_issue: [false, true], update_issue_comment: [false, true],
@@ -31,6 +32,7 @@ test("tools/list exposes all 16 tools with explicit safety hints and useful desc
       expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint: false, idempotentHint, openWorldHint: true });
       expect(tool.description!.trim().length).toBeGreaterThan(60);
     }
+    expect((tools.find(t => t.name === "mon_sql")!.inputSchema.properties!.timeout_seconds as {maximum: number}).maximum).toBe(1800);
     const descriptions = Object.fromEntries(tools.map(tool => [tool.name, tool.description!]));
     for (const name of ["list_issues", "list_action_items", "create_action_item", "update_action_item"]) {
       expect(descriptions[name]).toContain("Returns a JSON");
