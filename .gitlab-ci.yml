@@ -835,6 +835,38 @@ cli:npm:publish:
       when: never
     - if: '$CI_COMMIT_TAG'
 
+# Opt-in RC promotion only; automatic publication continues to use @rc.
+cli:npm:promote-latest:
+  stage: release
+  image: node:22-slim
+  interruptible: false
+  needs:
+    - job: cli:npm:publish
+      artifacts: false
+  script:
+    - |
+      set -euo pipefail
+      : "${NPM_TOKEN:?NPM_TOKEN is required to promote}"
+      : "${CI_COMMIT_TAG:?CI_COMMIT_TAG is required to promote}"
+      NPM_VERSION="${CI_COMMIT_TAG#v}"
+      if ! printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$'; then
+        echo "Invalid RC version derived from git tag: $CI_COMMIT_TAG"
+        exit 1
+      fi
+      printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
+      npm dist-tag add "postgresai@${NPM_VERSION}" latest
+      npm dist-tag add "pgai@${NPM_VERSION}" latest
+      npm dist-tag ls postgresai
+      npm dist-tag ls pgai
+  after_script:
+    - rm -f ~/.npmrc
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^helm-v/'
+      when: never
+    - if: '$CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$/'
+      when: manual
+      allow_failure: true
+
 # Pre-baked monitoring VM image for this version (platform-all#980): a manual
 # button on tag pipelines. It starts the build in postgres-ai/postgres_ai-ansible
 # (private; the cloud tokens live only there): bake, smoke test, promote,
