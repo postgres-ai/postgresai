@@ -1026,6 +1026,28 @@ mod tests {
         );
     }
 
+    /// A managed box's store key (PGAI_MON_STORE_AWS_*) may only touch its S3 prefix: host
+    /// stats must never sign with it, and must keep the AWS_* chain (here: the instance role).
+    #[tokio::test]
+    async fn host_stats_never_use_the_store_key() {
+        let vars: std::collections::HashMap<&str, &str> = [
+            ("PGAI_MON_STORE", "s3://b/tenants/x"),
+            ("PGAI_MON_STORE_AWS_ACCESS_KEY_ID", "store-key"),
+            ("PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY", "store-secret"),
+            ("PGAI_MON_STORE_AWS_REGION", "us-east-1"),
+            ("AWS_REGION", "eu-central-1"),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+            ("HOME", "/nonexistent"),
+        ]
+        .into_iter()
+        .collect();
+        let env = move |k: &str| vars.get(k).map(|v| v.to_string());
+        let ep = Endpoints::from_env("eu-central-1", &env);
+        let c = Client::new(ep, None, Box::new(env));
+        let e = c.creds().await.unwrap_err();
+        assert_eq!(e, err("CredentialsError", "no AWS credentials found"));
+    }
+
     #[test]
     fn shared_credentials_file() {
         let t = "[default]\naws_access_key_id = A\naws_secret_access_key=S\n\n[other]\naws_access_key_id=B\naws_secret_access_key=T\naws_session_token=X\n";

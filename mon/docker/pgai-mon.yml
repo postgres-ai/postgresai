@@ -1,9 +1,11 @@
 # pgai-mon config of the docker-compose stack (baked into the image as
 # /etc/pgai-mon/pgai-mon.yml). Secrets never go here: the bearer token comes from
-# PGAI_MON_TOKEN (or a token file), AWS credentials from the default chain.
+# PGAI_MON_TOKEN (or a token file), AWS credentials from PGAI_MON_STORE_AWS_* when
+# set, else the default chain.
 #
 # Store: the pgai_mon_data volume. PGAI_MON_STORE=s3://bucket/prefix moves the
-# Parquet files to the bucket; the volume then keeps the write-ahead log and cache.
+# Parquet files to the bucket; the volume then keeps the write-ahead log and the
+# files not uploaded yet (a local store in store/ moves into an empty prefix).
 store_dir: /var/lib/pgai-mon/store
 # Retention, as the old stack had it: 14 days of metrics, 30 days of query texts.
 # PGAI_MON_RETENTION_DAYS and PGAI_MON_TEXTS_RETENTION_DAYS override (0 keeps everything).
@@ -52,3 +54,8 @@ scrape:
 http:
   # Inside the compose network only; compose publishes it on 127.0.0.1.
   listen: 0.0.0.0:8765
+  # S3 store only: chunks read from the bucket are cached here (LRU, cache_gb), with
+  # DuckDB's local copies under mirror/. Compose mounts the pgai_mon_cache volume here, so
+  # the cache survives container recreation. Unused with a local store.
+  s3:
+    cache_dir: /var/cache/pgai-mon

@@ -55,6 +55,23 @@ fn the_image_config_scrapes_the_mounted_host_metrics() {
     assert!(cli.contains("passwordFile: `/etc/pgai/host-metrics/"));
 }
 
+/// The S3 chunk cache survives container recreation (#1397): the image config puts it where
+/// compose mounts the pgai_mon_cache volume, the image creates that directory for its user (a
+/// fresh named volume takes its owner), and config-init hands the volume to pgai-mon's user.
+#[test]
+fn the_s3_cache_is_on_its_own_volume() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let yml = std::fs::read_to_string(root.join("docker/pgai-mon.yml")).unwrap();
+    let cfg: pgai_mon::config::Config = serde_yaml::from_str(&yml).unwrap();
+    assert_eq!(cfg.http.s3.cache_dir.as_deref(), Some(Path::new("/var/cache/pgai-mon")));
+    let compose = std::fs::read_to_string(root.join("../docker-compose.yml")).unwrap();
+    assert!(compose.contains("source: pgai_mon_cache\n        target: /var/cache/pgai-mon"));
+    assert!(compose.contains("- pgai_mon_cache:/pgai_mon_cache"));
+    assert!(compose.contains("- PGAI_MON_CACHE_DIR=/pgai_mon_cache"));
+    let docker = std::fs::read_to_string(root.join("Dockerfile")).unwrap();
+    assert!(docker.contains("install -d -o pgai -g pgai -m 0750 /var/lib/pgai-mon /var/cache/pgai-mon"));
+}
+
 /// The config baked into the image keeps the old stack's retention: 14 days of metrics, 30 days
 /// of query texts.
 #[test]

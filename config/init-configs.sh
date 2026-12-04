@@ -29,12 +29,12 @@ if [ ! -d "$SOURCE_DIR" ]; then
   exit 1
 fi
 
-# pgai-mon's data volume belongs to the user pgai-mon runs as: the owner of
-# instances.yml (PGAI_MON_OWNER, uid:gid), which is not the image's uid when the
-# install user is someone else. Runs on every start, before the version guard,
-# so a changed owner is applied; only entries with another owner are changed,
-# so it is cheap on a large store.
-if [ -n "${PGAI_MON_DATA_DIR:-}" ] && [ -d "${PGAI_MON_DATA_DIR}" ] && [ -n "${PGAI_MON_OWNER:-}" ]; then
+# pgai-mon's data and cache volumes belong to the user pgai-mon runs as: the
+# owner of instances.yml (PGAI_MON_OWNER, uid:gid), which is not the image's
+# uid when the install user is someone else. Runs on every start, before the
+# version guard, so a changed owner is applied; only entries with another owner
+# are changed, so it is cheap on a large store.
+if [ -n "${PGAI_MON_OWNER:-}" ]; then
   case "$PGAI_MON_OWNER" in
     *[!0-9:]*|:*|*:|*:*:*)
       echo "Error: PGAI_MON_OWNER must be uid:gid (numbers), got '$PGAI_MON_OWNER'"
@@ -44,9 +44,14 @@ if [ -n "${PGAI_MON_DATA_DIR:-}" ] && [ -d "${PGAI_MON_DATA_DIR}" ] && [ -n "${P
   uid="${PGAI_MON_OWNER%%:*}"
   gid="${PGAI_MON_OWNER#*:}"
   [ "$gid" != "$PGAI_MON_OWNER" ] || gid="$uid"
-  find "$PGAI_MON_DATA_DIR" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} +
-  chmod 0750 "$PGAI_MON_DATA_DIR"
-  echo "pgai-mon data: owner $uid:$gid"
+  for pair in "data:${PGAI_MON_DATA_DIR:-}" "cache:${PGAI_MON_CACHE_DIR:-}"; do
+    name="${pair%%:*}"
+    dir="${pair#*:}"
+    [ -n "$dir" ] && [ -d "$dir" ] || continue
+    find "$dir" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} +
+    chmod 0750 "$dir"
+    echo "pgai-mon $name: owner $uid:$gid"
+  done
 fi
 
 # Idempotency guard: short-circuit when the target was already populated by

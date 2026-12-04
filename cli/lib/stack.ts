@@ -166,6 +166,24 @@ export function storeNotice(store: string | null | undefined): string {
   return "Metrics are stored on this machine (volume pgai_mon_data); set PGAI_MON_STORE=s3://<bucket>/<prefix> in .env to keep them in S3.";
 }
 
+/**
+ * The store pgai-mon gets, as compose computes it:
+ * `${PGAI_MON_STORE:-${PGAI_MON_MANAGED_STORE:-}}`, each read from the process
+ * environment when set there, else from .env (`fromEnvFile`). Blank counts as
+ * unset. PGAI_MON_MANAGED_STORE is the bucket the platform gave a box it
+ * deployed.
+ */
+export function effectiveStore(
+  env: Record<string, string | undefined>,
+  fromEnvFile: (key: string) => string | null | undefined,
+): string | null {
+  for (const key of ["PGAI_MON_STORE", "PGAI_MON_MANAGED_STORE"]) {
+    const v = env[key] ?? fromEnvFile(key);
+    if (v && v.trim()) return v.trim();
+  }
+  return null;
+}
+
 /** A store URL without user info or query string. */
 export function redactStoreUrl(store: string): string {
   const noQuery = store.split(/[?#]/)[0];

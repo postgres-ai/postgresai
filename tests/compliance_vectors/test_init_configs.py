@@ -240,6 +240,38 @@ def _run_with_owner(tmp, owner, check=True):
     return data_dir, subprocess.run(['sh', SCRIPT_PATH], env=env, check=check, capture_output=True, text=True)
 
 
+def test_pgai_mon_cache_dir_gets_owner_and_mode():
+    """The S3 chunk cache volume (pgai_mon_cache) is handed over like the data volume (#1397):
+    pgai-mon runs as the install user and must write it."""
+    owner = f'{os.getuid()}:{os.getgid()}'
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_dir = os.path.join(tmp, 'pgai_mon_cache')
+        os.makedirs(os.path.join(cache_dir, 'mirror'))
+        os.chmod(cache_dir, 0o700)
+        source_dir = os.path.join(tmp, 'src')
+        target_dir = os.path.join(tmp, 'tgt')
+        os.makedirs(source_dir)
+        os.makedirs(target_dir)
+        _make_source_tree(source_dir)
+        version_file = os.path.join(tmp, 'VERSION')
+        with open(version_file, 'w') as f:
+            f.write('1.2.3')
+        env = {
+            **os.environ,
+            'SOURCE_DIR': source_dir,
+            'TARGET_DIR': target_dir,
+            'VERSION_FILE': version_file,
+            'BUILD_TS_FILE': version_file,
+            'PGAI_MON_CACHE_DIR': cache_dir,
+            'PGAI_MON_OWNER': owner,
+        }
+        env.pop('PGAI_MON_DATA_DIR', None)
+        r = subprocess.run(['sh', SCRIPT_PATH], env=env, check=True, capture_output=True, text=True)
+        assert f'pgai-mon cache: owner {owner}' in r.stdout
+        assert 'pgai-mon data:' not in r.stdout
+        assert os.stat(cache_dir).st_mode & 0o777 == 0o750
+
+
 def test_pgai_mon_data_dir_gets_owner_and_mode():
     """The data volume is handed to the uid:gid pgai-mon runs as, mode 0750, on every run."""
     owner = f'{os.getuid()}:{os.getgid()}'
