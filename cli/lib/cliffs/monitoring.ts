@@ -182,6 +182,8 @@ export async function collectMonitoringCliffsReport(
       { id: "notify_waiters", metric: "pgwatch_pg_notify_queue_notify_waiters", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "max_attnum", metric: "pgwatch_pg_schema_limits_max_table_attnum", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "cat_dead", metric: "pgwatch_pg_schema_limits_catalog_dead_tuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "w_oid_gen", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'OidGenLock']]` },
       { id: "big_tables", metric: "pgwatch_pg_schema_limits_tables_gte_500gib", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "uuid_idx_count", metric: "pgwatch_pg_schema_limits_uuid_index_count", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints, SLRU, waits
@@ -391,6 +393,8 @@ export async function collectMonitoringCliffsReport(
 
       max_table_attnum: g("max_attnum"),
       catalog_dead_tuples: g("cat_dead"),
+      max_toast_reltuples: g("max_toast_tuples"),
+      wait_oid_gen_aas: waitAas(g("w_oid_gen")),
       tables_gte_500gib: g("big_tables"),
 
       wait_lockmanager_aas: waitAas(g("w_lockmanager")),

@@ -5124,7 +5124,8 @@ metrics:
           select
             ut.oid,
             pg_table_size(ut.oid) as tbl_bytes,
-            case when ut.reltoastrelid <> 0 then pg_total_relation_size(ut.reltoastrelid) else 0 end as toast_bytes
+            case when ut.reltoastrelid <> 0 then pg_total_relation_size(ut.reltoastrelid) else 0 end as toast_bytes,
+            case when ut.reltoastrelid <> 0 then coalesce((select greatest(t.reltuples, 0)::int8 from pg_class t where t.oid = ut.reltoastrelid), 0) else 0 end as toast_tuples
           from user_tables ut
         ),
         cat_dead as (
@@ -5151,6 +5152,7 @@ metrics:
           coalesce((select count(*) from col_counts where max_attnum >= 800), 0)::int8 as tables_gte_800_cols,
           coalesce((select dead_tup from cat_dead), 0)::int8 as catalog_dead_tuples,
           coalesce((select max(toast_bytes) from table_sizes), 0)::int8 as max_toast_size_bytes,
+          coalesce((select max(toast_tuples) from table_sizes), 0)::int8 as max_toast_reltuples,
           coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib,
           coalesce((select count(*) from uuid_indexes), 0)::int8 as uuid_index_count,
           coalesce((select max(idx_bytes) from uuid_indexes), 0)::int8 as largest_uuid_index_bytes

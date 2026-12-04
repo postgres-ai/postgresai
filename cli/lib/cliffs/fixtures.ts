@@ -304,6 +304,8 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         max_table_attnum: 1_340,
         tables_gte_800_cols: 2,
         max_toast_size_bytes: 4.2 * TIB,
+        max_toast_reltuples: 1_850_000_000,
+        wait_oid_gen_aas: 0.35,
         uuid_index_count: 7,
         largest_uuid_index_bytes: 52 * GIB,
         largest_uuid_index_name: "public.documents_pkey",
@@ -314,6 +316,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
       },
       series: {
         largest_uuid_index_bytes: dailySeries(30, 41 * GIB, 0.37 * GIB, 0.2 * GIB),
+        max_toast_reltuples: dailySeries(30, 1_400_000_000, 15_000_000, 3_000_000),
       },
     },
   },

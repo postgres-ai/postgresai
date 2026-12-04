@@ -431,6 +431,7 @@ export async function collectDirectCliffsReport(
         tables_gte_800_cols: num(sch.tables_gte_800_cols),
         catalog_dead_tuples: num(sch.catalog_dead_tuples),
         max_toast_size_bytes: num(sch.max_toast_size_bytes),
+        max_toast_reltuples: num(sch.max_toast_reltuples),
         tables_gte_500gib: num(sch.tables_gte_500gib),
 
         wait_lockmanager_aas: num(act.w_lockmanager),

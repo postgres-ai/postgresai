@@ -23,6 +23,7 @@ export const MULTIXACT_MEMBERS_MAX_BYTES = 20 * GIB; // ~2^32 members * 5 bytes
 export const SUBTRANS_CACHE_LIMIT = 64; // PGPROC_MAX_CACHED_SUBXIDS
 export const SINVAL_MAX_MESSAGES = 4_096;
 export const MAX_COLUMNS_PER_TABLE = 1_600;
+export const TOAST_OID_MAX = 4_294_967_295; // 2^32 - 1 chunk_id OIDs per table
 
 export interface CatalogMeta {
   id: string;
@@ -249,14 +250,29 @@ export const CATALOG: Record<string, CatalogMeta> = {
   },
   W10_schema_columns_toast: {
     id: "W10_schema_columns_toast",
-    title: "Table column limit (1,600) & TOAST pressure",
+    title: "Table column limit (1,600)",
     kind: "wall",
     category: "schema",
     predictability_class: "D",
     unit: "columns",
     buildVersionInsight: (pgMajor) => ({
       pg_major: pgMajor,
-      current_behavior: "Dropped columns still count toward the 1,600-column limit; each table's TOAST space caps at 2^32 chunk OIDs.",
+      current_behavior: "Dropped columns still count toward the 1,600-column limit until the table is rewritten.",
+      resolved_in_pg: null,
+      upgrade_diffs: {},
+    }),
+  },
+  W11_toast_oid_exhaustion: {
+    id: "W11_toast_oid_exhaustion",
+    title: "TOAST OID exhaustion per relation (2^32 chunk_ids)",
+    kind: "wall",
+    category: "counters",
+    predictability_class: "A",
+    unit: "toast_oids",
+    buildVersionInsight: (pgMajor) => ({
+      pg_major: pgMajor,
+      current_behavior:
+        "Each out-of-line TOAST value consumes one 32-bit chunk_id OID (max ~4.29B per table). Past ~1B–3B entries, GetNewOidWithIndex() causes severe OidGenLock collision storms and 'still searching for an unused OID' stalls.",
       resolved_in_pg: null,
       upgrade_diffs: {},
     }),

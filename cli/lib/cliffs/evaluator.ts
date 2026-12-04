@@ -13,6 +13,7 @@ import {
   MULTIXACT_MEMBERS_MAX_BYTES,
   RELATION_MAX_BYTES,
   SUBTRANS_CACHE_LIMIT,
+  TOAST_OID_MAX,
   XID_STOP_LIMIT,
   getFastPathSlots,
   getPlatformStorageLimitBytes,
@@ -126,6 +127,8 @@ export interface CliffsEvaluationInput {
     tables_gte_800_cols?: number | null;
     catalog_dead_tuples?: number | null;
     max_toast_size_bytes?: number | null;
+    max_toast_reltuples?: number | null;
+    wait_oid_gen_aas?: number | null;
     tables_gte_500gib?: number | null;
 
     // Wait events / SLRU / I/O / Replication / Autovacuum
@@ -171,6 +174,7 @@ export interface CliffsEvaluationInput {
     top_int4_used_pct?: TimeSeriesPoint[];
     max_xid_age?: TimeSeriesPoint[];
     multixact_members_bytes?: TimeSeriesPoint[];
+    max_toast_reltuples?: TimeSeriesPoint[];
     total_connections_daily_max?: TimeSeriesPoint[];
     pg_wal_bytes?: TimeSeriesPoint[];
     largest_uuid_index_bytes?: TimeSeriesPoint[];
@@ -861,6 +865,77 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       remediation: [
         "Rewrite wide tables with many dropped columns (pg_repack / PG19 REPACK) to reset attnum count.",
         "Normalize sparse columns into JSONB or child tables well before 1,200 attnums.",
+      ],
+    });
+  }
+
+  // =========================================================================
+  // W11: TOAST OID Exhaustion per Relation (2^32 chunk_ids + OidGenLock cliff)
+  // =========================================================================
+  {
+    const meta = CATALOG.W11_toast_oid_exhaustion;
+    const toastTuples = s.max_toast_reltuples ?? null;
+    const oidGenAas = s.wait_oid_gen_aas ?? null;
+    const util = pct(toastTuples, TOAST_OID_MAX);
+    const softLimit = 1_000_000_000; // 1B TOAST values = Action SLO
+    const forecast = ts.max_toast_reltuples?.length
+      ? forecastTimeToLimit(ts.max_toast_reltuples, {
+          limit: TOAST_OID_MAX,
+          softLimit,
+          sinceTs,
+          aggregation: "last",
+          includeConePoints: includeCone,
+        })
+      : null;
+
+    let status: ItemStatus = "unknown";
+    if ((oidGenAas ?? 0) >= 0.5 || (toastTuples !== null && toastTuples >= 3_000_000_000)) {
+      status = "critical";
+    } else if (toastTuples !== null) {
+      if (toastTuples >= 1_000_000_000) status = "warning";
+      else if (toastTuples >= 100_000_000) status = "watch";
+      else status = "safe";
+    }
+
+    const precursors: PrecursorSignal[] = [];
+    if (oidGenAas !== null) {
+      precursors.push({
+        name: "LWLock:OidGenLock AAS (TOAST OID collision search)",
+        current: Number(oidGenAas.toFixed(2)),
+        threshold: 0.5,
+        triggered: oidGenAas >= 0.5,
+      });
+    }
+
+    items.push({
+      id: meta.id,
+      title: meta.title,
+      kind: meta.kind,
+      category: meta.category,
+      predictability_class: meta.predictability_class,
+      status,
+      unit: meta.unit,
+      current_value: toastTuples,
+      soft_limit_value: softLimit,
+      limit_value: TOAST_OID_MAX,
+      utilization_pct: util,
+      summary:
+        toastTuples !== null
+          ? `Largest TOAST relation has ~${(toastTuples / 1e6).toFixed(1)}M estimated tuples (${util}% of 4.29B chunk_id OID ceiling; size ${s.max_toast_size_bytes ? formatGiB(s.max_toast_size_bytes) : "n/a"}).`
+          : "pg_schema_limits max_toast_reltuples metric not collected.",
+      forecast,
+      precursors,
+      evidence: {
+        max_toast_reltuples: toastTuples,
+        max_toast_size_bytes: s.max_toast_size_bytes ?? null,
+        wait_oid_gen_aas: oidGenAas,
+      },
+      reclaim_simulation: null,
+      version_insight: meta.buildVersionInsight(pgMajor),
+      remediation: [
+        "Vacuum the affected TOAST table to reclaim dead chunk_id OIDs.",
+        "Partition TOAST-heavy tables (large jsonb/text/bytea) so each partition gets its own 2^32 TOAST OID namespace.",
+        "Watch logs for 'still searching for an unused OID in relation pg_toast_*' and LWLock:OidGenLock waits.",
       ],
     });
   }
