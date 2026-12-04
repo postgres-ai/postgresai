@@ -10,7 +10,7 @@ window of Dashboard 6's threshold panel and rate look-back), at the recorded 30 
 a few series per metric: database target_database, schema app, table t119 and its index
 t119_unused, a handful of statements. Then it adds synthetic series for what the recording has
 none of (host metrics, WAL archiving, replication and slots, lock waits, autovacuum blocked on a
-lock, index_pilot, the settings columns metrics.yml gained later, pgai-mon's own pgai_mon_*
+lock, index_pilot, an invalid index, the settings columns metrics.yml gained later, pgai-mon's own pgai_mon_*
 series, per database and of the process, the monitoring host's node-exporter and cAdvisor series), so that every panel has data to run on. Values are rounded to 6 significant digits to keep the file small.
 """
 import argparse
@@ -169,6 +169,15 @@ def synthetic(base, t0, t1):
     add("pgwatch_pg_index_pilot_best_ratio", ip, [0.8] * n)
     add("pgwatch_pg_index_pilot_config_config_value_normalized",
         {"schemaname": "*", "indexrelname": "*", "datname": "*", "config_key": "index_rebuild_scale_factor"}, [2] * n)
+    # one invalid index (Dashboard 10's "Invalid indexes", #566): a failed concurrent build of
+    # an index on t119 that a valid one duplicates
+    inv = {"schema_name": "app", "table_name": "t119", "index_name": "t119_c_idx_ccnew", "relation_name": "app.t119",
+           "index_definition": "CREATE INDEX t119_c_idx_ccnew ON app.t119 USING btree (c)",
+           "valid_index_name": "app.t119_c_idx",
+           "valid_index_definition": "CREATE INDEX t119_c_idx ON app.t119 USING btree (c)", "constraint_name": ""}
+    for m, v in (("index_size_bytes", 1_253_376), ("table_row_estimate", 21_000), ("supports_fk", 0), ("is_pk", 0),
+                 ("is_unique", 0), ("has_valid_duplicate", 1), ("is_ready", 1), ("build_in_progress", 0)):
+        add(f"pgwatch_pg_invalid_indexes_{m}", inv, [v] * n)
     # settings columns newer than the recording
     for name, v in (("wal_keep_size", 0), ("min_wal_size", 80 << 20), ("max_wal_size", 1 << 30),
                     ("max_slot_wal_keep_size", -1), ("checkpoint_timeout", 300)):
