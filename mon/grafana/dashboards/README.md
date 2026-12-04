@@ -251,3 +251,28 @@ empty. URL variable selections still take precedence.
 `tests/grafana_dashboards/test_variable_defaults.py` checks these rules.
 
 Dashboard 15 is standalone: `mon/grafana/pg19.py` is its source of truth, not a legacy dashboard.
+
+## SQL table column order
+
+Infinity returns the fields of a `format=objects` table row in name order, whatever
+the target's `columns` say. A SQL table orders its columns with an organize
+transformation's `indexByName`, as Dashboard 02's pg_stat_statements table and
+Dashboard 10's B-tree bloat table do; the compiler adds one in the columns' order to a
+table that has none. `tests/grafana_dashboards/test_table_panels_column_order.py`
+checks it.
+
+## Empty states
+
+A panel that can be empty for a known reason says so with `noValue`, in a short
+lowercase line ("not collected / no standbys", Dashboard 06). A host panel that some
+providers do not expose (its description says "<provider>: not exposed" or "Empty for
+other providers") names who exposes it first, since the text is the same on every
+provider: "RDS and Supabase only: not exposed by ClickHouse".
+`tests/grafana_dashboards/test_provider_panels_say_not_exposed.py` checks that such a
+panel has a "not exposed" text; the order is the reviewer's to check.
+
+Grafana 12 also writes a table's `noValue` into every empty cell. A table with an
+empty-state sentence gives its string fields their own `noValue` of `-` (a `byType`
+override), so a cell does not repeat the sentence (Dashboard 10's "Invalid indexes").
+Dashboard 06's "Standby connections" and Dashboard 07's "Autovacuum workers blocked on
+lock" do not yet, and no lint checks it.

@@ -7,7 +7,8 @@ but 99) on pgai-mon via the Infinity datasource. Standard library only.
 
 Reads old/config/grafana/dashboards/Dashboard_<n>_*.json (never written), mon/sql/reports/* and
 mon/grafana/cases.py, and writes them under the same uids and titles (links and bookmarks keep working). The
-copies keep the original panels, layout, units and legends. Every PromQL target becomes an
+copies keep the original panels, layout, units and legends, plus what source() adds (ADDED_PANELS,
+NOT_EXPOSED, TABLE_PANELS column orders; README.md). Every PromQL target becomes an
 Infinity target that POSTs `/sql?format=csv` (tables: `format=objects`) with the ported SQL as a text/plain body:
 - Window parameters use a leading pgai-window-v1 header and reserved numeric placeholders,
   expanded by pgai-mon before cache lookup and execution. start and end are
@@ -180,7 +181,76 @@ TABLE_PANELS = {
                      columns=[{"selector": "Query text", "text": "Query text", "type": "string"}]),
     ("D8", 45): dict(sql_file="sql/reports/panels/table_info.sql", columns=None),         # /table_info/csv
     ("D10", 24): dict(sql_file="sql/reports/panels/btree_bloat.sql", columns=None),       # /btree_bloat/csv
+    # no original: ADDED_PANELS (#566)
+    ("D10", 33): dict(sql_file="sql/reports/panels/invalid_indexes.sql", columns=[
+        {"selector": s, "text": t, "type": ty} for s, t, ty in (
+            ("database", "Database", "string"), ("schema", "Schema", "string"),
+            ("table_name", "Table", "string"), ("index_name", "Index", "string"),
+            ("index_size", "Index size", "number"), ("table_rows", "Table rows (est.)", "number"),
+            ("valid_duplicate", "Valid duplicate", "string"), ("constraint_name", "Constraint", "string"),
+            ("supports_fk", "Supports FK", "string"), ("ready", "Ready (indisready)", "string"),
+            ("build_in_progress", "Build in progress", "string"), ("definition", "Definition", "string"))]),
 }
+
+# Panels the PromQL originals do not have, by census: (the id of the top-level panel they go
+# below, the panels). The top-level panels under it move down by the added height. A target of
+# an added panel is a TABLE_PANELS entry (its placeholder target names only the refId).
+ADDED_PANELS = {
+    # Dashboard 10: invalid indexes (#566), collected by pg_invalid_indexes and listed by the
+    # H001 report, but on no dashboard. Below the collapsed "Detailed index view" row.
+    "D10": (19, [
+        {"collapsed": False, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "id": 32, "panels": [],
+         "title": "Invalid indexes", "type": "row"},
+        {"datasource": {"type": "yesoreyeram-infinity-datasource", "uid": "pgai-mon"},
+         "description": "Indexes whose build failed or is still running (pg_index.indisvalid = false): "
+                        "the planner does not use them, but while Ready (indisready) is yes every write "
+                        "still maintains them. Valid duplicate: a valid index on the same columns exists, "
+                        "so this one can be dropped. Constraint: the constraint it backs; rebuild it "
+                        "(REINDEX INDEX CONCURRENTLY) rather than drop it. Collected every 2 hours "
+                        "(pg_invalid_indexes); a dropped index stays listed for up to 3 hours. "
+                        "The H001 report gives the action for each.",
+         "fieldConfig": {
+             "defaults": {"color": {"mode": "thresholds"},
+                          "custom": {"align": "auto", "cellOptions": {"type": "auto"}, "inspect": False},
+                          "mappings": [], "noValue": "no invalid indexes",
+                          "thresholds": {"mode": "absolute", "steps": [{"color": "green"}]}},
+             "overrides": [
+                 # Grafana 12 fills a table's empty cells with noValue too: "-" there (the text
+                 # of Dashboard 08's charts 42 and 43), the panel's own text only for no rows
+                 {"matcher": {"id": "byType", "options": "string"},
+                  "properties": [{"id": "noValue", "value": "-"}]},
+                 {"matcher": {"id": "byName", "options": "Index size"},
+                  "properties": [{"id": "unit", "value": "bytes"}]},
+                 {"matcher": {"id": "byName", "options": "Table rows (est.)"},
+                  "properties": [{"id": "unit", "value": "short"}]},
+                 {"matcher": {"id": "byName", "options": "Definition"},
+                  "properties": [{"id": "custom.inspect", "value": True}]}]},
+         "gridPos": {"h": 8, "w": 24, "x": 0, "y": 0}, "id": 33,
+         "options": {"cellHeight": "sm", "showHeader": True,
+                     "footer": {"countRows": False, "fields": "", "reducer": ["sum"], "show": False},
+                     "sortBy": [{"desc": True, "displayName": "Index size"}]},
+         "targets": [{"refId": "A"}], "title": "Invalid indexes", "type": "table"},
+    ]),
+}
+
+
+def add_panels(d, census):
+    """Insert ADDED_PANELS[census] below their anchor; the panels under it move down."""
+    if census not in ADDED_PANELS:
+        return
+    after, new = ADDED_PANELS[census]
+    top = d["panels"]
+    i = next(n for n, p in enumerate(top) if p.get("id") == after)
+    y = top[i]["gridPos"]["y"] + top[i]["gridPos"]["h"]
+    height = 0
+    new = copy.deepcopy(new)
+    for p in new:
+        p["gridPos"]["y"] = y + height
+        height += p["gridPos"]["h"]
+    for p in top:
+        if p["gridPos"]["y"] >= y:
+            p["gridPos"]["y"] += height
+    top[i + 1:i + 1] = new
 # their parameters: the dashboard range as is (a table is one window, no step grid)
 TABLE_PARAMS = {
     "start_ms": "CAST(${__from} AS BIGINT)",
@@ -203,6 +273,60 @@ def table_target(spec_panel, target):
     if target.get("filterExpression"):
         t["filterExpression"] = target["filterExpression"]
     return t
+
+
+# Empty-state texts (Grafana `noValue`) for the host panels whose metric some providers do not
+# expose (#566): their descriptions say so, but the panel showed a bare "No data", which reads
+# the same as broken collection. The voice of Dashboards 06 and 07's texts ("not collected / no
+# standbys"). Keyed by census (Dashboard 01 is census D2). tests/grafana_dashboards/
+# test_provider_panels_say_not_exposed.py fails a panel described as provider-only without one.
+# The text is the same on every provider, so it names who exposes the metric first: on a
+# provider that does, an empty panel still reads as missing data.
+NOT_EXPOSED = {
+    ("D2", 62): "RDS and Aurora with Performance Insights only: not exposed by other providers",
+    ("D99", 62): "RDS and Aurora with Performance Insights only: not exposed by other providers",
+    ("D99", 106): "RDS and Supabase only: not exposed by ClickHouse",
+    ("D99", 107): "RDS and Supabase only: not exposed by ClickHouse",
+    ("D99", 109): "RDS and Supabase only: not exposed by ClickHouse",
+    ("D99", 110): "RDS and Supabase only: not exposed by ClickHouse",
+}
+
+
+def column_order(panel, columns):
+    """An organize transformation that shows a TABLE_PANELS table's columns in the order its
+    target lists them, for a panel that does not order them itself (#566). Infinity's backend
+    parser returns the fields of a `format=objects` row in name order whatever `columns` says;
+    the Flask CSV it replaced kept its header's order. Dashboards 02 and 10 order theirs with an
+    organize `indexByName`, so this is the same transformation, built from the columns."""
+    if any(tr.get("id") == "organize" and (tr.get("options") or {}).get("indexByName")
+           for tr in panel.get("transformations") or []):
+        return []
+    names = [c.get("text") or c["selector"] for c in columns]
+    if len(names) < 2:
+        return []
+    return [{"id": "organize", "options": {"excludeByName": {}, "includeByName": {},
+                                           "indexByName": {n: i for i, n in enumerate(names)},
+                                           "renameByName": {}}}]
+
+
+def source(spec):
+    """The original dashboard with what the compiler adds before porting it (#566): ADDED_PANELS,
+    the NOT_EXPOSED empty-state texts and the TABLE_PANELS column orders. The emitted panels keep
+    this one's layout, units and transformations (test_compile.py), not the file's."""
+    with open(os.path.join(DASH_DIR, spec["src"])) as f:
+        d = json.load(f)
+    add_panels(d, spec["census"])
+    for p in walk(d["panels"]):
+        key = (spec["census"], p.get("id"))
+        if key in NOT_EXPOSED:
+            p.setdefault("fieldConfig", {}).setdefault("defaults", {})["noValue"] = NOT_EXPOSED[key]
+        tp = TABLE_PANELS.get(key)
+        if tp is not None:
+            cols = tp["columns"] or [c for t in p.get("targets") or [] for c in t.get("columns", [])]
+            order = column_order(p, cols)
+            if order:
+                p["transformations"] = (p.get("transformations") or []) + order
+    return d
 
 
 # censuses whose case ids are "<census>/<panel id><refId>_..." (D2 also has "D2/host/<...>")
@@ -685,7 +809,7 @@ def timeseries_labels(panel, cols, params, extra, probe_url):
 
 
 def compile_dashboard(spec, by_id, probe_url):
-    src = json.load(open(os.path.join(DASH_DIR, spec["src"])))
+    src = source(spec)
     d = copy.deepcopy(src)
     d["uid"] = spec["uid"]
     d["title"] = src["title"]

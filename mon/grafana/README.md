@@ -3,8 +3,17 @@
 `dashboards/` holds the 16 ported dashboards plus the standalone PostgreSQL 19 dashboard, with one ported dashboard per dashboard in `old/config/grafana/dashboards/`.
 They are generated; do not edit them by hand. Each file is one line of JSON, so a recompile
 does not add thousands of lines to a diff; `python3 -m json.tool <file>` prints one for reading. Each keeps the original's panels, layout, units
-and legends, and the original's uid and title, so links and bookmarks keep working. The exception is
-the self-monitoring dashboard (below).
+and legends, and the original's uid and title, so links and bookmarks keep working, except for what
+`compile.py` adds to the original first (`source()`, #566):
+- `ADDED_PANELS`: panels with no original, Dashboard 10's "Invalid indexes" row and table
+  (`../sql/reports/panels/invalid_indexes.sql`); the panels below them move down;
+- `NOT_EXPOSED`: an empty-state text (`noValue`) on the host panels a provider does not expose
+  (Dashboards 01 and 99);
+- an organize transformation in its columns' order on a `TABLE_PANELS` table that has none
+  (Dashboard 8's table stats, Dashboard 10's "Invalid indexes"): Infinity returns the fields of a
+  `format=objects` row in name order.
+
+The exception is the self-monitoring dashboard (below).
 
 ## PostgreSQL 19 observability
 
@@ -78,12 +87,13 @@ SQL. A variable holding one value is written `${x:sqlstring}`, so Grafana quotes
 quote inside it; a filter matched as a regex is written `'${x:regex}'`. No panel calls the Flask backend
 or the pgwatch Postgres sink: the four tables that did (Dashboard 2's pg_stat_statements table,
 Dashboard 3's query text, Dashboard 8's table stats, Dashboard 10's B-tree bloat) run the SQL in
-`../sql/reports/panels/` (`TABLE_PANELS` in `compile.py`), keeping their column names.
+`../sql/reports/panels/` (`TABLE_PANELS` in `compile.py`), keeping their column names. Dashboard 10's
+"Invalid indexes" table (`ADDED_PANELS`) is one too, with no original.
 
 Compiled PromQL targets begin with `-- pgai-window-v1 from to interval range|instant`.
 pgai-mon expands `$__pgai_*` window parameters into BIGINT literals before cache lookup and
 execution. Equal aligned windows therefore reuse results even when Grafana's raw times move.
-The four raw SQL tables keep their exact bounds. Deploy regenerated dashboards with the matching
+The five raw SQL tables keep their exact bounds. Deploy regenerated dashboards with the matching
 pgai-mon binary; older binaries do not understand these parameters.
 
 The grouped ASH charts use `ash_by.sql`'s `r(k,t,value)` and `names(k,labels)` relations.
@@ -147,8 +157,11 @@ narrow the range or filter, or raise that limit together with Grafana's `GRAFANA
 ## Inputs
 
 - `old/config/grafana/dashboards/Dashboard_<n>_*.json`: the PromQL originals (read only);
+- `compile.py`'s `ADDED_PANELS`, `NOT_EXPOSED` and `TABLE_PANELS`: what it adds to an original
+  before porting it (`source()`; `test_compile.py` holds the emitted dashboards to that);
 - `cases.py`: maps each PromQL target to its ported SQL file and parameters;
-- `../sql/reports/`: the ported SQL (`panels/`: the tables that were not PromQL).
+- `../sql/reports/`: the ported SQL (`panels/`: the tables that were not PromQL, and the added
+  invalid-indexes table).
 
 ## Recompile
 
