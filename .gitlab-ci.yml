@@ -476,6 +476,7 @@ cli:node:smoke:
     - node ./cli/dist/bin/postgres-ai.js prepare-db --print-sql 2>&1 | grep -q "CREATE" || (echo "prepare-db --print-sql failed to output SQL" && exit 1)
     - npm install -g ./cli
     - echo "prefix=$(npm config get prefix)" && echo "PATH=$PATH"
+    - node ./cli/dist/bin/postgres-ai.js skills --dry-run --json
     - command -v postgres-ai && postgres-ai --help
     - command -v postgresai && postgresai --help
     - rm -f .pgwatch-config

@@ -11,8 +11,9 @@ WORKDIR /src
 
 # Copy minimal repository-root inputs required by cli build scripts.
 COPY reporter/schemas ./reporter/schemas
-COPY config/pgwatch-prometheus/metrics.yml ./config/pgwatch-prometheus/metrics.yml
+COPY mon/metrics.yml ./mon/metrics.yml
 COPY instances.demo.yml ./instances.demo.yml
+COPY .claude/skills/postgresai/SKILL.md ./.claude/skills/postgresai/SKILL.md
 
 # Install production dependencies with npm (avoids Bun container install stalls)
 # and bundle the Node-targeted CLI/MCP entrypoint.

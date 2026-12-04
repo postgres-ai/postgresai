@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { registerSkillsCommand } from "../lib/skills";
 import { ensureInitAuth } from "../lib/init-auth";
 
 import { Command, Option } from "commander";
@@ -1507,7 +1508,7 @@ program.addHelpText("after", () => `\n💡 Ideas / feedback: ${FEEDBACK_URL}\n`)
 // never see it. Skipped for `feedback`/`help` themselves and for failed runs.
 program.hook("postAction", (_thisCommand, actionCommand) => {
   const name = actionCommand.name();
-  if (name === "feedback" || name === "help") return;
+  if (name === "feedback" || name === "help" || name === "skills" || actionCommand.parent?.name() === "skills") return;
   if (process.exitCode && process.exitCode !== 0) return;
   const opts = actionCommand.opts<{ json?: boolean }>();
   maybeEmitFeedbackTip({
@@ -1576,6 +1577,9 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
     throw err;
   }
 });
+
+// Intentionally not registered in ORG_SCOPED_COMMANDS: skills are entirely local.
+registerSkillsCommand(program);
 
 program
   .command("feedback")

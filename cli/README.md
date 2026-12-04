@@ -5,6 +5,17 @@ Supported database versions: **PostgreSQL 14–19**.
 AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily
 checkups, and an MCP server for humans and AI agents.
 
+## Agent skills
+
+Run `npx pgai skills` to install the bundled PostgresAI skill offline, without login.
+Global installation is the default; installed agents are auto-detected (fallback: Claude + universal).
+Use `--project` for the current directory or `--agent claude,agy,codex,cursor,universal` (`all` selects all).
+Shared project paths are written once. `skills list` shows installation status; `skills remove` removes the skill.
+Use `--dry-run --json` to inspect exact paths without writing. Symlinked targets are reported and left untouched;
+healthy targets continue, with a nonzero exit if any install/removal target fails. `list` shows symlinks without failing.
+Install reports `updated` when replacing an older or modified skill; remove preserves modified skills and unrelated files.
+Aliases: `add` (install), `ls` (list), `rm` / `uninstall` (remove). Bare `~/.gemini` alone does not imply Antigravity.
+
 ## Use with AI agents
 
 Start at [PostgresAI Console](https://console.postgres.ai/addorg): create or select
@@ -18,11 +29,7 @@ and the [agent documentation index](https://postgres.ai/llms.txt).
 The skill guides monitoring setup and diagnosis using wait events, Active Session
 History (ASH), daily checkups, and prioritized Issues with recommendations.
 
-Install the skill for your agent (the `skills` installer requires Node.js 22.20+):
-
-```bash
-npx skills add postgres-ai/postgresai --skill postgresai
-```
+Install the bundled skill with `npx pgai skills` (see [Agent skills](#agent-skills)).
 
 ### MCP setup
 

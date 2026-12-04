@@ -37,7 +37,7 @@
   "scripts": {
     "embed-metrics": "bun run scripts/embed-metrics.ts",
     "embed-checkup-dictionary": "bun run scripts/embed-checkup-dictionary.ts",
-    "embed-all": "bun run embed-metrics && bun run embed-checkup-dictionary",
+    "embed-all": "bun run embed-metrics && bun run embed-checkup-dictionary && bun run embed-skills",
     "sync-schemas": "node scripts/sync-schemas.mjs",
     "build": "bun run sync-schemas && bun run embed-all && bun build ./bin/postgres-ai.ts --outdir ./dist/bin --target node && node -e \"const fs=require('fs');const f='./dist/bin/postgres-ai.js';fs.writeFileSync(f,fs.readFileSync(f,'utf8').replace('#!/usr/bin/env bun','#!/usr/bin/env node'))\" && rm -rf ./dist/sql && cp -r ./sql ./dist/sql && node scripts/copy-demo-instances.mjs",
     "prepack": "npm run sync-schemas",
@@ -49,7 +49,8 @@
     "test:fast": "bun run embed-all && bun test --coverage=false",
     "test:coverage": "bun run embed-all && bun test --coverage && echo 'Coverage report: cli/coverage/lcov-report/index.html'",
     "typecheck": "bun run embed-all && bunx tsc --noEmit",
-    "release-notes": "bun run scripts/generate-release-notes.ts"
+    "release-notes": "bun run scripts/generate-release-notes.ts",
+    "embed-skills": "bun run scripts/embed-skills.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
