@@ -15,9 +15,9 @@ const AGENTS = {
 } as const;
 export type Agent = keyof typeof AGENTS;
 export type SkillsAction = "install" | "list" | "remove";
-export interface SkillsOptions { global?: boolean; project?: boolean; agent?: string; dryRun?: boolean; json?: boolean }
+export interface SkillsOptions { global?: boolean; project?: boolean; agent?: string; skill?: string; dryRun?: boolean; json?: boolean }
 export interface SkillsEnvironment { home: string; cwd: string; path: string }
-interface Target { skill: string; agents: Agent[]; path: string; status: "installed" | "missing" | "different" | "symlink" | "error"; error?: string }
+interface Target { skill: string; agents: Agent[]; path: string; status: "installed" | "missing" | "different" | "symlink" | "linked" | "error"; error?: string }
 
 function stat(file: string): fs.Stats | undefined {
   try { return fs.lstatSync(file); } catch (error) {
@@ -57,7 +57,7 @@ export function detectAgents(env: SkillsEnvironment): Agent[] {
 
 function selectAgents(value: string | undefined, env: SkillsEnvironment): Agent[] {
   if (value === undefined) return detectAgents(env);
-  const selected = value.split(",").map((s) => s.trim()).map((s) => s === "agy" ? "antigravity" : s);
+  const selected = value.split(",").map((s) => s.trim().toLowerCase()).map((s) => s === "agy" ? "antigravity" : s);
   for (const name of selected) {
     if (name !== "all" && !Object.hasOwn(AGENTS, name)) {
       throw new Error(`Unknown agent '${name}'. Choose claude, antigravity (agy), codex, cursor, universal, or all.`);
@@ -69,7 +69,7 @@ function selectAgents(value: string | undefined, env: SkillsEnvironment): Agent[
 class SymlinkError extends Error {}
 
 /** lstat every existing component, not just the final file (including dangling links). */
-function checkPath(file: string): void {
+function checkPath(file: string, directory = false): void {
   const absolute = path.resolve(file);
   const root = path.parse(absolute).root;
   let current = root;
@@ -79,8 +79,8 @@ function checkPath(file: string): void {
     const info = stat(current);
     if (!info) continue;
     if (info.isSymbolicLink()) throw new SymlinkError(`Refusing symlink: ${current}. Use --agent universal for the shared path, or remove the symlink explicitly.`);
-    if (index < components.length - 1 ? !info.isDirectory() : !info.isFile()) {
-      throw new Error(`Expected ${index < components.length - 1 ? "directory" : "regular file"}: ${current}`);
+    if ((directory || index < components.length - 1) ? !info.isDirectory() : !info.isFile()) {
+      throw new Error(`Expected ${directory || index < components.length - 1 ? "directory" : "regular file"}: ${current}`);
     }
   }
 }
@@ -109,7 +109,8 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
   // destination components below it must never be symlinks.
   const root = fs.realpathSync(scope === "project" ? env.cwd : env.home);
   const byPath = new Map<string, Target>();
-  for (const skill of Object.keys(BUNDLED_SKILLS)) {
+  const skills = options.skill === undefined ? Object.keys(BUNDLED_SKILLS) : [options.skill];
+  for (const skill of skills) {
     validateSkillName(skill);
     for (const agent of agents) {
       const file = path.resolve(root, AGENTS[agent][scope], skill, "SKILL.md");
@@ -121,8 +122,27 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
     }
   }
   const targets = [...byPath.values()];
-  const result = { action, scope, agents, installed: [] as string[], updated: [] as string[], skipped: [] as string[], removed: [] as string[], errors: [] as { path: string; message: string }[], dry_run: !!options.dryRun, skills: Object.keys(BUNDLED_SKILLS), targets };
+  const result = { action, scope, agents, installed: [] as string[], updated: [] as string[], skipped: [] as string[], removed: [] as string[], errors: [] as { path: string; message: string }[], dry_run: !!options.dryRun, skills, targets };
+  // Only a skill-directory or SKILL.md link whose whole chain resolves to a
+  // selected managed destination with no symlink in its own path is eligible.
+  // Hops may be outside the root: pgai never writes through the link.
+  // Never trust symlinked agent/base directories.
+  const linked = new Map<Target, Target>();
   for (const target of targets) {
+    try {
+      const directory = path.dirname(target.path);
+      const link = stat(directory)?.isSymbolicLink() ? directory : stat(target.path)?.isSymbolicLink() ? target.path : undefined;
+      if (!link) continue;
+      checkPath(path.dirname(link), true);
+      const resolved = fs.realpathSync(link);
+      const destination = link === directory ? path.join(resolved, "SKILL.md") : resolved;
+      const managed = byPath.get(destination);
+      if (!managed || managed === target || managed.skill !== target.skill) continue;
+      checkPath(destination);
+      linked.set(target, managed);
+    } catch { /* ordinary path validation reports unsafe/broken links */ }
+  }
+  for (const target of targets.filter((target) => !linked.has(target))) {
     const { path: file, skill } = target;
     try {
       checkPath(file);
@@ -131,9 +151,18 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
       if (action === "remove" && target.status === "different") {
         throw new Error(`Preserving modified SKILL.md: ${file}. Remove it manually only if you intend to discard your changes.`);
       }
+      if (action === "remove" && target.status === "missing") {
+        // No managed file: preserve unrelated contents; optionally tidy an empty dir.
+        const directory = path.dirname(file);
+        if (!options.dryRun && stat(directory) && fs.readdirSync(directory).length === 0) {
+          checkPath(file);
+          fs.rmdirSync(directory);
+        }
+        result.skipped.push(file);
+        continue;
+      }
       const staleTemps = action === "remove" ? removalTemps(path.dirname(file)) : [];
-      if ((action === "install" && target.status === "installed")
-        || (action === "remove" && target.status === "missing" && !stat(path.dirname(file)))) {
+      if (action === "install" && target.status === "installed") {
         result.skipped.push(file); continue;
       }
       if (options.dryRun) continue;
@@ -168,10 +197,18 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
       target.error = error instanceof Error ? error.message : String(error);
       if (error instanceof SymlinkError) target.status = "symlink";
       else if (target.status === "missing") target.status = "error";
-      result.skipped.push(file);
+      // Failures are not successful skips, and list never mutates anything.
       // Listing a link is useful status, not a failed mutation.
       if (action !== "list" || !(error instanceof SymlinkError)) result.errors.push({ path: file, message: target.error });
     }
+  }
+  for (const [target, managed] of linked) {
+    target.status = "linked";
+    if (managed.error) {
+      target.error = `Managed destination failed: ${managed.path}: ${managed.error}`;
+      result.errors.push({ path: target.path, message: target.error });
+    }
+    // User links are always left untouched, including on remove.
   }
   return result;
 }
@@ -179,13 +216,16 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
 export function registerSkillsCommand(program: Command): void {
   const command = program.command("skills").alias("skill").description("install bundled PostgresAI agent skills (offline, no login)");
   function configure(cmd: Command, action: SkillsAction) {
-    cmd.addOption(new Option("-g, --global", "use home-directory agent paths (default)"))
+    cmd.argument("[skill]", "bundled skill name (default: all)").addOption(new Option("-g, --global", "use home-directory agent paths (default)"))
       .addOption(new Option("-p, --project", "use current-directory project paths"))
-      .option("-a, --agent <agents>", "comma-separated claude, antigravity/agy, codex, cursor, universal, all (default: auto-detect)")
-      .option("--dry-run", "show paths without writing")
+      .option("-a, --agent <agents>", "comma-separated claude, antigravity/agy, codex, cursor, universal, all (repeatable; default: auto-detect)", (value: string, previous?: string) => previous === undefined ? value : `${previous},${value}`)
       .option("--json", "output machine-readable JSON")
-      .action((_opts, cmd: Command) => {
+      .action((skill: string | undefined, _opts, cmd: Command) => {
         const opts = cmd.optsWithGlobals<SkillsOptions>();
+        const agentValues = [cmd === command ? undefined : command.opts<SkillsOptions>().agent, cmd.opts<SkillsOptions>().agent].filter((value): value is string => value !== undefined);
+        opts.agent = agentValues.length ? agentValues.join(",") : undefined;
+        opts.skill = skill;
+        if (action === "list") opts.dryRun = false;
         try {
           const result = runSkills(action, opts);
           if (result.errors.length) process.exitCode = 1;
@@ -193,10 +233,10 @@ export function registerSkillsCommand(program: Command): void {
           console.log(`PostgresAI skills — ${result.scope}${result.dry_run ? " (dry run)" : ""}`);
           for (const target of result.targets) {
             if (target.error) { console.log(`${target.status}: ${target.path} — ${target.error}`); continue; }
-            const status = action === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${action === "install" && target.status === "different" ? "update" : action}` : action === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
+            const status = target.status === "linked" ? "linked" : action === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${action === "install" && target.status === "different" ? "update" : action}` : action === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
             console.log(`${status}: ${target.path} (${target.agents.join(", ")})`);
           }
-          if (action === "install") console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
+          if (action === "install" && !result.dry_run && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (opts.json) console.log(JSON.stringify({ error: message }));
@@ -204,6 +244,7 @@ export function registerSkillsCommand(program: Command): void {
           process.exitCode = 1;
         }
       });
+    if (action !== "list") cmd.option("--dry-run", "show paths without writing");
   }
   configure(command, "install");
   for (const action of ["install", "list", "remove"] as const) {

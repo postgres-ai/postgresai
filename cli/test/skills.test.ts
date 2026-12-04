@@ -212,6 +212,7 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(cli(env, ["skills", "-p", "-a", "all", "--json"]).status).toBe(0);
     const list = cli(env, ["skills", "list", "-p", "-a", "all", "--json"]);
     expect(JSON.parse(list.stdout).targets.every((t: { status: string }) => t.status === "installed")).toBe(true);
+    expect(JSON.parse(cli(env, ["skills", "--dry-run", "list", "-p", "-a", "all", "--json"]).stdout).dry_run).toBe(false);
     const remove = cli(env, ["skills", "--json", "remove", "-p", "-a", "all"]);
     expect(remove.status).toBe(0); expect(JSON.parse(remove.stdout).removed).toHaveLength(3);
   });
@@ -234,16 +235,58 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(JSON.parse(install.stdout).installed).toHaveLength(1);
     const listed = cli(env, ["skills", "ls", "--agent", "claude,universal", "--json"]);
     expect(listed.status).toBe(0);
-    expect(JSON.parse(listed.stdout).targets.map((t: {status: string}) => t.status)).toEqual(["symlink", "installed"]);
+    expect(JSON.parse(listed.stdout).targets.map((t: {status: string}) => t.status)).toEqual(["linked", "installed"]);
+    expect(JSON.parse(listed.stdout).skipped).toEqual([]);
     const removed = cli(env, ["skills", "rm", "--agent", "claude,universal", "--json"]);
-    expect(removed.status).toBe(1);
+    expect(removed.status).toBe(0);
     expect(JSON.parse(removed.stdout).removed).toHaveLength(1);
     expect(fs.lstatSync(path.join(env.home, ".claude/skills/postgresai")).isSymbolicLink()).toBe(true);
   });
   test("text output supplies paths and next step", () => {
     const result = cli(sandbox(), ["skills", "--dry-run"]);
     expect(result.status).toBe(0); expect(result.stdout).toContain("would install:");
-    expect(result.stdout).toContain("Check my Postgres with PostgresAI");
+    expect(result.stdout).not.toContain("Check my Postgres with PostgresAI");
+  });
+  test("repeated agents across levels, case folding and optional skill", () => {
+    for (const args of [
+      ["skills", "postgresai", "-a", "Claude", "-a", "CURSOR"],
+      ["skills", "-a", "Claude", "install", "postgresai", "-a", "CURSOR"],
+    ]) {
+      const result = cli(sandbox(), [...args, "--json"]);
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout).agents).toEqual(["claude", "cursor"]);
+    }
+    for (const action of ["install", "add", "list", "ls", "remove", "rm", "uninstall"]) {
+      expect(cli(sandbox(), ["skills", action, "postgresai", "--json"]).status).toBe(0);
+      const bad = cli(sandbox(), ["skills", action, "../bad", "--json"]);
+      expect(bad.status).toBe(1);
+      expect(JSON.parse(bad.stdout).error).toContain("Unknown bundled skill");
+    }
+  });
+  test("hints only for successful real installs; list help omits dry-run", () => {
+    const env = sandbox();
+    expect(cli(env, ["skills"]).stdout).toContain("Ask your agent:");
+    expect(cli(env, ["skills", "--dry-run"]).stdout).not.toContain("Ask your agent:");
+    expect(cli(env, ["skills"]).stdout).toContain("Ask your agent:");
+    expect(cli(env, ["skills", "list", "--help"]).stdout).not.toContain("--dry-run");
+    fs.symlinkSync(env.cwd, path.join(env.home, ".cursor"));
+    const failed = cli(env, ["skills", "-a", "cursor"]);
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).not.toContain("Ask your agent:");
+    const listed = cli(env, ["skills", "list", "-a", "cursor", "--json"]);
+    expect(JSON.parse(listed.stdout).skipped).toEqual([]);
+  });
+  test("existing shared skill migrates successfully without touching link", () => {
+    const env = sandbox();
+    runSkills("install", { agent: "universal" }, env);
+    fs.mkdirSync(path.join(env.home, ".claude/skills"), { recursive: true });
+    const link = path.join(env.home, ".claude/skills/postgresai");
+    fs.symlinkSync("../../.agents/skills/postgresai", link);
+    const result = cli(env, ["skills", "postgresai", "--json"]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).targets[0].status).toBe("linked");
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(cli(env, ["skills", "-a", "claude", "--json"]).status).toBe(1);
   });
   test("invalid agent and cross-level scope conflict fail without writes", () => {
     const env = sandbox();
@@ -252,5 +295,57 @@ describe("CLI integration signed out with network forbidden", () => {
       expect(JSON.parse(result.stdout).error).toBeTruthy();
       expect(fs.readdirSync(env.home)).toEqual([]);
     }
+  });
+});
+
+describe("polish filesystem cases", () => {
+  for (const unrelated of [false, true]) {
+    test(`remove missing SKILL.md preserves unrelated=${unrelated}`, () => {
+      const env = sandbox(); const dir = path.join(env.home, ".claude/skills/postgresai");
+      fs.mkdirSync(dir, { recursive: true });
+      if (unrelated) fs.writeFileSync(path.join(dir, "notes"), "keep");
+      runSkills("remove", { agent: "claude", dryRun: true }, env);
+      expect(fs.existsSync(dir)).toBe(true);
+      const result = runSkills("remove", { agent: "claude" }, env);
+      expect(result.errors).toEqual([]); expect(result.removed).toEqual([]);
+      expect(result.targets[0].status).toBe("missing");
+      expect(fs.existsSync(dir)).toBe(unrelated);
+    });
+  }
+  test("linked destination failure propagates and scoped selection is enforced", () => {
+    const env = sandbox();
+    const file = runSkills("install", { agent: "universal" }, env).installed[0];
+    fs.writeFileSync(file, "user edits");
+    const link = path.join(env.home, ".claude/skills/postgresai");
+    fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(path.dirname(file), link);
+    const result = runSkills("remove", { agent: "claude,universal" }, env);
+    expect(result.errors).toHaveLength(2);
+    expect(fs.readFileSync(file, "utf8")).toBe("user edits");
+    expect(runSkills("install", { agent: "claude" }, env).errors).toHaveLength(1);
+  });
+  test("file links to selected targets work; escaped targets and symlinked bases do not", () => {
+    const env = sandbox();
+    const shared = runSkills("install", { agent: "universal" }, env).installed[0];
+    const file = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.symlinkSync(shared, file);
+    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toEqual([]);
+    expect(runSkills("list", { agent: "claude,universal" }, env).targets[0].status).toBe("linked");
+    fs.unlinkSync(file); fs.symlinkSync(env.cwd, file);
+    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toHaveLength(1);
+    fs.unlinkSync(file); fs.rmdirSync(path.dirname(file)); fs.rmdirSync(path.dirname(path.dirname(file)));
+    fs.rmdirSync(path.join(env.home, ".claude"));
+    fs.symlinkSync(path.join(env.home, ".agents"), path.join(env.home, ".claude"));
+    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toHaveLength(1);
+    const outside = path.join(path.dirname(env.home), "outside");
+    fs.unlinkSync(path.join(env.home, ".claude")); fs.mkdirSync(path.join(outside, "skills"), { recursive: true });
+    fs.symlinkSync(outside, path.join(env.home, ".claude")); fs.symlinkSync(path.dirname(shared), path.join(outside, "skills/postgresai"));
+    const escaped = runSkills("install", { agent: "claude,universal" }, env);
+    expect(escaped.errors).toHaveLength(1); expect(escaped.targets[0].status).toBe("symlink");
+  });
+  test("case insensitive AGY and default detection", () => {
+    const env = sandbox();
+    expect(runSkills("list", { agent: " AGY " }, env).agents).toEqual(["antigravity"]);
+    fs.mkdirSync(path.join(env.home, ".codex"));
+    expect(runSkills("install", {}, env).agents).toEqual(["codex"]);
   });
 });
