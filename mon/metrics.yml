@@ -5132,6 +5132,18 @@ metrics:
           from pg_stat_sys_tables
           where schemaname = 'pg_catalog'
             and relname in ('pg_class', 'pg_attribute', 'pg_type', 'pg_depend')
+        ),
+        uuid_indexes as (
+          select
+            pg_relation_size(i.indexrelid) as idx_bytes
+          from pg_index i
+          join pg_class ic on ic.oid = i.indexrelid
+          join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+          join pg_class tc on tc.oid = i.indrelid
+          join pg_namespace tn on tn.oid = tc.relnamespace
+          join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
+          where tn.nspname not in ('pg_catalog', 'information_schema')
+            and a.atttypid = 'uuid'::regtype
         )
         select /* pgwatch_generated */
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
@@ -5139,7 +5151,9 @@ metrics:
           coalesce((select count(*) from col_counts where max_attnum >= 800), 0)::int8 as tables_gte_800_cols,
           coalesce((select dead_tup from cat_dead), 0)::int8 as catalog_dead_tuples,
           coalesce((select max(toast_bytes) from table_sizes), 0)::int8 as max_toast_size_bytes,
-          coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib
+          coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib,
+          coalesce((select count(*) from uuid_indexes), 0)::int8 as uuid_index_count,
+          coalesce((select max(idx_bytes) from uuid_indexes), 0)::int8 as largest_uuid_index_bytes
     gauges:
       - "*"
     statement_timeout_seconds: 15

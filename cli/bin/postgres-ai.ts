@@ -1562,7 +1562,11 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
   const initPointsToConnect = actionCommand.parent === program && actionCommand.name() === "init" && !interactive(actionCommand.opts().json);
   // checkup --no-upload runs offline: nothing goes to the API, so no org is needed.
   const offlineCheckup = actionCommand.parent === program && actionCommand.name() === "checkup" && actionCommand.opts().upload === false;
-  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup) {
+  // cliffs --db connects directly to Postgres: nothing goes to the API, so no org is needed.
+  const directCliffs =
+    (actionCommand.name() === "cliffs" || actionCommand.parent?.name() === "cliffs") &&
+    Boolean(actionCommand.opts().db || actionCommand.parent?.opts().db);
+  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs) {
     setActiveOrgScope(undefined);
     return;
   }
@@ -5275,10 +5279,11 @@ withOrgOptions(cliffsCmd.command("inspect"))
     json?: boolean;
   }) => {
     try {
-      const platform = opts.platform as CloudPlatform | undefined;
+      const platform = (opts.platform || cliffsCmd.opts().platform) as CloudPlatform | undefined;
+      const dbUrl = opts.db || cliffsCmd.opts().db;
       let report;
-      if (opts.db) {
-        report = await collectDirectCliffsReport({ connectionString: opts.db, platform });
+      if (dbUrl) {
+        report = await collectDirectCliffsReport({ connectionString: dbUrl, platform });
       } else {
         const rootOpts = program.opts<CliOptions>();
         const cfg = config.readConfig();
@@ -5342,9 +5347,10 @@ withOrgOptions(cliffsCmd.command("simulate"))
         process.exitCode = 1;
         return;
       }
+      const dbUrl = opts.db || cliffsCmd.opts().db;
       let report;
-      if (opts.db) {
-        report = await collectDirectCliffsReport({ connectionString: opts.db });
+      if (dbUrl) {
+        report = await collectDirectCliffsReport({ connectionString: dbUrl });
       } else {
         const rootOpts = program.opts<CliOptions>();
         const cfg = config.readConfig();

@@ -1,12 +1,15 @@
 /**
  * Monitoring collector for Cliffs & Walls v2 (`npx pgai cliffs --project <id>`).
  *
- * Automatically speaks BOTH:
- *   - Monitoring v4 (`pgai-mon` DuckDB SQL via `kind: "sql"`)
+ * Speaks BOTH:
+ *   - Monitoring v4 (`pgai-mon` DuckDB SQL via `kind: "sql"`, packing up to 3 leaves
+ *     per statement to match `platform-all/liveSql.ts` and stay under the 96 MB reader cap)
  *   - Monitoring v3 (VictoriaMetrics PromQL via `kind: "promql_instant" | "promql_range"`)
  *
- * Pulls live snapshots + daily historical series (default 30d, configurable up to 365d)
- * to feed the regime-aware forecasting engine.
+ * Pulls:
+ *   - Daily `last_over_time` series for Class A monotonic walls
+ *   - Daily `max_over_time` series for Class B peak-driven cliffs (never missing daytime peaks)
+ *   - Live snapshots covering all 10 Walls (W1-W10) and all 14 Performance Cliffs (C1-C14)
  */
 
 import {
@@ -35,47 +38,66 @@ export interface MonitoringCliffsOptions {
 }
 
 const MS_PER_DAY = 86_400_000;
+const MS_15M = 15 * 60_000;
+const MS_3H = 3 * 3_600_000;
+const MAX_V4_PARTS_PER_JOB = 3;
 
-/**
- * Build a minimal v4 DuckDB SQL query for one metric's instant scalar or daily range,
- * using the same `prom_last` macro contract as `platform-all/liveSql.ts`.
- */
-function v4MetricSql(
-  metric: string,
-  agg: "max" | "sum",
-  startMs: number,
-  endMs: number,
-  stepMs: number,
-  extraMatcherSql = "CAST([] AS VARCHAR[][])",
-): string {
-  const m = `'${metric.replace(/'/g, "''")}'`;
+interface V4PartSpec {
+  id: string;
+  metric: string;
+  fn: "last_over_time" | "max_over_time" | "increase";
+  agg: "max" | "sum" | "min";
+  startMs: number;
+  endMs: number;
+  stepMs: number;
+  windowMs: number;
+  matcherSql?: string;
+}
+
+function sqlLit(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function buildV4Leaf(spec: V4PartSpec): string {
+  const m = sqlLit(spec.metric);
+  const ms = spec.matcherSql ?? "CAST([] AS VARCHAR[][])";
+  const macro = `prom_${spec.fn}`;
   return (
-    `WITH c1 AS MATERIALIZED (\n` +
-    `  SELECT series_id AS k, t, value FROM prom_last(${m}, ${extraMatcherSql}, ${startMs}, ${endMs}, ${stepMs})\n` +
+    `SELECT ${sqlLit(spec.id)} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
+    `  SELECT t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
     `  WHERE NOT isnan(value)\n` +
-    `)\n` +
-    `SELECT t, ${agg}(value) AS value FROM c1 GROUP BY t ORDER BY t`
+    `) GROUP BY t`
   );
 }
 
-function parseV4Series(result: unknown): TimeSeriesPoint[] {
-  if (!result || typeof result !== "object") return [];
-  const obj = result as { columns?: string[]; rows?: unknown[][] };
-  if (!Array.isArray(obj.rows)) return [];
-  const pts: TimeSeriesPoint[] = [];
+function parseV4TaggedResult(result: unknown): Map<string, TimeSeriesPoint[]> {
+  const out = new Map<string, TimeSeriesPoint[]>();
+  if (!result || typeof result !== "object") return out;
+  const obj = result as { rows?: unknown[][] };
+  if (!Array.isArray(obj.rows)) return out;
   for (const row of obj.rows) {
-    if (!Array.isArray(row) || row.length < 2) continue;
-    const ts = Number(row[0]);
-    const value = Number(row[1]);
-    if (Number.isFinite(ts) && Number.isFinite(value)) {
-      pts.push({ ts, value });
-    }
+    if (!Array.isArray(row) || row.length < 3) continue;
+    const id = String(row[0]);
+    const ts = Number(row[1]);
+    const value = Number(row[2]);
+    if (!Number.isFinite(ts) || !Number.isFinite(value)) continue;
+    const arr = out.get(id);
+    if (arr) arr.push({ ts, value });
+    else out.set(id, [{ ts, value }]);
   }
-  return pts.sort((a, b) => a.ts - b.ts);
+  for (const arr of out.values()) {
+    arr.sort((a, b) => a.ts - b.ts);
+  }
+  return out;
 }
 
-function lastValue(pts: TimeSeriesPoint[]): number | null {
-  return pts.length > 0 ? pts[pts.length - 1].value : null;
+function lastVal(pts: TimeSeriesPoint[] | undefined): number | null {
+  return pts && pts.length > 0 ? pts[pts.length - 1].value : null;
+}
+
+function safeRatioPct(num: number | null, den: number | null): number | null {
+  if (num === null || den === null || den <= 0) return null;
+  return Number(((num / den) * 100).toFixed(2));
 }
 
 export async function collectMonitoringCliffsReport(
@@ -101,129 +123,208 @@ export async function collectMonitoringCliffsReport(
   const startMs = nowMs - historyDays * MS_PER_DAY;
   const startIso = new Date(startMs).toISOString();
   const endIso = new Date(nowMs).toISOString();
-  const stepS = 86_400; // daily grid for fast forecasting
-
   const queryOpts = { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs ?? 45_000 };
 
-  const fetchScalar = async (
-    promql: string,
-    v4Metric: string,
-    agg: "max" | "sum" = "max",
-    v4MatcherSql = "CAST([] AS VARCHAR[][])",
-  ): Promise<number | null> => {
-    try {
-      if (dialect === "v4_sql") {
-        const sql = v4MetricSql(v4Metric, agg, nowMs, nowMs, 300_000, v4MatcherSql);
+  const seriesMap = new Map<string, TimeSeriesPoint[]>();
+  const scalarMap = new Map<string, number | null>();
+
+  if (dialect === "v4_sql") {
+    // -------------------------------------------------------------------------
+    // Monitoring v4 (pgai-mon DuckDB): pack 3 leaves per SQL job!
+    // -------------------------------------------------------------------------
+    const rangeSpecs: V4PartSpec[] = [
+      // Class A: daily last_over_time
+      { id: "db_size", metric: "pgwatch_db_size_size_b", fn: "last_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "max_rel", metric: "pgwatch_table_size_detailed_total_relation_size_b", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      // Class B: daily peak (max_over_time) so daytime spikes are never averaged away
+      { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "replay_lag_max", metric: "pgwatch_pg_stat_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+    ];
+
+    const instantSpecs: V4PartSpec[] = [
+      // Settings
+      { id: "pg_version_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'server_version_num']]` },
+      { id: "max_connections", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'max_connections']]` },
+      { id: "max_locks_per_tx", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'max_locks_per_transaction']]` },
+      { id: "shared_buffers", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'shared_buffers']]` },
+      { id: "work_mem", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'work_mem']]` },
+      { id: "lock_timeout_ms", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'lock_timeout']]` },
+      { id: "deadlock_timeout_ms", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'deadlock_timeout']]` },
+      // Host resources (disk, IOPS, throughput, memory)
+      { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_mem_total", metric: "host_os_memory_total_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_swap_used", metric: "host_os_swap_used_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "disk_read_iops", metric: "host_disk_read_iops", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_write_iops", metric: "host_disk_write_iops", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_prov_iops", metric: "host_disk_provisioned_iops", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "disk_read_bps", metric: "host_disk_read_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_write_bps", metric: "host_disk_write_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_prov_bps", metric: "host_disk_provisioned_throughput_bytes_per_second", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      // Bloat & indexes (Buy Runway)
+      { id: "table_bloat", metric: "pgwatch_pg_table_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "index_bloat", metric: "pgwatch_pg_btree_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "unused_idx", metric: "pgwatch_unused_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "redundant_idx", metric: "pgwatch_redundant_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "invalid_idx_bytes", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      // Cliffs & structural signals
+      { id: "max_idx_per_table", metric: "pgwatch_pg_fastpath_pressure_max_indexes_per_table", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "non_fp_locks", metric: "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "total_locks", metric: "pgwatch_pg_fastpath_pressure_total_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "subx_overflow", metric: "pgwatch_pg_subtrans_overflow_overflowed_backends", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "subx_max", metric: "pgwatch_pg_subtrans_overflow_max_subxact_count", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "notify_usage", metric: "pgwatch_pg_notify_queue_queue_usage_ratio", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "notify_waiters", metric: "pgwatch_pg_notify_queue_notify_waiters", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "max_attnum", metric: "pgwatch_pg_schema_limits_max_table_attnum", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "cat_dead", metric: "pgwatch_pg_schema_limits_catalog_dead_tuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "big_tables", metric: "pgwatch_pg_schema_limits_tables_gte_500gib", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "uuid_idx_count", metric: "pgwatch_pg_schema_limits_uuid_index_count", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints, SLRU, waits
+      { id: "av_active", metric: "pgwatch_pg_autovacuum_workers_active_workers", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "av_max", metric: "pgwatch_pg_autovacuum_workers_max_workers", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "inactive_slots", metric: "pgwatch_replication_slots_non_active_int", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "max_slot_lag", metric: "pgwatch_replication_slots_restart_lsn_lag_b", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "longest_tx_s", metric: "pgwatch_pg_stat_activity_max_tx_duration", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "xmin_horizon_age", metric: "pgwatch_xmin_horizon_data_horizon_age_tx", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "temp_bytes_inc", metric: "pgwatch_db_stats_temp_bytes", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "ckpt_timed_inc", metric: "pgwatch_checkpointer_num_timed", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "ckpt_req_inc", metric: "pgwatch_checkpointer_num_requested", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "subtrans_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Ss]ubtrans.*']]` },
+      { id: "subtrans_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Ss]ubtrans.*']]` },
+      { id: "mx_slru_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Mm]ulti[Xx]act.*']]` },
+      { id: "mx_slru_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Mm]ulti[Xx]act.*']]` },
+      { id: "w_lockmanager", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'LockManager']]` },
+      { id: "w_subtrans", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'Subtrans.*']]` },
+      { id: "w_sinval", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'SInval.*']]` },
+      { id: "w_multixact", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'MultiXact.*']]` },
+      { id: "w_wal_insert", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'WALInsert']]` },
+      { id: "w_lock_rel", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event_type', '=', 'Lock'], ['wait_event', '=', 'relation']]` },
+    ];
+
+    const runChunked = async (specs: V4PartSpec[], intoSeries: boolean) => {
+      for (let i = 0; i < specs.length; i += MAX_V4_PARTS_PER_JOB) {
+        const chunk = specs.slice(i, i + MAX_V4_PARTS_PER_JOB);
+        const sql = chunk.map(buildV4Leaf).join("\nUNION ALL\n");
+        try {
+          const res = await runMonitoringQuery(
+            opts.apiKey,
+            { instanceId, kind: "sql", query: sql },
+            queryOpts,
+          );
+          const parsed = parseV4TaggedResult(res.result);
+          for (const spec of chunk) {
+            const pts = parsed.get(spec.id) ?? [];
+            if (intoSeries) seriesMap.set(spec.id, pts);
+            else scalarMap.set(spec.id, lastVal(pts));
+          }
+        } catch {
+          // Leave missing entries as empty/null so other metrics still evaluate cleanly
+        }
+      }
+    };
+
+    await runChunked(rangeSpecs, true);
+    await runChunked(instantSpecs, false);
+  } else {
+    // -------------------------------------------------------------------------
+    // Legacy Monitoring v3 (VictoriaMetrics PromQL)
+    // -------------------------------------------------------------------------
+    const fetchPromRange = async (id: string, promql: string, agg: "max" | "sum" = "max") => {
+      try {
         const res = await runMonitoringQuery(
           opts.apiKey,
-          { instanceId, kind: "sql", query: sql },
+          { instanceId, kind: "promql_range", query: promql, start: startIso, end: endIso, stepS: 86_400 },
           queryOpts,
         );
-        return lastValue(parseV4Series(res.result));
+        seriesMap.set(id, extractPromSeries(res.result as PromQLPayload | null, agg));
+      } catch {
+        seriesMap.set(id, []);
       }
-      const res = await runMonitoringQuery(
-        opts.apiKey,
-        { instanceId, kind: "promql_instant", query: promql },
-        queryOpts,
-      );
-      return extractPromScalar(res.result as PromQLPayload | null, agg);
-    } catch {
-      return null;
-    }
-  };
-
-  const fetchDailySeries = async (
-    promql: string,
-    v4Metric: string,
-    agg: "max" | "sum" = "max",
-  ): Promise<TimeSeriesPoint[]> => {
-    try {
-      if (dialect === "v4_sql") {
-        const sql = v4MetricSql(v4Metric, agg, startMs, nowMs, MS_PER_DAY);
+    };
+    const fetchPromScalar = async (id: string, promql: string, agg: "max" | "sum" = "max") => {
+      try {
         const res = await runMonitoringQuery(
           opts.apiKey,
-          { instanceId, kind: "sql", query: sql },
+          { instanceId, kind: "promql_instant", query: promql },
           queryOpts,
         );
-        return parseV4Series(res.result);
+        scalarMap.set(id, extractPromScalar(res.result as PromQLPayload | null, agg));
+      } catch {
+        scalarMap.set(id, null);
       }
-      const res = await runMonitoringQuery(
-        opts.apiKey,
-        {
-          instanceId,
-          kind: "promql_range",
-          query: promql,
-          start: startIso,
-          end: endIso,
-          stepS,
-        },
-        queryOpts,
-      );
-      return extractPromSeries(res.result as PromQLPayload | null, agg);
-    } catch {
-      return [];
-    }
-  };
+    };
 
-  // Run sequentially in small batches (boxes serialize jobs per instance anyway)
-  const dbSizeSeries = await fetchDailySeries("sum(pgwatch_db_size_size_b)", "pgwatch_db_size_size_b", "sum");
-  const maxRelSeries = await fetchDailySeries("max(pgwatch_table_size_detailed_total_relation_size_b)", "pgwatch_table_size_detailed_total_relation_size_b", "max");
-  const xidSeries = await fetchDailySeries("max(pgwatch_pg_database_wraparound_age_datfrozenxid)", "pgwatch_pg_database_wraparound_age_datfrozenxid", "max");
-  const mxMembersSeries = await fetchDailySeries("max(pgwatch_multixact_size_members_bytes)", "pgwatch_multixact_size_members_bytes", "max");
-  const int4Series = await fetchDailySeries("max(pgwatch_pg_int4_headroom_used_pct)", "pgwatch_pg_int4_headroom_used_pct", "max");
-  const connSeries = await fetchDailySeries("sum(pgwatch_db_stats_numbackends)", "pgwatch_db_stats_numbackends", "sum");
-  const walSeries = await fetchDailySeries("max(pgwatch_pg_wal_size_bytes)", "pgwatch_pg_wal_size_bytes", "max");
+    await fetchPromRange("db_size", "sum(last_over_time(pgwatch_db_size_size_b[1d]))", "sum");
+    await fetchPromRange("max_rel", "max(last_over_time(pgwatch_table_size_detailed_total_relation_size_b[1d]))", "max");
+    await fetchPromRange("xid_age", "max(last_over_time(pgwatch_pg_database_wraparound_age_datfrozenxid[1d]))", "max");
+    await fetchPromRange("mx_members", "max(last_over_time(pgwatch_multixact_size_members_bytes[1d]))", "max");
+    await fetchPromRange("int4_pct", "max(last_over_time(pgwatch_pg_int4_headroom_used_pct[1d]))", "max");
+    await fetchPromRange("uuid_idx_bytes", "max(last_over_time(pgwatch_pg_schema_limits_largest_uuid_index_bytes[1d]))", "max");
+    await fetchPromRange("conn_max", "sum(max_over_time(pgwatch_db_stats_numbackends[1d]))", "sum");
+    await fetchPromRange("wal_max", "max(max_over_time(pgwatch_pg_wal_size_bytes[1d]))", "max");
+    await fetchPromRange("replay_lag_max", "max(max_over_time(pgwatch_pg_stat_replication_replay_lag_b[1d]))", "max");
 
-  // Instant snapshots for settings, host limits, bloat, and cliffs
-  const pgVersionNum = await fetchScalar(
-    'max(pgwatch_settings_numeric_value{name="server_version_num"})',
-    "pgwatch_settings_numeric_value",
-    "max",
-    `[['name', '=', 'server_version_num']]`,
-  );
-  const maxConnections = await fetchScalar(
-    'max(pgwatch_settings_numeric_value{name="max_connections"})',
-    "pgwatch_settings_numeric_value",
-    "max",
-    `[['name', '=', 'max_connections']]`,
-  );
-  const maxLocksPerTx = await fetchScalar(
-    'max(pgwatch_settings_numeric_value{name="max_locks_per_transaction"})',
-    "pgwatch_settings_numeric_value",
-    "max",
-    `[['name', '=', 'max_locks_per_transaction']]`,
-  );
-  const hostDiskSize = await fetchScalar("max(host_disk_size_bytes)", "host_disk_size_bytes", "max");
-  const hostDiskFree = await fetchScalar("min(host_disk_free_bytes)", "host_disk_free_bytes", "max");
-  const hostMemTotal = await fetchScalar("max(host_os_memory_total_bytes)", "host_os_memory_total_bytes", "max");
-  const hostSwapUsed = await fetchScalar("max(host_os_swap_used_bytes)", "host_os_swap_used_bytes", "max");
+    await fetchPromScalar("pg_version_num", 'max(pgwatch_settings_numeric_value{name="server_version_num"})');
+    await fetchPromScalar("max_connections", 'max(pgwatch_settings_numeric_value{name="max_connections"})');
+    await fetchPromScalar("max_locks_per_tx", 'max(pgwatch_settings_numeric_value{name="max_locks_per_transaction"})');
+    await fetchPromScalar("host_disk_size", "max(host_disk_size_bytes)");
+    await fetchPromScalar("host_disk_free", "min(host_disk_free_bytes)");
+    await fetchPromScalar("host_mem_total", "max(host_os_memory_total_bytes)");
+    await fetchPromScalar("table_bloat", "sum(pgwatch_pg_table_bloat_extra_size)", "sum");
+    await fetchPromScalar("index_bloat", "sum(pgwatch_pg_btree_bloat_extra_size)", "sum");
+    await fetchPromScalar("unused_idx", "sum(pgwatch_unused_indexes_index_size_bytes)", "sum");
+    await fetchPromScalar("redundant_idx", "sum(pgwatch_redundant_indexes_index_size_bytes)", "sum");
+    await fetchPromScalar("av_active", "max(pgwatch_pg_autovacuum_workers_active_workers)");
+    await fetchPromScalar("av_max", "max(pgwatch_pg_autovacuum_workers_max_workers)");
+    await fetchPromScalar("inactive_slots", "sum(pgwatch_replication_slots_non_active_int)", "sum");
+  }
 
-  const tableBloat = await fetchScalar("sum(pgwatch_pg_table_bloat_extra_size)", "pgwatch_pg_table_bloat_extra_size", "sum");
-  const indexBloat = await fetchScalar("sum(pgwatch_pg_btree_bloat_extra_size)", "pgwatch_pg_btree_bloat_extra_size", "sum");
-  const unusedIdx = await fetchScalar("sum(pgwatch_unused_indexes_index_size_bytes)", "pgwatch_unused_indexes_index_size_bytes", "sum");
-  const redundantIdx = await fetchScalar("sum(pgwatch_redundant_indexes_index_size_bytes)", "pgwatch_redundant_indexes_index_size_bytes", "sum");
-  const invalidIdxCount = await fetchScalar("count(pgwatch_pg_invalid_indexes_index_size_bytes)", "pgwatch_pg_invalid_indexes_index_size_bytes", "sum");
+  const g = (id: string): number | null => scalarMap.get(id) ?? null;
+  const s = (id: string): TimeSeriesPoint[] => seriesMap.get(id) ?? [];
 
-  const maxIdxPerTable = await fetchScalar("max(pgwatch_pg_fastpath_pressure_max_indexes_per_table)", "pgwatch_pg_fastpath_pressure_max_indexes_per_table", "max");
-  const nonFpLocks = await fetchScalar("max(pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks)", "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", "max");
-  const subxOverflow = await fetchScalar("max(pgwatch_pg_subtrans_overflow_overflowed_backends)", "pgwatch_pg_subtrans_overflow_overflowed_backends", "max");
-  const subxMax = await fetchScalar("max(pgwatch_pg_subtrans_overflow_max_subxact_count)", "pgwatch_pg_subtrans_overflow_max_subxact_count", "max");
-  const notifyUsage = await fetchScalar("max(pgwatch_pg_notify_queue_queue_usage_ratio)", "pgwatch_pg_notify_queue_queue_usage_ratio", "max");
-  const maxAttnum = await fetchScalar("max(pgwatch_pg_schema_limits_max_table_attnum)", "pgwatch_pg_schema_limits_max_table_attnum", "max");
-  const catDead = await fetchScalar("max(pgwatch_pg_schema_limits_catalog_dead_tuples)", "pgwatch_pg_schema_limits_catalog_dead_tuples", "max");
-  const bigTables = await fetchScalar("max(pgwatch_pg_schema_limits_tables_gte_500gib)", "pgwatch_pg_schema_limits_tables_gte_500gib", "max");
-
-  const avActive = await fetchScalar("max(pgwatch_pg_autovacuum_workers_active_workers)", "pgwatch_pg_autovacuum_workers_active_workers", "max");
-  const avMax = await fetchScalar("max(pgwatch_pg_autovacuum_workers_max_workers)", "pgwatch_pg_autovacuum_workers_max_workers", "max");
-  const replayLagBytes = await fetchScalar("max(pgwatch_pg_stat_replication_replay_lag_b)", "pgwatch_pg_stat_replication_replay_lag_b", "max");
-  const inactiveSlots = await fetchScalar("sum(pgwatch_replication_slots_non_active_int)", "pgwatch_replication_slots_non_active_int", "sum");
-
+  const pgVersionNum = g("pg_version_num");
   const pgVersion =
     pgVersionNum && pgVersionNum >= 100_000
       ? `${Math.floor(pgVersionNum / 10_000)}.${pgVersionNum % 100}`
       : "16.0";
 
-  const topInt4Pct = lastValue(int4Series);
+  // Derived ratios
+  const totalIops =
+    g("disk_read_iops") !== null || g("disk_write_iops") !== null
+      ? (g("disk_read_iops") ?? 0) + (g("disk_write_iops") ?? 0)
+      : null;
+  const totalBps =
+    g("disk_read_bps") !== null || g("disk_write_bps") !== null
+      ? (g("disk_read_bps") ?? 0) + (g("disk_write_bps") ?? 0)
+      : null;
+
+  const slruRatio = (hit: number | null, read: number | null): number | null => {
+    if (hit === null && read === null) return null;
+    const h = hit ?? 0;
+    const r = read ?? 0;
+    if (r < 100) return 100;
+    return h + r > 0 ? (100 * h) / (h + r) : 100;
+  };
+
+  // Approximate AAS from 15m wait_events increase (15s scrape interval -> 60 scrapes per 15m)
+  const waitAas = (inc: number | null): number | null => (inc !== null ? inc / 60 : null);
+
+  const ckptTimed = g("ckpt_timed_inc");
+  const ckptReq = g("ckpt_req_inc");
+  const ckptReqRatio =
+    ckptTimed !== null || ckptReq !== null
+      ? (ckptTimed ?? 0) + (ckptReq ?? 0) > 0
+        ? (ckptReq ?? 0) / ((ckptTimed ?? 0) + (ckptReq ?? 0))
+        : 0
+      : null;
+
+  const topInt4Pct = lastVal(s("int4_pct"));
+  const invBytes = g("invalid_idx_bytes");
 
   const evalInput: CliffsEvaluationInput = {
     source: dialect === "v4_sql" ? "monitoring_v4" : "monitoring_v3",
@@ -234,22 +335,30 @@ export async function collectMonitoringCliffsReport(
     storage_limit_override_bytes: opts.storageLimitOverrideBytes,
     include_cone_points: opts.includeConePoints,
     settings: {
-      max_connections: maxConnections ?? undefined,
-      max_locks_per_transaction: maxLocksPerTx ?? undefined,
+      max_connections: g("max_connections") ?? undefined,
+      max_locks_per_transaction: g("max_locks_per_tx") ?? undefined,
+      shared_buffers_bytes: g("shared_buffers") ?? undefined,
+      work_mem_bytes: g("work_mem") ?? undefined,
+      lock_timeout_ms: g("lock_timeout_ms") ?? undefined,
+      deadlock_timeout_ms: g("deadlock_timeout_ms") ?? undefined,
     },
     snapshots: {
-      total_db_bytes: lastValue(dbSizeSeries),
-      host_disk_size_bytes: hostDiskSize,
-      host_disk_free_bytes: hostDiskFree,
-      host_memory_total_bytes: hostMemTotal,
-      host_swap_used_bytes: hostSwapUsed,
-      table_bloat_bytes: tableBloat,
-      index_bloat_bytes: indexBloat,
-      unused_indexes_bytes: unusedIdx,
-      redundant_indexes_bytes: redundantIdx,
-      invalid_indexes_count: invalidIdxCount,
+      total_db_bytes: lastVal(s("db_size")),
+      host_disk_size_bytes: g("host_disk_size"),
+      host_disk_free_bytes: g("host_disk_free"),
+      host_memory_total_bytes: g("host_mem_total"),
+      host_swap_used_bytes: g("host_swap_used"),
+      table_bloat_bytes: g("table_bloat"),
+      index_bloat_bytes: g("index_bloat"),
+      unused_indexes_bytes: g("unused_idx"),
+      redundant_indexes_bytes: g("redundant_idx"),
+      invalid_indexes_count: invBytes !== null ? (invBytes > 0 ? 1 : 0) : null,
+      invalid_indexes_bytes: invBytes,
 
-      largest_relation_bytes: lastValue(maxRelSeries),
+      largest_relation_bytes: lastVal(s("max_rel")),
+      uuid_index_count: g("uuid_idx_count"),
+      largest_uuid_index_bytes: lastVal(s("uuid_idx_bytes")),
+
       top_int4_headroom:
         topInt4Pct !== null
           ? [
@@ -266,33 +375,58 @@ export async function collectMonitoringCliffsReport(
             ]
           : undefined,
 
-      max_xid_age: lastValue(xidSeries),
-      multixact_members_bytes: lastValue(mxMembersSeries),
-      total_connections: lastValue(connSeries),
-      pg_wal_bytes: lastValue(walSeries),
-      inactive_replication_slots: inactiveSlots,
+      max_xid_age: lastVal(s("xid_age")),
+      multixact_members_bytes: lastVal(s("mx_members")),
+      xmin_horizon_age_tx: g("xmin_horizon_age"),
 
-      max_indexes_per_table: maxIdxPerTable,
-      non_fastpath_rel_locks: nonFpLocks,
-      subtrans_overflowed_backends: subxOverflow,
-      subtrans_max_count: subxMax,
-      notify_queue_usage_ratio: notifyUsage,
-      max_table_attnum: maxAttnum,
-      catalog_dead_tuples: catDead,
-      tables_gte_500gib: bigTables,
+      total_connections: lastVal(s("conn_max")),
+      longest_tx_seconds: g("longest_tx_s"),
+      total_locks: g("total_locks"),
+      non_fastpath_rel_locks: g("non_fp_locks"),
+      max_indexes_per_table: g("max_idx_per_table"),
 
-      autovacuum_active_workers: avActive,
-      autovacuum_max_workers: avMax,
-      max_replay_lag_bytes: replayLagBytes,
+      pg_wal_bytes: lastVal(s("wal_max")),
+      inactive_replication_slots: g("inactive_slots"),
+      max_slot_wal_lag_bytes: g("max_slot_lag"),
+
+      max_table_attnum: g("max_attnum"),
+      catalog_dead_tuples: g("cat_dead"),
+      tables_gte_500gib: g("big_tables"),
+
+      wait_lockmanager_aas: waitAas(g("w_lockmanager")),
+      wait_subtrans_aas: waitAas(g("w_subtrans")),
+      wait_sinval_aas: waitAas(g("w_sinval")),
+      wait_multixact_slru_aas: waitAas(g("w_multixact")),
+      wait_wal_insert_aas: waitAas(g("w_wal_insert")),
+      wait_lock_relation_aas: waitAas(g("w_lock_rel")),
+
+      subtrans_overflowed_backends: g("subx_overflow"),
+      subtrans_max_count: g("subx_max"),
+      subtrans_slru_hit_ratio: slruRatio(g("subtrans_hit"), g("subtrans_read")),
+      multixact_slru_hit_ratio: slruRatio(g("mx_slru_hit"), g("mx_slru_read")),
+
+      notify_queue_usage_ratio: g("notify_usage"),
+      notify_waiters: g("notify_waiters"),
+
+      temp_bytes_per_sec: g("temp_bytes_inc") !== null ? g("temp_bytes_inc")! / 900 : null,
+      disk_iops_utilization_pct: safeRatioPct(totalIops, g("disk_prov_iops")),
+      disk_throughput_utilization_pct: safeRatioPct(totalBps, g("disk_prov_bps")),
+
+      max_replay_lag_bytes: lastVal(s("replay_lag_max")),
+      autovacuum_active_workers: g("av_active"),
+      autovacuum_max_workers: g("av_max"),
+      checkpoint_requested_ratio: ckptReqRatio,
     },
     series: {
-      total_db_bytes: dbSizeSeries,
-      largest_relation_bytes: maxRelSeries,
-      top_int4_used_pct: int4Series,
-      max_xid_age: xidSeries,
-      multixact_members_bytes: mxMembersSeries,
-      total_connections_daily_max: connSeries,
-      pg_wal_bytes: walSeries,
+      total_db_bytes: s("db_size"),
+      largest_relation_bytes: s("max_rel"),
+      top_int4_used_pct: s("int4_pct"),
+      max_xid_age: s("xid_age"),
+      multixact_members_bytes: s("mx_members"),
+      total_connections_daily_max: s("conn_max"),
+      pg_wal_bytes: s("wal_max"),
+      largest_uuid_index_bytes: s("uuid_idx_bytes"),
+      max_replay_lag_bytes_daily_max: s("replay_lag_max"),
     },
   };
 

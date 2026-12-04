@@ -227,10 +227,16 @@ export async function collectDirectCliffsReport(
            from pg_class c join pg_namespace n on n.oid = c.relnamespace
            where c.relkind in ('r','m') and n.nspname not in ('pg_catalog','information_schema')
            order by pg_relation_size(c.oid) desc limit 1) as largest_rel,
-          (select n.nspname || '.' || c.relname || '|' || pg_relation_size(c.oid)::text
-           from pg_class c join pg_namespace n on n.oid = c.relnamespace
-           where c.relkind = 'i' and n.nspname not in ('pg_catalog','information_schema')
-           order by pg_relation_size(c.oid) desc limit 1) as largest_idx`,
+          (select tn.nspname || '.' || ic.relname || '|' || pg_relation_size(i.indexrelid)::text
+           from pg_index i
+           join pg_class ic on ic.oid = i.indexrelid
+           join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+           join pg_class tc on tc.oid = i.indrelid
+           join pg_namespace tn on tn.oid = tc.relnamespace
+           join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
+           where tn.nspname not in ('pg_catalog','information_schema')
+             and a.atttypid = 'uuid'::regtype
+           order by pg_relation_size(i.indexrelid) desc limit 1) as largest_uuid_idx`,
       ),
     ]);
 
@@ -241,7 +247,7 @@ export async function collectDirectCliffsReport(
       return { name: name || null, bytes: num(bStr) };
     };
     const largestRel = parseTaggedSize(relSizeRows[0]?.largest_rel);
-    const largestIdx = parseTaggedSize(relSizeRows[0]?.largest_idx);
+    const largestUuidIdx = parseTaggedSize(relSizeRows[0]?.largest_uuid_idx);
 
     // Parse wraparound
     let maxXidAge: number | null = null;
@@ -271,7 +277,7 @@ export async function collectDirectCliffsReport(
       used_pct: num(r.used_pct) ?? 0,
     }));
 
-    // Parse SLRU hit ratios
+    // Parse SLRU hit ratios (require >= 1,000 total reads so cold-start dev instances don't false-positive)
     const slruHit = (nameNeedle: string): number | null => {
       let hits = 0;
       let reads = 0;
@@ -285,6 +291,7 @@ export async function collectDirectCliffsReport(
         }
       }
       if (!found) return null;
+      if (reads < 1000) return 100;
       const total = hits + reads;
       return total > 0 ? (100 * hits) / total : 100;
     };
@@ -350,8 +357,9 @@ export async function collectDirectCliffsReport(
 
         largest_relation_bytes: largestRel.bytes,
         largest_relation_name: largestRel.name,
-        largest_index_bytes: largestIdx.bytes,
-        largest_index_name: largestIdx.name,
+        uuid_index_count: num(sch.uuid_index_count),
+        largest_uuid_index_bytes: largestUuidIdx.bytes ?? num(sch.largest_uuid_index_bytes),
+        largest_uuid_index_name: largestUuidIdx.name,
 
         top_int4_headroom: topInt4,
 

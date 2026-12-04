@@ -89,8 +89,9 @@ export interface CliffsEvaluationInput {
 
     largest_relation_bytes?: number | null;
     largest_relation_name?: string | null;
-    largest_index_bytes?: number | null;
-    largest_index_name?: string | null;
+    uuid_index_count?: number | null;
+    largest_uuid_index_bytes?: number | null;
+    largest_uuid_index_name?: string | null;
 
     top_int4_headroom?: Int4HeadroomEntry[];
 
@@ -170,7 +171,7 @@ export interface CliffsEvaluationInput {
     multixact_members_bytes?: TimeSeriesPoint[];
     total_connections_daily_max?: TimeSeriesPoint[];
     pg_wal_bytes?: TimeSeriesPoint[];
-    largest_index_bytes?: TimeSeriesPoint[];
+    largest_uuid_index_bytes?: TimeSeriesPoint[];
     temp_bytes_per_sec_daily_max?: TimeSeriesPoint[];
     disk_iops_utilization_pct_daily_max?: TimeSeriesPoint[];
     max_replay_lag_bytes_daily_max?: TimeSeriesPoint[];
@@ -1071,49 +1072,98 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   // =========================================================================
   {
     const meta = CATALOG.C4_uuidv4_ram_cliff;
-    const idxBytes = s.largest_index_bytes ?? null;
+    const uuidCount = s.uuid_index_count ?? null;
+    const idxBytes = s.largest_uuid_index_bytes ?? null;
     const ramLimit = s.host_memory_total_bytes ?? cfg.shared_buffers_bytes ?? null;
-    const util = pct(idxBytes, ramLimit);
-    const forecast =
-      ramLimit && ts.largest_index_bytes?.length
-        ? forecastTimeToLimit(ts.largest_index_bytes, {
-            limit: ramLimit,
-            aggregation: "last",
-            includeConePoints: includeCone,
-          })
-        : null;
+    const sharedBuf = cfg.shared_buffers_bytes ?? null;
 
-    items.push({
-      id: meta.id,
-      title: meta.title,
-      kind: meta.kind,
-      category: meta.category,
-      predictability_class: meta.predictability_class,
-      status: statusFromRunwayAndPct(util, forecast, 60, 90),
-      unit: meta.unit,
-      current_value: idxBytes,
-      limit_value: ramLimit,
-      utilization_pct: util,
-      summary:
-        idxBytes !== null && ramLimit !== null
-          ? `Largest index${s.largest_index_name ? ` (${s.largest_index_name})` : ""} is ${formatGiB(idxBytes)} vs ${formatGiB(ramLimit)} memory budget (${util}%).`
-          : "Largest index size or RAM/shared_buffers budget not available.",
-      forecast,
-      precursors: [],
-      evidence: {
-        largest_index_name: s.largest_index_name ?? null,
-        shared_buffers_bytes: cfg.shared_buffers_bytes ?? null,
-        host_memory_total_bytes: s.host_memory_total_bytes ?? null,
-      },
-      reclaim_simulation: null,
-      version_insight: meta.buildVersionInsight(pgMajor),
-      remediation: [
-        pgMajor >= 18
-          ? "Use PG18 native uuidv7() or bigint for high-write PKs so active B-tree leaf pages stay in RAM."
-          : "Use time-ordered UUIDv7 (app/extension) or bigint for high-write PKs; avoid random UUIDv4 on multi-GiB write-heavy tables.",
-        "Partition large UUIDv4 tables by time so only the hot partition's index must fit in RAM.",
-      ],
-    });
+    if (uuidCount === 0) {
+      items.push({
+        id: meta.id,
+        title: meta.title,
+        kind: meta.kind,
+        category: meta.category,
+        predictability_class: meta.predictability_class,
+        status: "safe",
+        unit: meta.unit,
+        current_value: 0,
+        limit_value: ramLimit,
+        utilization_pct: 0,
+        summary: "No UUID-keyed B-tree indexes found (sequential integer keys are not exposed to the UUIDv4 random-leaf eviction cliff).",
+        forecast: null,
+        precursors: [],
+        evidence: { uuid_index_count: 0 },
+        reclaim_simulation: null,
+        version_insight: meta.buildVersionInsight(pgMajor),
+        remediation: [
+          pgMajor >= 18
+            ? "If adding UUID primary keys later, use PG18 native uuidv7() to avoid random-leaf B-tree eviction cliffs."
+            : "If adding UUID primary keys later, use time-ordered UUIDv7 rather than random UUIDv4.",
+        ],
+      });
+    } else {
+      const util = pct(idxBytes, ramLimit);
+      const forecast =
+        ramLimit && ts.largest_uuid_index_bytes?.length
+          ? forecastTimeToLimit(ts.largest_uuid_index_bytes, {
+              limit: ramLimit,
+              aggregation: "last",
+              includeConePoints: includeCone,
+            })
+          : null;
+
+      const precursors: PrecursorSignal[] = [];
+      if (idxBytes !== null && sharedBuf !== null) {
+        precursors.push({
+          name: "Largest UUID index vs shared_buffers (first knee)",
+          current: formatGiB(idxBytes),
+          threshold: formatGiB(sharedBuf),
+          triggered: idxBytes >= sharedBuf,
+        });
+      }
+      if (s.client_backend_evictions_rate !== undefined && s.client_backend_evictions_rate !== null) {
+        precursors.push({
+          name: "Client backend buffer evictions/sec (pg_stat_io)",
+          current: Number(s.client_backend_evictions_rate.toFixed(1)),
+          threshold: 500,
+          triggered: s.client_backend_evictions_rate >= 500,
+        });
+      }
+
+      items.push({
+        id: meta.id,
+        title: meta.title,
+        kind: meta.kind,
+        category: meta.category,
+        predictability_class: meta.predictability_class,
+        status: statusFromRunwayAndPct(util, forecast, 60, 90),
+        unit: meta.unit,
+        current_value: idxBytes,
+        limit_value: ramLimit,
+        utilization_pct: util,
+        summary:
+          idxBytes !== null && ramLimit !== null
+            ? `Largest UUID B-tree index${s.largest_uuid_index_name ? ` (${s.largest_uuid_index_name})` : ""} is ${formatGiB(idxBytes)} vs ${formatGiB(ramLimit)} memory budget (${util}%; ${uuidCount ?? "≥1"} UUID index(es)).`
+            : "UUID index size or RAM/shared_buffers budget not available.",
+        forecast,
+        precursors,
+        evidence: {
+          uuid_index_count: uuidCount,
+          largest_uuid_index_name: s.largest_uuid_index_name ?? null,
+          shared_buffers_bytes: sharedBuf,
+          host_memory_total_bytes: s.host_memory_total_bytes ?? null,
+          client_backend_evictions_rate: s.client_backend_evictions_rate ?? null,
+        },
+        reclaim_simulation: null,
+        version_insight: meta.buildVersionInsight(pgMajor),
+        remediation: [
+          pgMajor >= 18
+            ? "Use PG18 native uuidv7() or bigint for high-write PKs so active B-tree leaf pages stay in RAM."
+            : "Use time-ordered UUIDv7 (app/extension) or bigint for high-write PKs; avoid random UUIDv4 on multi-GiB write-heavy tables.",
+          "Partition large UUIDv4 tables by time so only the hot partition's index must fit in RAM.",
+        ],
+      });
+    }
   }
 
   // =========================================================================

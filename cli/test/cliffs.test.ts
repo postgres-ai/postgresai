@@ -133,6 +133,9 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
       invalid_indexes_bytes: 80 * GIB,
       largest_relation_bytes: 14 * TIB,
       largest_relation_name: "public.events",
+      uuid_index_count: 1,
+      largest_uuid_index_bytes: 90 * GIB,
+      largest_uuid_index_name: "public.events_pkey",
       top_int4_headroom: [
         {
           schema: "public",
