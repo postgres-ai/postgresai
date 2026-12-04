@@ -177,6 +177,7 @@ export async function collectDirectCliffsReport(
       actRows,
       replRows,
       relSizeRows,
+      topOffendersRows,
     ] = await Promise.all([
       safeQuery(client, "select sum(pg_database_size(oid))::float8 as total_bytes from pg_database"),
       runEmbeddedMetric(client, "pg_database_wraparound", pgMajor),
@@ -237,6 +238,47 @@ export async function collectDirectCliffsReport(
            where tn.nspname not in ('pg_catalog','information_schema')
              and a.atttypid = 'uuid'::regtype
            order by pg_relation_size(i.indexrelid) desc limit 1) as largest_uuid_idx`,
+      ),
+      // Top named offenders for surgical inspect/remediation output
+      safeQuery(
+        client,
+        `select
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select n.nspname || '.' || c.relname as table, count(*)::int as indexes
+            from pg_index i
+            join pg_class c on c.oid = i.indrelid
+            join pg_namespace n on n.oid = c.relnamespace
+            where n.nspname not in ('pg_catalog','information_schema')
+            group by 1 order by 2 desc limit 5
+          ) t) as top_indexed_tables,
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select tn.nspname || '.' || ic.relname as index_name, tn.nspname || '.' || tc.relname as table, pg_relation_size(i.indexrelid)::int8 as bytes
+            from pg_index i
+            join pg_class ic on ic.oid = i.indexrelid
+            join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+            join pg_class tc on tc.oid = i.indrelid
+            join pg_namespace tn on tn.oid = tc.relnamespace
+            join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
+            where tn.nspname not in ('pg_catalog','information_schema')
+              and a.atttypid = 'uuid'::regtype
+            order by 3 desc limit 5
+          ) t) as top_uuid_indexes,
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select n.nspname || '.' || c.relname as table,
+                   max(a.attnum)::int as max_attnum,
+                   count(*) filter (where a.attisdropped)::int as dropped_cols
+            from pg_attribute a
+            join pg_class c on c.oid = a.attrelid and c.relkind in ('r','m')
+            join pg_namespace n on n.oid = c.relnamespace
+            where a.attnum > 0 and n.nspname not in ('pg_catalog','information_schema')
+            group by 1 order by 2 desc limit 5
+          ) t) as top_wide_tables,
+          (select coalesce(json_agg(t), '[]'::json) from (
+            select n.nspname || '.' || c.relname as table, pg_total_relation_size(c.oid)::int8 as total_bytes
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where c.relkind in ('r','m') and n.nspname not in ('pg_catalog','information_schema')
+            order by 2 desc limit 5
+          ) t) as top_largest_tables`,
       ),
     ]);
 
@@ -416,7 +458,29 @@ export async function collectDirectCliffsReport(
       },
     };
 
-    return evaluateCliffsAndWalls(evalInput);
+    const report = evaluateCliffsAndWalls(evalInput);
+
+    // Attach surgical named offender lists to item evidence
+    const off = topOffendersRows[0] ?? {};
+    for (const item of report.items) {
+      if (item.id === "C1_lockmanager_fastpath" && off.top_indexed_tables) {
+        item.evidence.top_indexed_tables = off.top_indexed_tables;
+      } else if (item.id === "C4_uuidv4_ram_cliff" && off.top_uuid_indexes) {
+        item.evidence.top_uuid_indexes = off.top_uuid_indexes;
+      } else if (item.id === "W10_schema_columns_toast" && off.top_wide_tables) {
+        item.evidence.top_wide_tables = off.top_wide_tables;
+      } else if ((item.id === "W2_table_size_32tb" || item.id === "C9_replica_apply_saturation") && off.top_largest_tables) {
+        item.evidence.top_largest_tables = off.top_largest_tables;
+      } else if (item.id === "C14_invalid_indexes_hot" && invalidIdxRows.length > 0) {
+        item.evidence.invalid_indexes = invalidIdxRows.slice(0, 10).map((r) => ({
+          schema: r.tag_schema_name ?? r.schemaname ?? "public",
+          index: r.tag_index_name ?? r.indexname ?? "",
+          drop_sql: `DROP INDEX CONCURRENTLY IF EXISTS ${String(r.tag_schema_name ?? "public")}.${String(r.tag_index_name ?? r.indexname ?? "")};`,
+        }));
+      }
+    }
+
+    return report;
   } finally {
     await client.end().catch(() => {});
   }

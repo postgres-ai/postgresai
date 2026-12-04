@@ -167,6 +167,26 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
     }
   }
 
+  // Show named offender lists when present in evidence
+  const offenderKeys = [
+    ["top_indexed_tables", "Top indexed tables"],
+    ["top_uuid_indexes", "Top UUID B-tree indexes"],
+    ["top_wide_tables", "Widest tables (max attnum / dropped cols)"],
+    ["top_largest_tables", "Largest tables"],
+    ["top_sequences", "Top 4-byte sequences / columns"],
+    ["invalid_indexes", "Invalid indexes"],
+  ] as const;
+  for (const [key, heading] of offenderKeys) {
+    const arr = item.evidence[key];
+    if (Array.isArray(arr) && arr.length > 0) {
+      lines.push("");
+      lines.push(`${heading}:`);
+      for (const entry of arr.slice(0, 5)) {
+        lines.push(`  - ${JSON.stringify(entry)}`);
+      }
+    }
+  }
+
   return lines.join("\n");
 }
 
