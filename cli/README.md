@@ -10,8 +10,9 @@ checkups, and an MCP server for humans and AI agents.
 Run `npx pgai skills` to install the bundled PostgresAI skill offline, without login.
 Global installation is the default; installed agents are auto-detected (fallback: Claude + universal).
 Use `--project` for the current directory or `--agent claude,agy,codex,cursor,universal` (`all` selects all).
+Repeat `-a` to select more agents; names are case-insensitive. An optional skill name (e.g. `skills install postgresai`) selects a bundled skill.
 Shared project paths are written once. `skills list` shows installation status; `skills remove` removes the skill.
-Use `--dry-run --json` to inspect exact paths without writing. Symlinked targets are reported and left untouched;
+Use `--dry-run --json` to inspect exact paths without writing. Links to another selected managed target inside the same scope are reported as `linked` and left untouched (including on remove). Other symlinked targets are refused;
 healthy targets continue, with a nonzero exit if any install/removal target fails. `list` shows symlinks without failing.
 Install reports `updated` when replacing an older or modified skill; remove preserves modified skills and unrelated files.
 Aliases: `add` (install), `ls` (list), `rm` / `uninstall` (remove). Bare `~/.gemini` alone does not imply Antigravity.
