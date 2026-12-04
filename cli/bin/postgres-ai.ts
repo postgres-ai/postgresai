@@ -4966,8 +4966,8 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
     // An RDS over PrivateLink (postgresai#454), said before the price: its steps start with the customer's stack.
     let privateLink = false;
     const steps = stepProgress({
-      json, tty, makeView: () => new StepView(`Deploying monitoring for ${shownName || "the Supabase project"}`,
-        privateLink ? PRIVATELINK_STEPS : monitoringSteps(provider), true),
+      json, tty, makeView: (shared) => new StepView(`Deploying monitoring for ${shownName || "the Supabase project"}`,
+        privateLink ? PRIVATELINK_STEPS : monitoringSteps(provider, shared), true),
       writeLine: (line) => console.error(line), writeEvent, onId: (id) => { createdId = id; },
     });
     shownView = () => steps.view() as StepView | undefined;
@@ -7088,6 +7088,22 @@ export async function addTarget(
     return false;
   }
 }
+
+// Shared monitoring machine (#1378): the tenant manager, a host service run by systemd.
+const tenants = mon
+  .command("tenants")
+  .description("shared monitoring machine: run the tenant manager (PostgresAI-operated hosts only)");
+
+tenants
+  .command("run")
+  .description("sync the platform's desired tenant set and run every tenant on this machine (runs until stopped)")
+  .requiredOption("--config <file>", "the shared host's config (YAML)", "/etc/pgai/shared-host.yml")
+  .option("--recover", "first start on a replacement machine: rebuild the journal from the platform and take each active tenant's store over once (only after the old machine is terminated)")
+  .action(async (opts: { config: string; recover?: boolean }) => {
+    const { loadConfig, TenantManager } = await import("../lib/tenants/manager");
+    const m = new TenantManager(loadConfig(opts.config), { recover: !!opts.recover });
+    await m.run();
+  });
 
 // Monitoring targets (databases to monitor)
 const targets = mon.command("targets").description("manage databases to monitor");

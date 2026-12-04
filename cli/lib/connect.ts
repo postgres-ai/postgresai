@@ -46,6 +46,8 @@ export interface ProgressEvent {
   auth_url?: string;
   /** Supabase without a URL: the project picked, as the step view names it. */
   project?: string;
+  /** platform-all#1378: the database runs on the shared monitoring machine (no box). */
+  shared?: boolean;
   /** event allow_ip (platform-all#987): the box's IP, reserved before the box, to allow on the database. */
   ip?: string;
   cidr?: string;
@@ -92,7 +94,7 @@ export interface ConnectResult {
    * database to allow it: ip (cidr) on host:port, held until reserved_until; last_error is
    * why the database refused the box the last time, if it did.
    */
-  step?: "allow_ip" | "privatelink_stack" | "prepare_db";
+  step?: "allow_ip" | "allow_shared" | "privatelink_stack" | "prepare_db";
   ip?: string;
   cidr?: string;
   host?: string;
@@ -119,6 +121,16 @@ export interface ConnectResult {
   /** step privatelink_stack: the link's fields to choose in the form (no AWS here); several stacks for the RDS, to pick one. */
   choose_in_form?: string[];
   stacks?: { name: string; status: string; created: string | null; vpce_service_name: string }[];
+  /**
+   * platform-all#1378: on PostgresAI's shared monitoring machine: no box, no Grafana (dashboard_url
+   * null); its dashboards in the Console (console_url), the addresses to allow, queued for a slot,
+   * a free trial. step allow_shared: --ip-first on the shared machine, nothing created.
+   */
+  shared?: boolean;
+  queued?: boolean;
+  trial?: boolean;
+  console_url?: string;
+  allowlist?: SharedAllowlist;
 }
 
 /** A project of the Supabase organization connected to the org (v1.cloud_monitoring_supabase_projects). */
@@ -159,6 +171,25 @@ export interface Quote {
   billing_url?: string;
   /** A database the org already monitors in this cluster: this one is included (billed: false). */
   same_cluster?: string;
+  /**
+   * platform-all#1378: where the cluster runs. shared: PostgresAI's shared monitoring machine
+   * (trial and Starter), queued: there once a slot frees, dedicated: a box of its own. Absent
+   * on platforms before it (dedicated).
+   */
+  placement?: "shared" | "queued" | "dedicated";
+  /** On the shared machine: a free trial (no card, not billed now). */
+  trial?: boolean;
+  trial_days?: number;
+  /** platform-all#1378: available, used, paused (free trials switched off) or paid. */
+  trial_state?: string;
+  /** The shared machine's addresses, to allow on the database. */
+  allowlist?: SharedAllowlist;
+}
+
+/** The shared monitoring machine's addresses (platform-all#1378). */
+export interface SharedAllowlist {
+  ipv4: string[];
+  ipv6: string[];
 }
 
 /** A row of v1.cloud_monitoring_list. */
@@ -196,6 +227,14 @@ export interface Database {
   last_error?: string | null;
   /** Why PostgresAI could not reach the database before the IP was reserved. */
   precheck_error?: string | null;
+  /** platform-all#1378: on PostgresAI's shared monitoring machine (no box): its Console dashboards, why it can't collect, its trial's end. */
+  shared?: boolean;
+  console_url?: string | null;
+  /** The shared machine's addresses (set on the row this run created). */
+  allowlist?: SharedAllowlist;
+  degraded?: boolean | null;
+  degraded_cause?: string | null;
+  trial_ends_at?: string | null;
   /** A box over AWS PrivateLink (null: another box). Absent from platforms before platform-all#1058, where it is read per box. */
   privatelink?: Pick<RdsStatus, "rds_endpoint" | "region" | "vpce_service_name" | "verified_status"> | null;
 }
@@ -219,7 +258,9 @@ export interface ConnectDeps {
   list(): Promise<Database[]>;
   /** A row with its console links, for the result shown: Database health, and Grafana through the PostgresAI sign-in. */
   links?(row: Database): Promise<Database>;
-  create(body: Record<string, string | boolean | number>): Promise<{ id: string; name: string; status: string; error?: string }>;
+  create(body: Record<string, string | boolean | number>): Promise<{ id: string; name: string; status: string; error?: string
+    /** platform-all#1378: on the shared machine (no box). */
+    shared?: boolean; queued?: boolean; trial?: boolean; console_url?: string; allowlist?: SharedAllowlist }>;
   /** `check`: only whether the URL can work, nothing changed ({ checked: true } or what to do first). */
   prepare(url: string, provider: Provider, opts?: { resetPassword?: boolean; check?: boolean; storedPassword?: boolean; others?: string[]; otherRefs?: string[]; monitoringUser?: string; warn?: Warn }): Promise<Prepared>;
   /** Drops the role a `generated` prepare created; false when it could not. */
@@ -633,7 +674,17 @@ function chargeFailed(error: string, rerun: string, billingUrl?: string, couponF
 
 /** A platform row as a result with its next action; `fresh` (provisioned just now) adds the first-checkup ETA. */
 export function connectStatus(row: Database, provider = row.provider as Provider, fresh = false): ConnectResult {
-  const base = { provider, name: row.name, id: row.id, ...(row.health_url ? { health_url: row.health_url } : {}), dashboard_url: row.dashboard_url, host_metrics: row.host_metrics };
+  const base = { provider, name: row.name, id: row.id, ...(row.health_url ? { health_url: row.health_url } : {}), dashboard_url: row.dashboard_url, host_metrics: row.host_metrics,
+    ...(row.shared ? { shared: true, queued: false, ...(row.allowlist ? { allowlist: row.allowlist } : {}),
+      ...(row.console_url ? { console_url: row.console_url } : {}) } : {}) };
+  // platform-all#1378: waiting for a slot on the shared machine is progress, not a failure; it returns at once.
+  if (row.shared && row.status === "queued") {
+    return { ...base, status: "in_progress", queued: true, next: `pgai mon instances watch ${row.id}` };
+  }
+  // Collecting fails (the database refuses the shared machine, a stale password): the user's to fix.
+  if (row.shared && row.degraded && stateOf(row.status) === "ready") {
+    return { ...base, status: "action_required", next: `PostgresAI can't collect from ${row.name}: ${row.degraded_cause ?? "check the connection"}` };
+  }
   const status = stateOf(row.status);
   // Removed because its first charge failed: the user's to fix, whichever command reads it (deploy, watch, list).
   if (row.billing_error && (status === "deleting" || status === "deleted")) {
@@ -677,15 +728,18 @@ const ESCAPES = /(?:\x1b\[|\x9b)[0-?]*[ -\/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c
 /** Text from the platform, for a terminal: escape sequences dropped, other control characters a space; line breaks kept. */
 export const terminalText = (text: string): string => text.replace(ESCAPES, "").split("\n").map(stripControlsToSpace).join("\n");
 
-export function stepProgress(o: { json: boolean; tty: boolean; makeView: () => StepViewLike; writeLine: (s: string) => void;
+export function stepProgress(o: { json: boolean; tty: boolean; makeView: (shared: boolean) => StepViewLike; writeLine: (s: string) => void;
   writeEvent: (e: ProgressEvent) => void; onId?: (id: string) => void }) {
   let view: StepViewLike | undefined;
+  // platform-all#1378: on the shared machine there is no box: its own step names and notes.
+  let shared = false;
   let priced = false;
   // platform-all#987: the database's last refusal of the box's IP, shown once each time it changes.
   let refused = "";
   const progress = (e: ProgressEvent): void => {
     // The reserved IP's event names no box yet: only a box request makes Ctrl-C detach.
     if (e.id && e.event !== "allow_ip") o.onId?.(e.id);
+    if (e.shared) shared = true;
     if (o.json) return o.writeEvent(e);
     e = { ...e, message: terminalText(e.message), ...(e.state ? { state: terminalText(e.state) } : {}),
       ...(e.ip ? { ip: terminalText(e.ip) } : {}), ...(e.error ? { error: terminalText(e.error) } : {}) };
@@ -696,7 +750,7 @@ export function stepProgress(o: { json: boolean; tty: boolean; makeView: () => S
     }
     if (!view && !priced) return o.writeLine(e.message);
     if (!view) {
-      view = o.makeView();
+      view = o.makeView(shared);
       view.start();
     }
     view.advance(e.event);
@@ -705,7 +759,7 @@ export function stepProgress(o: { json: boolean; tty: boolean; makeView: () => S
     if (/^(Note|Warning):/.test(e.message) || kept) view.log(e.message);
     if (e.event === "privatelink" && !kept && !/^(Note|Warning):/.test(e.message)) view.setNote(e.message);
     if (e.event === "box" && e.state) {
-      view.setNote(e.state === "waiting_for_access" && e.ip ? `box: waiting for database access from ${e.ip}` : `box: ${boxWords(e.state)}`);
+      view.setNote(e.state === "waiting_for_access" && e.ip ? `box: waiting for database access from ${e.ip}` : `${shared ? "monitoring" : "box"}: ${boxWords(e.state)}`);
       if (e.state === "waiting_for_access" && e.ip && e.error && e.error !== refused) {
         refused = e.error;
         view.log(`The database refused ${e.ip}: ${e.error}. The box keeps trying: allow ${e.ip}/32 on the database.`);
@@ -743,6 +797,8 @@ function personLines(r: ConnectResult): string[] {
         `Monitoring for ${who} is ready.`,
         ...(r.health_url ? [`  Database health: ${r.health_url}`] : []),
         ...(r.dashboard_url ? [`  Grafana:         ${r.dashboard_url}`] : []),
+        ...(r.console_url ? [`  Dashboards:      ${r.console_url}`] : []),
+        ...(r.shared ? ["  Runs on:         PostgresAI's shared monitoring machine"] : []),
         ...(r.price ? [`  Price:           ${r.price}`] : []),
         ...(r.cloud ? [`  Runs on:         ${cloudWord(r.cloud)}, ${r.location}`] : []),
         ...(r.egress_ip ? [`  Connects from:   ${r.egress_ip}`] : []),
@@ -751,11 +807,16 @@ function personLines(r: ConnectResult): string[] {
         ...(extra && (r.health_url || r.dashboard_url) ? [`Note: ${extra}`] : []),
       ];
     case "in_progress":
+      if (r.queued) {
+        return [`${who} is in line for PostgresAI's shared monitoring machine: it starts as soon as a slot frees, and nothing is billed until then. Follow it: ${r.next}`];
+      }
       return [`Monitoring for ${who} is still being set up. Follow it: ${r.next}`];
     case "deleting":
     case "deleted":
       return [`Deleting the monitoring of ${who}.${billing ? ` Billing: ${billing}.` : ""}${r.next && r.next !== "none" ? ` ${r.next}` : ""}`];
     default:
+      // platform-all#1378: --ip-first on the shared machine: its fixed addresses, nothing created.
+      if (r.step === "allow_shared") return [...sharedAddressLines(r.allowlist), r.next];
       // platform-all#987: the IP to allow, then how to go on.
       if (r.step === "allow_ip") {
         // After [s]top at the prompt (which showed the IP and why): only how to go on.
@@ -775,6 +836,12 @@ function personLines(r: ConnectResult): string[] {
       // Not deployed for want of --yes: where else it can run, a line per cloud (JSON has them in `choices`).
       return r.choices ? [r.next, ...Object.entries(r.choices).map(([cloud, codes]) => `  --cloud ${cloud} --location ${codes.join("|")}`)] : [r.next];
   }
+}
+
+/** The shared machine's addresses, a line each (platform-all#1378). */
+export function sharedAddressLines(a: SharedAllowlist | undefined): string[] {
+  if (!a || (!a.ipv4.length && !a.ipv6.length)) return [];
+  return ["Allow these addresses if the database only accepts listed ones:", ...a.ipv4.map((ip) => `  IPv4 ${ip}`), ...a.ipv6.map((ip) => `  IPv6 ${ip}`)];
 }
 
 /** A progress event as a person reads it: the time since the start ends its first line (before a colon). */
@@ -815,7 +882,9 @@ async function billingFor(q: Quote, name: string, opts: ConnectOptions, deps: Co
       : { code: opts.coupon, valid: false, error: q.promo?.error ?? "not valid" };
   }
   const billingUrl = q.billing_url ?? deps.billingUrl(q.org_alias);
-  const billingPage = { ...billing, requires_payment_method: true, next: noCardNext(billingUrl) };
+  // platform-all#1378: say why no trial is offered when trials are switched off (found by story C16)
+  const billingPage = { ...billing, requires_payment_method: true,
+    next: q.trial_state === "paused" ? `New free trials are paused right now. ${noCardNext(billingUrl)}` : noCardNext(billingUrl) };
   const stop = (next: string) => ({ billing, billingPage, billingUrl, accepted: false, stop: { ...billing, next } });
   if (billing.coupon && !billing.coupon.valid) {
     return stop(`Promo code ${opts.coupon}: ${billing.coupon.error}. Nothing was changed: re-run with a valid code, or without ${opts.agent ? "coupon" : "--coupon"}`);
@@ -961,6 +1030,8 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   let accepted = false;
   let billingUrl: string | undefined;
   let place: Place | undefined;
+  // platform-all#1378: the quote that put this cluster on the shared machine.
+  let sharedQuote: Quote | undefined;
   // Drops the role this run created with a generated password, once its box is gone.
   let undoRole: (() => Promise<unknown>) | undefined;
   // The key is checked first, on a re-run too: a rejected key or a stopped service changes nothing.
@@ -1068,11 +1139,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         }
         return { status: "action_required", provider, name, ...refusal };
       }
-      // Where the box runs, before the price and before the role is created: a
-      // cloud or location the platform refuses changes nothing (platform-all#972).
+      // What the cluster costs, and (platform-all#1378) where it runs: a trial or Starter
+      // cluster goes to PostgresAI's shared monitoring machine, with no box to place.
       const where = { db_host: new URL(url).hostname };
-      const placed = await placeBox(deps, opts, where, progress);
-      place = placed?.place;
       let quote: Quote;
       try {
         quote = await deps.quote(opts.coupon, clusterOf(url));
@@ -1081,13 +1150,55 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         if (err instanceof HttpStatusError && err.status === 403) return { status: "action_required", provider, name, next: notAdminNext };
         throw err;
       }
-      const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)),
-        placed && ((price) => decide(placed, name, price, opts, deps, where, progress)));
-      // Where the box would run goes with every result from here on.
-      if (b.stop) return { status: "action_required", provider, name, ...place, ...b.stop };
-      if (b.placed) place = b.placed.place;
+      if (quote.placement === "shared" || quote.placement === "queued") {
+        sharedQuote = quote;
+        const flag = (f: string) => (opts.agent ? f : `--${f}`);
+        progress("preparing", quote.placement === "queued"
+          ? "Runs on PostgresAI's shared monitoring machine, which is full right now: it starts as soon as a slot frees"
+          : "Runs on PostgresAI's shared monitoring machine (no box of its own)", { shared: true });
+        // The addresses to allow, before anything is created (the Console shows them on its form too).
+        const addresses = sharedAddressLines(quote.allowlist);
+        if (addresses.length && !opts.ipFirst) progress("preparing", addresses.join("\n"), { shared: true });
+        if (opts.cloud?.trim() || opts.location?.trim()) {
+          progress("preparing", `${[opts.cloud?.trim() && flag("cloud"), opts.location?.trim() && flag("location")].filter(Boolean).join(" and ")} ignored: Starter and trial databases run on the shared monitoring machine`);
+        }
+        // The shared machine connects over the internet: a URL without TLS is refused here, before the
+        // database is prepared, rather than by the platform after it (found by story L6).
+        const weak = /[?&]sslmode=(disable|allow|prefer)(&|$)/i.exec(url)?.[1]?.toLowerCase();
+        if (weak) {
+          return { status: "failed", provider, name, shared: true,
+            next: `sslmode=${weak} is not allowed: PostgresAI connects to your database over the internet, so TLS is required. Use sslmode=require (or verify-full), or leave sslmode out` };
+        }
+        // Its addresses are fixed: --ip-first shows them and creates nothing (exit 3).
+        if (opts.ipFirst) {
+          return { status: "action_required", provider, name, step: "allow_shared", shared: true, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
+            next: `Nothing was created. Allow these addresses on the database, then re-run ${opts.agent ? "deploy_monitoring without ip_first" : "pgai mon deploy without --ip-first"}` };
+        }
+        if (quote.trial) {
+          const days = quote.trial_days ?? 14;
+          progress("billing", `Free for ${days} days on the Starter plan, no card needed`);
+          if (!opts.yes && !(await deps.confirm(`Start the free ${days}-day trial for ${terminalText(name)}? (y/N): `))) {
+            return { status: "action_required", provider, name, shared: true, trial: true, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
+              next: opts.agent ? "Call deploy_monitoring again with yes: true to start the free trial. Nothing was created" : "Re-run with --yes to start the free trial. Nothing was created" };
+          }
+        } else {
+          const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)));
+          if (b.stop) return { status: "action_required", provider, name, shared: true, ...b.stop };
+          ({ billing, billingPage, billingUrl, accepted } = b);
+        }
+      } else {
+        // Where the box runs, before the role is created: a cloud or location the platform
+        // refuses changes nothing (platform-all#972).
+        const placed = await placeBox(deps, opts, where, progress);
+        place = placed?.place;
+        const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)),
+          placed && ((price) => decide(placed, name, price, opts, deps, where, progress)));
+        // Where the box would run goes with every result from here on.
+        if (b.stop) return { status: "action_required", provider, name, ...place, ...b.stop };
+        if (b.placed) place = b.placed.place;
+        ({ billing, billingPage, billingUrl, accepted } = b);
+      }
       if (deps.aborted?.()) throw new CancelledError();
-      ({ billing, billingPage, billingUrl, accepted } = b);
       // ClickHouse's vCPUs come from ClickHouse Cloud; elsewhere only the user knows them.
       if (vcpus === undefined && provider !== "clickhouse") {
         vcpus = !opts.yes && !opts.agent && deps.askVcpus ? await deps.askVcpus(VCPUS_QUESTION) : undefined;
@@ -1176,7 +1287,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         // pgai mon deploy --name (postgresai#412); where the box runs, as the platform answered above.
         ...(opts.name ? { project_name: opts.name } : {}),
         ...(place ? { cloud: place.cloud, server_location: place.location }
-          : opts.location ? { server_location: opts.location } : {}),
+          : opts.location && !sharedQuote ? { server_location: opts.location } : {}),
         // The database server's vCPUs: without them AAS is never collected.
         ...(vcpus ? { vcpus } : {}),
       });
@@ -1280,7 +1391,14 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       // that did not see it would reset the password its URL carries.
       if (lockId && !unanswered) await deps.resetUnlock(lockId).catch(() => {});
     }
-    row = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: !!ch };
+    // platform-all#1378: queued for the shared machine returns now (nothing runs or bills yet).
+    if (created.shared && created.queued) {
+      return { status: "in_progress", provider, name, id: created.id, shared: true, queued: true, ...billing,
+        ...(created.allowlist ? { allowlist: created.allowlist } : {}), ...(created.console_url ? { console_url: created.console_url } : {}),
+        next: `pgai mon instances watch ${created.id}` };
+    }
+    row = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: !!ch,
+      ...(created.shared ? { shared: true, console_url: created.console_url ?? null, ...(created.allowlist ? { allowlist: created.allowlist } : {}) } : {}) };
     // Ctrl-C while the box was requested: it exists now, so the run detaches (it keeps going on PostgresAI).
     if (deps.aborted?.()) return { ...connectStatus(row, provider, true), ...billing };
     const made = prepared;
@@ -2478,11 +2596,13 @@ async function follow(row: Database, f: Followed, opts: ConnectOptions, deps: Co
       return { ...allowIpResult(row, provider, name, opts, url(row)), ...billing };
     }
     const result = connectStatus(row, provider, fresh);
+    // platform-all#1378: a queued shared database returns at once on a re-run too (REV !626)
+    if (result.queued) return { ...result, ...billing, next: result.next + note };
     const state = boxState(row);
     if (state !== shown && (shown !== undefined || result.status === "in_progress")) {
       progress("box", state === "waiting_for_access" && row.egress_ip
         ? `Monitoring box: waiting for database access from ${row.egress_ip}${row.last_error ? ` (${row.last_error})` : ""}`
-        : `Monitoring box: ${boxWords(state)}`,
+        : `${row.shared ? "Monitoring" : "Monitoring box"}: ${boxWords(state)}`,
         { state, id: row.id, ...(state === "waiting_for_access" && row.egress_ip ? { ip: row.egress_ip, ...(row.last_error ? { error: row.last_error } : {}) } : {}) });
     }
     shown = state;
@@ -2509,7 +2629,8 @@ async function follow(row: Database, f: Followed, opts: ConnectOptions, deps: Co
       if (undoRole) await undoRole();
       return { status: "failed", provider, name, id: row.id, ...billing, next: "The monitoring box was removed before it became active: see pgai mon instances list, then re-run pgai mon deploy" };
     }
-    row = now ?? row;
+    // The created row's shared-machine addresses are not in the list rows (platform-all#1378).
+    row = now ? (row.allowlist && !now.allowlist ? { ...now, allowlist: row.allowlist } : now) : row;
   }
 }
 
