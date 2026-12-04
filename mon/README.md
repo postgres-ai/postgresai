@@ -1,5 +1,7 @@
 # pgai-mon
 
+Supported database versions: **PostgreSQL 14–19**.
+
 PostgresAI monitoring collector, Parquet store and SQL endpoint in one Rust binary with
 embedded DuckDB.
 
@@ -504,3 +506,19 @@ python3 grafana/test_compile.py       # offline dashboard checks
 The tests need no network, and no PostgreSQL except `tests/collector_pg.rs`, which runs only
 when `PGAI_TEST_PG_URL` names a throwaway server and prints a skip message otherwise. The
 others build their stores in temp dirs (and in-memory object stores). `kill9.rs` and `rowcache.rs` run the built binary.
+
+### PostgreSQL 19 compatibility gate
+
+The `mon:pg19:metrics` CI job runs `quality/scripts/pg19-metrics.py` against a
+disposable `postgres:19` service. It runs real `prepare-db`, every selected metric
+as both superuser and `postgres_ai_mon`, the `pg_stat_statements` 1.10 → 1.12 → 1.13 upgrade, and the
+`pgai-mon` binary from `mon:build`. It also checks CLI express reports, reporter
+reads, numeric storage, row bounds and top-N aggregate tails. It starts a streaming
+standby inside the CI service to test native recovery and synchronized logical
+slots as both roles. Results are retained
+in the job's `pg19-evidence/` artifacts. Retry the job to reproduce it.
+
+The script creates roles, databases, extensions, tables, subscriptions and replication
+slots, and runs `pg_basebackup`/`pg_ctl` on the database host to start/stop a standby;
+never point `PGAI_TEST_PG_URL` at a production or shared database. It refuses to
+run unless `CI=true` or `--allow-destructive` is supplied explicitly.

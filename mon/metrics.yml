@@ -395,6 +395,21 @@ metrics:
           greatest(age(xmin), age(catalog_xmin))::int8 as xmin_age_tx
         from
           pg_replication_slots
+      19: |
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          current_database() as tag_datname,
+          r.slot_name::text as tag_slot_name,
+          coalesce(plugin, 'physical')::text as tag_plugin,
+          active,
+          case when active then 0 else 1 end as non_active_int,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::int8 as restart_lsn_lag_b,
+          greatest(age(xmin), age(catalog_xmin))::int8 as xmin_age_tx,
+          s.mem_exceeded_count, s.slotsync_skip_count,
+          extract(epoch from s.slotsync_last_skip)::float8 as slotsync_last_skip,
+          extract(epoch from s.stats_reset)::float8 as stats_reset
+        from
+          pg_replication_slots r left join pg_stat_replication_slots s using (slot_name)
     node_status: primary
     gauges:
       - '*'
@@ -910,6 +925,29 @@ metrics:
               (select min_recovery_end_timeline::int from pg_control_recovery())
             end as timeline
         from pg_control_system()
+      19: |
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          current_database() as tag_datname,
+          case
+            when pg_is_in_recovery() = false then
+              pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8
+            else
+              pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')::int8
+            end as xlog_location_b,
+          case when pg_is_in_recovery() then 1 else 0 end as in_recovery_int,
+          extract(epoch from (now() - pg_postmaster_start_time()))::int8 as postmaster_uptime_s,
+          system_identifier::text as tag_sys_id,
+          case
+            when pg_is_in_recovery() = false then
+              ('x'||substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int
+            else
+              (select min_recovery_end_timeline::int from pg_control_recovery())
+            end as timeline,
+          w.wal_records, w.wal_fpi, w.wal_bytes::float8 as wal_bytes,
+          w.wal_fpi_bytes::float8 as wal_fpi_bytes,
+          w.wal_buffers_full, extract(epoch from w.stats_reset)::float8 as stats_reset
+        from pg_control_system() cross join pg_stat_wal w
     gauges:
       - '*'
     is_instance_level: true
@@ -1960,8 +1998,149 @@ metrics:
           temp_bytes_written::int8 as temp_bytes_written
           from ranked_statements
           where rn <= 100
+      18: |
+        -- Extension upgrades are independent of server upgrades. Missing fields stay NULL.
+        with aggregated_statements as ( /* pgwatch_generated */
+          select
+            pg_database.datname,
+            s.queryid,
+            sum(s.plans) as plans_total,
+            sum(s.calls) as calls,
+            sum((j.optional_columns ->> 'wal_buffers_full')::int8) as wal_buffers_full,
+            sum((j.optional_columns ->> 'parallel_workers_to_launch')::int8) as parallel_workers_to_launch,
+            sum((j.optional_columns ->> 'parallel_workers_launched')::int8) as parallel_workers_launched,
+            sum(s.total_exec_time) as exec_time_total,
+            sum(s.total_plan_time) as plan_time_total,
+            sum(s.rows) as rows,
+            sum(current_setting('block_size')::int * s.shared_blks_hit) as shared_bytes_hit_total,
+            sum(current_setting('block_size')::int * s.shared_blks_read) as shared_bytes_read_total,
+            sum(current_setting('block_size')::int * s.shared_blks_dirtied) as shared_bytes_dirtied_total,
+            sum(current_setting('block_size')::int * s.shared_blks_written) as shared_bytes_written_total,
+            sum(coalesce(j.optional_columns ->> 'shared_blk_read_time', j.optional_columns ->> 'blk_read_time')::float8) as block_read_total,
+            sum(coalesce(j.optional_columns ->> 'shared_blk_write_time', j.optional_columns ->> 'blk_write_time')::float8) as block_write_total,
+            sum(s.wal_records) as wal_records,
+            sum(s.wal_fpi) as wal_fpi,
+            sum(s.wal_bytes) as wal_bytes,
+            sum(current_setting('block_size')::int * s.temp_blks_read) as temp_bytes_read,
+            sum(current_setting('block_size')::int * s.temp_blks_written) as temp_bytes_written
+            from pg_stat_statements(false) s
+            -- Stream one JSON conversion per row: OFFSET 0 prevents inlining
+            -- without buffering every statement in a materialized CTE.
+            cross join lateral (select to_jsonb(s) as optional_columns offset 0) j
+            join pg_database on pg_database.oid = s.dbid
+            where not pg_database.datistemplate
+            group by pg_database.datname, s.queryid
+        ),
+        ranked_statements as (
+          select
+            aggregated_statements.*,
+            row_number() over (
+              partition by datname order by exec_time_total desc, queryid
+            ) as rn
+          from aggregated_statements
+          where calls >= 3 and exec_time_total >= 1000
+        )
+        select
+          datname as tag_datname,
+          queryid as tag_queryid,
+          calls::int8 as calls,
+          wal_buffers_full::int8 as wal_buffers_full,
+          parallel_workers_to_launch::int8 as parallel_workers_to_launch,
+          parallel_workers_launched::int8 as parallel_workers_launched,
+          plans_total::int8 as plans_total,
+          exec_time_total::int8 as exec_time_total,
+          plan_time_total::int8 as plan_time_total,
+          rows::int8 as rows,
+          shared_bytes_hit_total::int8 as shared_bytes_hit_total,
+          shared_bytes_read_total::int8 as shared_bytes_read_total,
+          shared_bytes_dirtied_total::int8 as shared_bytes_dirtied_total,
+          shared_bytes_written_total::int8 as shared_bytes_written_total,
+          block_read_total::int8 as block_read_total,
+          block_write_total::int8 as block_write_total,
+          wal_records::int8 as wal_records,
+          wal_fpi::int8 as wal_fpi,
+          wal_bytes::int8 as wal_bytes,
+          temp_bytes_read::int8 as temp_bytes_read,
+          temp_bytes_written::int8 as temp_bytes_written
+          from ranked_statements
+          where rn <= 100
+      19: |
+        -- Extension upgrades are independent of server upgrades. Missing fields stay NULL.
+        with aggregated_statements as ( /* pgwatch_generated */
+          select
+            pg_database.datname,
+            s.queryid,
+            sum(s.plans) as plans_total,
+            sum(s.calls) as calls,
+            sum((j.optional_columns ->> 'wal_buffers_full')::int8) as wal_buffers_full,
+            sum((j.optional_columns ->> 'parallel_workers_to_launch')::int8) as parallel_workers_to_launch,
+            sum((j.optional_columns ->> 'parallel_workers_launched')::int8) as parallel_workers_launched,
+            sum((j.optional_columns ->> 'generic_plan_calls')::int8) as generic_plan_calls,
+            sum((j.optional_columns ->> 'custom_plan_calls')::int8) as custom_plan_calls,
+            sum(s.total_exec_time) as exec_time_total,
+            sum(s.total_plan_time) as plan_time_total,
+            sum(s.rows) as rows,
+            sum(current_setting('block_size')::int * s.shared_blks_hit) as shared_bytes_hit_total,
+            sum(current_setting('block_size')::int * s.shared_blks_read) as shared_bytes_read_total,
+            sum(current_setting('block_size')::int * s.shared_blks_dirtied) as shared_bytes_dirtied_total,
+            sum(current_setting('block_size')::int * s.shared_blks_written) as shared_bytes_written_total,
+            sum(coalesce(j.optional_columns ->> 'shared_blk_read_time', j.optional_columns ->> 'blk_read_time')::float8) as block_read_total,
+            sum(coalesce(j.optional_columns ->> 'shared_blk_write_time', j.optional_columns ->> 'blk_write_time')::float8) as block_write_total,
+            sum(s.wal_records) as wal_records,
+            sum(s.wal_fpi) as wal_fpi,
+            sum(s.wal_bytes) as wal_bytes,
+            sum(current_setting('block_size')::int * s.temp_blks_read) as temp_bytes_read,
+            sum(current_setting('block_size')::int * s.temp_blks_written) as temp_bytes_written
+            from pg_stat_statements(false) s
+            -- Stream one JSON conversion per row: OFFSET 0 prevents inlining
+            -- without buffering every statement in a materialized CTE.
+            cross join lateral (select to_jsonb(s) as optional_columns offset 0) j
+            join pg_database on pg_database.oid = s.dbid
+            where not pg_database.datistemplate
+            group by pg_database.datname, s.queryid
+        ),
+        ranked_statements as (
+          select
+            aggregated_statements.*,
+            row_number() over (
+              partition by datname order by exec_time_total desc, queryid
+            ) as rn
+          from aggregated_statements
+          where calls >= 3 and exec_time_total >= 1000
+        )
+        select
+          datname as tag_datname,
+          queryid as tag_queryid,
+          calls::int8 as calls,
+          wal_buffers_full::int8 as wal_buffers_full,
+          parallel_workers_to_launch::int8 as parallel_workers_to_launch,
+          parallel_workers_launched::int8 as parallel_workers_launched,
+          generic_plan_calls::int8 as generic_plan_calls,
+          custom_plan_calls::int8 as custom_plan_calls,
+          plans_total::int8 as plans_total,
+          exec_time_total::int8 as exec_time_total,
+          plan_time_total::int8 as plan_time_total,
+          rows::int8 as rows,
+          shared_bytes_hit_total::int8 as shared_bytes_hit_total,
+          shared_bytes_read_total::int8 as shared_bytes_read_total,
+          shared_bytes_dirtied_total::int8 as shared_bytes_dirtied_total,
+          shared_bytes_written_total::int8 as shared_bytes_written_total,
+          block_read_total::int8 as block_read_total,
+          block_write_total::int8 as block_write_total,
+          wal_records::int8 as wal_records,
+          wal_fpi::int8 as wal_fpi,
+          wal_bytes::int8 as wal_bytes,
+          temp_bytes_read::int8 as temp_bytes_read,
+          temp_bytes_written::int8 as temp_bytes_written
+          from ranked_statements
+          where rn <= 100
     gauges:
       - calls
+      - wal_buffers_full
+      - parallel_workers_to_launch
+      - parallel_workers_launched
+      - generic_plan_calls
+      - custom_plan_calls
       - plans_total
       - exec_time_total
       - plan_time_total
@@ -2101,7 +2280,49 @@ metrics:
         where rownum > 100
         group by ()
         having count(*) > 0
+      19: |
+        -- The aggregate tail has no single reset time; keep it NULL.
+        with ranked as (
+          select
+            row_number() over (
+              order by idx_scan desc nulls last,
+                       schemaname, relname, indexrelname
+            ) as rownum,
+            schemaname,
+            relname,
+            indexrelname,
+            idx_scan,
+            idx_tup_read,
+            idx_tup_fetch, stats_reset
+          from pg_stat_all_indexes
+        )
+        select /* pgwatch_generated */
+          current_database() as tag_datname,
+          schemaname as tag_schemaname,
+          relname as tag_relname,
+          indexrelname as tag_indexrelname,
+          idx_scan,
+          idx_tup_read,
+          idx_tup_fetch,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from ranked
+        where rownum <= 100
+        union all
+        select
+          current_database() as tag_datname,
+          '$other$'::text as tag_schemaname,
+          '$other$'::text as tag_relname,
+          '$other$'::text as tag_indexrelname,
+          coalesce(sum(idx_scan), 0)::int8 as idx_scan,
+          coalesce(sum(idx_tup_read), 0)::int8 as idx_tup_read,
+          coalesce(sum(idx_tup_fetch), 0)::int8 as idx_tup_fetch,
+          null::float8 as stats_reset
+        from ranked
+        where rownum > 100
+        group by ()
+        having count(*) > 0
     gauges:
+      - stats_reset
       - idx_scan
       - idx_tup_read
       - idx_tup_fetch
@@ -2203,7 +2424,85 @@ metrics:
         where rownum > 100
         group by ()
         having count(*) > 0
+      19: |
+        -- The aggregate tail has no single reset time; keep it NULL.
+        with ranked as (
+          select
+            row_number() over (
+              order by coalesce(c.relpages, 0) desc nulls last,
+                       s.schemaname, s.relname
+            ) as rownum,
+            s.schemaname,
+            s.relname,
+            s.seq_scan,
+            s.seq_tup_read,
+            s.idx_scan,
+            s.idx_tup_fetch,
+            s.n_tup_ins,
+            s.n_tup_upd,
+            s.n_tup_del,
+            s.n_tup_hot_upd,
+            s.n_live_tup,
+            s.n_dead_tup,
+            s.last_vacuum,
+            s.last_autovacuum,
+            s.last_analyze,
+            s.last_autoanalyze,
+            s.vacuum_count,
+            s.autovacuum_count,
+            s.analyze_count,
+            s.autoanalyze_count, s.stats_reset
+          from pg_stat_all_tables s
+          left join pg_class c on c.oid = s.relid
+        )
+        select /* pgwatch_generated */
+          current_database() as tag_datname,
+          schemaname as tag_schemaname,
+          relname as tag_relname,
+          seq_scan,
+          seq_tup_read,
+          idx_scan,
+          idx_tup_fetch,
+          n_tup_ins,
+          n_tup_upd,
+          n_tup_del,
+          n_tup_hot_upd,
+          n_live_tup,
+          n_dead_tup,
+          -- Prometheus gauges must be numeric. Export timestamps as epoch seconds.
+          extract(epoch from greatest(last_autovacuum, last_vacuum, '1970-01-01Z'))::int8 as last_vacuum,
+          extract(epoch from greatest(last_autoanalyze, last_analyze, '1970-01-01Z'))::int8 as last_analyze,
+          (vacuum_count + autovacuum_count) as vacuum_count,
+          (analyze_count + autoanalyze_count) as analyze_count,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from ranked
+        where rownum <= 100
+        union all
+        select
+          current_database() as tag_datname,
+          '$other$'::text as tag_schemaname,
+          '$other$'::text as tag_relname,
+          coalesce(sum(seq_scan), 0)::int8 as seq_scan,
+          coalesce(sum(seq_tup_read), 0)::int8 as seq_tup_read,
+          coalesce(sum(idx_scan), 0)::int8 as idx_scan,
+          coalesce(sum(idx_tup_fetch), 0)::int8 as idx_tup_fetch,
+          coalesce(sum(n_tup_ins), 0)::int8 as n_tup_ins,
+          coalesce(sum(n_tup_upd), 0)::int8 as n_tup_upd,
+          coalesce(sum(n_tup_del), 0)::int8 as n_tup_del,
+          coalesce(sum(n_tup_hot_upd), 0)::int8 as n_tup_hot_upd,
+          coalesce(sum(n_live_tup), 0)::int8 as n_live_tup,
+          coalesce(sum(n_dead_tup), 0)::int8 as n_dead_tup,
+          extract(epoch from greatest(max(last_autovacuum), max(last_vacuum), '1970-01-01Z'))::int8 as last_vacuum,
+          extract(epoch from greatest(max(last_autoanalyze), max(last_analyze), '1970-01-01Z'))::int8 as last_analyze,
+          coalesce(sum(vacuum_count + autovacuum_count), 0)::int8 as vacuum_count,
+          coalesce(sum(analyze_count + autoanalyze_count), 0)::int8 as analyze_count,
+          null::float8 as stats_reset
+        from ranked
+        where rownum > 100
+        group by ()
+        having count(*) > 0
     gauges:
+      - stats_reset
       - seq_scan
       - seq_tup_read
       - idx_scan
@@ -4293,6 +4592,55 @@ metrics:
           join pg_class C on (C.oid = S.relid)
           join pg_namespace N on (N.oid = C.relnamespace)
         where D.datname = current_database()
+      19: |
+        select /* pgwatch_generated */
+          current_database() as tag_datname,
+          n.nspname as tag_schema_name,
+          c.relname as tag_table_name,
+          n.nspname || '.' || c.relname as tag_relname,
+          s.relid as tag_relid,
+          case when A.query ~ '^autovacuum.*(to prevent wraparound)' then
+            'aggressive_autovacuum'
+          when A.query ~ '^autovacuum' then
+            'autovacuum'
+          when A.query ~* '^vacuum' then
+            'manual_vacuum'
+          else
+            'unknown'
+          end as tag_vacuum_mode,
+          extract(epoch from A.query_start)::float8 as query_start,
+          S.delay_time, S.mode as tag_mode, S.started_by as tag_started_by,
+          case when S.phase ~ 'initial' then
+            1
+          when S.phase ~ 'scanning heap' then
+            2
+          when s.phase ~ 'vacuuming indexes' then
+            3
+          when s.phase ~ 'vacuuming heap' then
+            4
+          when s.phase ~ 'cleaning up indexes' then
+            5
+          when s.phase ~ 'truncating heap' then
+            6
+          when s.phase ~ 'final cleanup' then
+            7
+          end tag_phase,
+          S.heap_blks_total::float,
+          S.heap_blks_scanned::float,
+          S.heap_blks_vacuumed::float,
+          S.index_vacuum_count::float,
+          (S.max_dead_tuple_bytes / 1024 / 1024)::float as max_dead_tuples_mb,
+          S.num_dead_item_ids::float,
+          (A.backend_xid is not null)::int as is_anti_wraparound
+        from
+          pg_stat_progress_vacuum as S
+          join pg_database D on (S.datid = D.oid)
+          join pg_stat_activity as A on (S.pid = A.pid)
+          join pg_class C on (C.oid = S.relid)
+          join pg_namespace N on (N.oid = C.relnamespace)
+        where D.datname = current_database()
+
+        order by S.pid limit 100
     gauges:
       - '*'
     statement_timeout_seconds: 15
@@ -4950,10 +5298,153 @@ metrics:
     is_instance_level: true
     statement_timeout_seconds: 15
 
+  pg_stat_lock:
+    description: Native heavyweight lock statistics (PG19+); waits counts waits exceeding deadlock_timeout.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ locktype as tag_locktype, waits, wait_time, fastpath_exceeded,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from pg_stat_lock
+        order by locktype limit 100
+    gauges: ['*']
+    statement_timeout_seconds: 15
+    is_instance_level: true
+
+  pg_stat_autovacuum_scores:
+    description: Top 100 autovacuum candidates by score; the row cap bounds output, not the view computation.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ current_database() as tag_datname, schemaname as tag_schemaname,
+          relname as tag_relname, score::float8, xid_score::float8, mxid_score::float8,
+          vacuum_score::float8, vacuum_insert_score::float8, analyze_score::float8,
+          do_vacuum, do_analyze, for_wraparound
+        from pg_stat_autovacuum_scores
+        order by score desc nulls last, schemaname, relname limit 100
+    gauges: ['*']
+    statement_timeout_seconds: 15
+    node_status: primary
+
+  pg_stat_progress_repack:
+    description: Online repack progress (PG19+), bounded to 100 workers per database.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ current_database() as tag_datname, n.nspname as tag_schema_name,
+          c.relname as tag_table_name, n.nspname || '.' || c.relname as tag_relname,
+          phase as tag_phase, command as tag_command,
+          heap_blks_total, heap_blks_scanned, heap_tuples_scanned, heap_tuples_inserted,
+          heap_tuples_updated, heap_tuples_deleted, index_rebuild_count
+        from pg_stat_progress_repack s
+        left join pg_class c on c.oid = s.relid
+        left join pg_namespace n on n.oid = c.relnamespace
+        where s.datname = current_database()
+        order by s.pid limit 100
+    gauges: ['*']
+    statement_timeout_seconds: 15
+    node_status: primary
+
+  pg_stat_recovery:
+    description: Recovery state (PG19+); LSN byte positions and epoch-second timestamps are numeric samples.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ promote_triggered,
+          pg_wal_lsn_diff(last_replayed_read_lsn, '0/0')::int8 as last_replayed_read_lsn,
+          pg_wal_lsn_diff(last_replayed_end_lsn, '0/0')::int8 as last_replayed_end_lsn,
+          last_replayed_tli::int8, pg_wal_lsn_diff(replay_end_lsn, '0/0')::int8 as replay_end_lsn,
+          replay_end_tli::int8,
+          extract(epoch from recovery_last_xact_time)::float8 as recovery_last_xact_time,
+          extract(epoch from current_chunk_start_time)::float8 as current_chunk_start_time,
+          pause_state as tag_pause_state
+        from pg_stat_recovery limit 1
+    gauges: ['*']
+    statement_timeout_seconds: 15
+    is_instance_level: true
+    node_status: standby
+
+  pg_stat_database_conflicts:
+    description: Database recovery conflicts and reset time (PG19+).
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ datname as tag_datname, confl_tablespace, confl_lock, confl_snapshot,
+          confl_bufferpin, confl_deadlock, confl_active_logicalslot,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from pg_stat_database_conflicts where datname = current_database()
+    gauges: ['*']
+    statement_timeout_seconds: 15
+
+  pg_stat_progress_analyze:
+    description: Analyze progress and vacuum delay time (PG19+), bounded to 100 workers.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ current_database() as tag_datname, n.nspname as tag_schema_name,
+          c.relname as tag_table_name, n.nspname || '.' || c.relname as tag_relname,
+          phase as tag_phase, started_by as tag_started_by, delay_time,
+          sample_blks_total, sample_blks_scanned, ext_stats_total, ext_stats_computed,
+          child_tables_total, child_tables_done
+        from pg_stat_progress_analyze s
+        left join pg_class c on c.oid = s.relid
+        left join pg_namespace n on n.oid = c.relnamespace where s.datname = current_database()
+        order by s.pid limit 100
+    gauges: ['*']
+    statement_timeout_seconds: 15
+    node_status: primary
+
+  pg_stat_subscription_stats:
+    description: Subscription errors and conflicts (PG19+); sync_error_count is the sum of sequence and table synchronization errors.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */ current_database() as tag_datname, ss.subname as tag_subname,
+          apply_error_count, sync_seq_error_count, sync_table_error_count,
+          (sync_seq_error_count + sync_table_error_count) as sync_error_count,
+          confl_insert_exists, confl_update_origin_differs, confl_update_exists,
+          confl_update_deleted, confl_update_missing, confl_delete_origin_differs,
+          confl_delete_missing, confl_multiple_unique_conflicts,
+          extract(epoch from stats_reset)::float8 as stats_reset
+        from pg_stat_subscription_stats ss
+        join pg_subscription sub on sub.oid = ss.subid
+        where sub.subdbid = (select oid from pg_database where datname = current_database())
+        order by ss.subname limit 100
+    gauges: ['*']
+    statement_timeout_seconds: 15
+
+  replication_slots_standby:
+    description: PG19 slot statistics on standbys, including slot synchronization skips.
+    sqls:
+      11: "; -- available in PostgreSQL 19+"
+      19: |
+        select /* pgwatch_generated */
+          current_database() as tag_datname,
+          r.slot_name::text as tag_slot_name,
+          coalesce(r.plugin, 'physical')::text as tag_plugin,
+          s.mem_exceeded_count, s.slotsync_skip_count,
+          extract(epoch from s.slotsync_last_skip)::float8 as slotsync_last_skip,
+          extract(epoch from s.stats_reset)::float8 as stats_reset
+        from pg_replication_slots r
+        join pg_stat_replication_slots s using (slot_name)
+        order by r.slot_name limit 100
+    storage_name: replication_slots
+    node_status: standby
+    is_instance_level: true
+    gauges: ['*']
+    statement_timeout_seconds: 15
+
 presets:
   full:
     description: almost all available metrics for a even deeper performance understanding
     metrics:
+      pg_stat_lock: 30
+      pg_stat_autovacuum_scores: 300
+      pg_stat_progress_repack: 30
+      pg_stat_recovery: 30
+      pg_stat_database_conflicts: 30
+      pg_stat_progress_analyze: 30
+      pg_stat_subscription_stats: 30
       bgwriter: 30
       checkpointer: 30
       db_size: 30
@@ -4961,6 +5452,7 @@ presets:
       locks_mode: 30
       replication: 30
       replication_slots: 30
+      replication_slots_standby: 30
       settings: 300
       table_stats: 30
       wait_events: 15

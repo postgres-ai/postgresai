@@ -5,7 +5,7 @@
 ### Automated checks
 - [ ] Run `./quality/scripts/release-readiness.sh --full`
 - [ ] All CI pipelines green on main
-- [ ] Nightly PostgreSQL version matrix passed (PG 14, 15, 16, 17)
+- [ ] PostgreSQL compatibility jobs passed (PG 14–19, including manual version-matrix jobs)
 - [ ] Performance benchmarks show no regression >5%
 - [ ] Coverage meets thresholds (Python ≥70%, CLI ≥60%)
 - [ ] Zero critical/high SAST findings

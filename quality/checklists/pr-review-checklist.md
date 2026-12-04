@@ -27,7 +27,7 @@ PR — use judgment. Items marked **(required)** must be verified for all PRs.
 - [ ] New or updated check emits local `conclusions` and `recommendations` in JSON
 - [ ] Check handles empty database gracefully (no errors, returns empty results)
 - [ ] Check handles missing pg_stat_statements gracefully
-- [ ] Check works on PostgreSQL 14-17 (version-specific SQL handled)
+- [ ] Check works on PostgreSQL 14–19 (version-specific SQL handled)
 - [ ] Check title and description added to checkup dictionary
 
 ## Security

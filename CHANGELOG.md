@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring v4 supports PostgreSQL 14–19, with native PG18/19 metrics and a live PG19 compatibility gate covering monitoring-role permissions and pg_stat_statements extension upgrades (postgresai#570).
+
 - Monitoring v4's grouped wait-event charts (dashboard 04 "Active session history by event type" and "... by event type and event", dashboard 03 "Active session history") show the 20 series with the most active sessions over the range and sum the rest per wait event type into `<type> - $other$` (a type with one series past the 20 keeps it). The stack keeps its height and colors, and on long ranges the charts keep more time detail. They used to fill every series at every time step first: on a node with about 3,400 query IDs a day, dashboard 04 at 24 hours and 7 days ran the SQL reader out of memory (`413 out_of_memory`) and restarted it, failing the queries beside it too (postgres-ai/postgresai#545).
 
 - Monitoring v4 stores the settings metric's `setting_normalized` and archive_lag's `wal_files_behind`. Both were NUMERIC columns, which pgai-mon does not store, so dashboard 05's "WAL-related settings" table had no normalized values (in bytes or seconds) and "Archive lag time and files" had no "WAL files behind" line. The normalized values also show their setting names now (postgres-ai/postgresai#340).

@@ -1,5 +1,7 @@
 # PostgresAI CLI
 
+Supported database versions: **PostgreSQL 14–19**.
+
 AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily
 checkups, and an MCP server for humans and AI agents.
 
