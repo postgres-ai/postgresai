@@ -124,9 +124,9 @@ def test_single_primary_reports_are_byte_identical(topology, monkeypatch):
     for check_id in postgres_reports.CHART_DATA_CHECKS:
         assert reports[check_id].pop('scrape_targets_error') == 'monitoring has no scrape targets'
     # Recorded from the pre-split implementation with the same clock, metadata, and facts, which
-    # carried contract 1.1.0; the merge with main moved the contract to 1.3.0 (main's numbering).
-    assert {r['contract_version'] for r in reports.values()} == {postgres_reports.CONTRACT_VERSION} == {'1.3.0'}
-    text = json.dumps(reports, indent=2).replace('"contract_version": "1.3.0"', '"contract_version": "1.1.0"')
+    # carried contract 1.1.0; the merge with main moved the contract to 1.12.0 (main's numbering).
+    assert {r['contract_version'] for r in reports.values()} == {postgres_reports.CONTRACT_VERSION} == {'1.12.0'}
+    text = json.dumps(reports, indent=2).replace('"contract_version": "1.12.0"', '"contract_version": "1.1.0"')
     assert hashlib.sha256(text.encode()).hexdigest() == '7d00f52dfb420c904b4be989cab8edd3f88cda5a9fb7ed7987e7de182494ec3e'
 
 

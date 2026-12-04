@@ -176,8 +176,17 @@ def attach_cassette(gen, cassette: Dict[str, Any], misses: List[str]) -> None:
             misses.append(k)
             return []
         return e["response"]
+
+    def rng_or_none(query, start_time, end_time, step="30s"):
+        k = range_key(query, start_time.timestamp(), end_time.timestamp(), step)
+        e = cassette.get(k)
+        if e is None:
+            misses.append(k)
+            return None
+        return e["response"]
     gen.query_instant = instant
     gen.query_range = rng
+    gen._query_range_or_none = rng_or_none
     gen.get_queryid_queries_from_sink = sink_query_texts
     gen.get_index_definitions_from_sink = sink_index_definitions
 

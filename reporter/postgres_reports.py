@@ -2331,7 +2331,6 @@ class PostgresReportGenerator:
 
             collected = collected and bool(candidates)
             if candidates:
-                collected = True
                 for item in candidates:
                     schema_name = item['metric'].get('schema_name', 'unknown')
                     table_name = item['metric'].get('table_name', 'unknown')
@@ -3216,6 +3215,8 @@ class PostgresReportGenerator:
                              step: str) -> Optional[List[Dict[str, Any]]]:
         """A range query's result, or None when it failed (query_range answers [] then too, which
         would read as "no readings")."""
+        if self.mon:
+            return self.mon.query_range_or_none(query, start_time.timestamp(), end_time.timestamp(), step)
         params = {'query': query, 'start': start_time.timestamp(), 'end': end_time.timestamp(), 'step': step}
         try:
             response = requests.get(f"{self.base_url}/query_range", params=params, auth=self.auth, timeout=30)

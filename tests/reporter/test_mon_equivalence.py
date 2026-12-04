@@ -204,7 +204,9 @@ def test_per_day_lock_waits_equal_one_7_day_query(mon, reports, at):
     assert [len(d) for d in days.values()] == [gen.G003_WINDOW_DAYS] * 2
     longest, times = g003.combine_days(days["max_over_time"], days["tmax_over_time"])
     assert longest == one_max and times == one_at
-    assert data["lock_waits"] == g003.lock_waits(one_max, one_at, window=data["deadlock_window"], query_text=texts.get)
+    assert "hourly" in data["lock_waits"] and "hourly_error" not in data["lock_waits"]
+    assert {k: v for k, v in data["lock_waits"].items() if k != "hourly"} == g003.lock_waits(
+        one_max, one_at, window=data["deadlock_window"], query_text=texts.get)
     if at == FIXTURE_AT:
         assert len(longest) == 3 and sum(map(bool, days["max_over_time"])) == 3
 
