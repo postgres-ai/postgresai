@@ -224,4 +224,20 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(byId.get("C1_lockmanager_fastpath")!.limit_value).toBe(64);
     expect(byId.get("C1_lockmanager_fastpath")!.status).toBe("watch"); // 21 <= 64 slots, only non_fastpath_rel_locks=35 watches
   });
+
+  test("v4 fixture suite covers all 10 Walls (W1-W10) and all 14 Cliffs (C1-C14) in active non-safe states", async () => {
+    const { CATALOG, CLIFFS_FIXTURES } = await import("../lib/cliffs");
+    const activeIds = new Set<string>();
+    for (const fx of Object.values(CLIFFS_FIXTURES)) {
+      const rep = evaluateCliffsAndWalls(fx.input);
+      for (const item of rep.items) {
+        if (item.status !== "safe" && item.status !== "unknown") {
+          activeIds.add(item.id);
+        }
+      }
+    }
+    const allCatalogIds = Object.keys(CATALOG);
+    const missing = allCatalogIds.filter((id) => !activeIds.has(id));
+    expect(missing).toEqual([]);
+  });
 });

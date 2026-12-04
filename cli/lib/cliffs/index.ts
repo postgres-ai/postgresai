@@ -6,3 +6,4 @@ export * from "./direct";
 export * from "./monitoring";
 export * from "./monitoring-query";
 export * from "./render";
+export * from "./fixtures";

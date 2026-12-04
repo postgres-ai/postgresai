@@ -59,6 +59,9 @@ import {
 import {
   collectDirectCliffsReport,
   collectMonitoringCliffsReport,
+  evaluateCliffsAndWalls,
+  getCliffsFixture,
+  listCliffsFixtures,
   renderCliffInspect,
   renderCliffsReport,
   renderUpgradeSimulation,
@@ -1562,10 +1565,16 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
   const initPointsToConnect = actionCommand.parent === program && actionCommand.name() === "init" && !interactive(actionCommand.opts().json);
   // checkup --no-upload runs offline: nothing goes to the API, so no org is needed.
   const offlineCheckup = actionCommand.parent === program && actionCommand.name() === "checkup" && actionCommand.opts().upload === false;
-  // cliffs --db connects directly to Postgres: nothing goes to the API, so no org is needed.
+  // cliffs --db or --fixture runs offline: nothing goes to the API, so no org is needed.
   const directCliffs =
     (actionCommand.name() === "cliffs" || actionCommand.parent?.name() === "cliffs") &&
-    Boolean(actionCommand.opts().db || actionCommand.parent?.opts().db);
+    Boolean(
+      actionCommand.opts().db ||
+        actionCommand.parent?.opts().db ||
+        actionCommand.opts().fixture ||
+        actionCommand.parent?.opts().fixture ||
+        actionCommand.opts().listFixtures,
+    );
   if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs) {
     setActiveOrgScope(undefined);
     return;
@@ -5193,6 +5202,8 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
   .option("--project <id|alias>", "project id, alias, or name to query via Console monitoring (v4 DuckDB or v3 VictoriaMetrics)")
   .option("--instance <uuid>", "monitoring instance uuid (instead of --project)")
   .option("--db <url>", "connect directly to PostgreSQL (zero-setup instant structural & proximity audit)")
+  .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset (use --list-fixtures to see all)")
+  .option("--list-fixtures", "list all built-in v4 monitoring fixture datasets")
   .option("--days <n>", "days of monitoring history to fetch for forecasting (default: 30)", "30")
   .option("--platform <type>", "cloud platform ceiling (aws_rds|aws_aurora|gcp_cloudsql|supabase|azure_flex|self_hosted)")
   .option("--storage-limit-gib <n>", "override hard storage ceiling in GiB")
@@ -5202,6 +5213,8 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
     project?: string;
     instance?: string;
     db?: string;
+    fixture?: string;
+    listFixtures?: boolean;
     days?: string;
     platform?: string;
     storageLimitGib?: string;
@@ -5209,13 +5222,39 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
     json?: boolean;
   }) => {
     try {
+      if (opts.listFixtures) {
+        const fixtures = listCliffsFixtures();
+        if (opts.json) {
+          console.log(JSON.stringify(fixtures, null, 2));
+        } else {
+          for (const f of fixtures) {
+            console.log(`${f.name}\n  ${f.description}\n`);
+          }
+        }
+        return;
+      }
+
       const storageLimitOverrideBytes = opts.storageLimitGib
         ? Number(opts.storageLimitGib) * 1024 ** 3
         : null;
       const platform = opts.platform as CloudPlatform | undefined;
 
       let report;
-      if (opts.db) {
+      if (opts.fixture) {
+        const fx = getCliffsFixture(opts.fixture);
+        if (!fx) {
+          console.error(
+            `Unknown fixture '${opts.fixture}'. Available: ${listCliffsFixtures().map((f) => f.name).join(", ")}`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+        report = evaluateCliffsAndWalls({
+          ...fx.input,
+          ...(platform ? { platform } : {}),
+          ...(storageLimitOverrideBytes ? { storage_limit_override_bytes: storageLimitOverrideBytes } : {}),
+        });
+      } else if (opts.db) {
         report = await collectDirectCliffsReport({
           connectionString: opts.db,
           platform,
@@ -5267,6 +5306,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
   .option("--project <id|alias>", "project id, alias, or name")
   .option("--instance <uuid>", "monitoring instance uuid")
   .option("--db <url>", "direct PostgreSQL connection URL")
+  .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset")
   .option("--days <n>", "days of monitoring history (default: 30)", "30")
   .option("--platform <type>", "cloud platform ceiling")
   .option("--json", "output JSON")
@@ -5274,6 +5314,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
     project?: string;
     instance?: string;
     db?: string;
+    fixture?: string;
     days?: string;
     platform?: string;
     json?: boolean;
@@ -5281,8 +5322,17 @@ withOrgOptions(cliffsCmd.command("inspect"))
     try {
       const platform = (opts.platform || cliffsCmd.opts().platform) as CloudPlatform | undefined;
       const dbUrl = opts.db || cliffsCmd.opts().db;
+      const fixtureName = opts.fixture || cliffsCmd.opts().fixture;
       let report;
-      if (dbUrl) {
+      if (fixtureName) {
+        const fx = getCliffsFixture(fixtureName);
+        if (!fx) {
+          console.error(`Unknown fixture '${fixtureName}'.`);
+          process.exitCode = 1;
+          return;
+        }
+        report = evaluateCliffsAndWalls(fx.input);
+      } else if (dbUrl) {
         report = await collectDirectCliffsReport({ connectionString: dbUrl, platform });
       } else {
         const rootOpts = program.opts<CliOptions>();
