@@ -95,3 +95,6 @@ cli/instances.demo.yml
 instance-jobs/instance-jobs
 instance-jobs/**/*.test
 instance-jobs/**/coverage.out
+
+# Live PostgreSQL compatibility CI evidence
+pg19-evidence/

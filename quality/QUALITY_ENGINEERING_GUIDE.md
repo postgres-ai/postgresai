@@ -54,11 +54,12 @@ Products must be tested against supported PostgreSQL versions:
 
 | Version | Status | CI Coverage |
 |---------|--------|:-----------:|
-| 14 | Supported | Nightly |
+| 14 | Supported | Manual version-matrix job |
 | 15 | Supported | Every PR |
-| 16 | Supported | Every PR |
-| 17 | Supported | Nightly |
-| 18 | Preview | Weekly |
+| 16 | Supported | Manual version-matrix job |
+| 17 | Supported | Every MR (Rust collector + CLI) |
+| 18 | Supported | Every MR (CLI) |
+| 19 | Supported | Every MR (live v4 metrics + CLI) |
 
 ### 1.4 Test categories
 

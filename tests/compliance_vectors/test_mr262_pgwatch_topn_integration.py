@@ -82,6 +82,13 @@ METRIC_KEYS = (
     "pg_statio_all_indexes",
 )
 
+def _mr262_params():
+    """Every checked-in variant gets its own case; future variants cannot hide."""
+    metrics = yaml.safe_load(METRICS_YML.read_text())["metrics"]
+    return [pytest.param(name, version, id=f"{name}-pg{version}")
+            for name in METRIC_KEYS for version in metrics[name]["sqls"]]
+
+
 # !267: metrics that get the full cross-check (parse + cap + '$other$'
 # tail sum). All read from pg_class / pg_stat_all_tables on relations we
 # can seed in bulk; no helper views needed; the >100-row threshold is
@@ -320,17 +327,29 @@ def seeded_cur(postgresql):
     conn.autocommit = True
     cur = conn.cursor()
     _seed_relations(cur, count=110)
-    yield cur
-    cur.execute("drop schema if exists mr262 cascade")
-    cur.close()
+    # Compare the capped query and view totals from one statistics snapshot.
+    # In autocommit, background/collector flushes can move counters between
+    # those SELECTs even though the aggregation itself is exact.
+    conn.autocommit = False
+    cur.execute("show server_version_num")
+    if int(cur.fetchone()[0]) >= 150000:
+        cur.execute("set local stats_fetch_consistency = 'snapshot'")
+    try:
+        yield cur
+    finally:
+        conn.rollback()
+        conn.autocommit = True
+        cur.execute("drop schema if exists mr262 cascade")
+        cur.close()
 
 
 @pytest.mark.integration
 @pytest.mark.requires_postgres
-@pytest.mark.parametrize("metric_name", METRIC_KEYS)
-def test_pgwatch_topn_sql_executes_and_caps_rows(seeded_cur, metric_name):
+@pytest.mark.parametrize("metric_name,pg_version", _mr262_params())
+def test_pgwatch_topn_sql_executes_and_caps_rows(seeded_cur, metric_name, pg_version):
     """(a) SQL parses and runs; (b) result set <= 101 rows per DB."""
-    sql = _load_sql(metric_name)
+    _skip_if_pg_version_below(seeded_cur, required_major=pg_version, sql_version=pg_version)
+    sql = _load_sql(metric_name, pg_version)
     seeded_cur.execute(sql.rstrip().rstrip(";"))
     rows = seeded_cur.fetchall()
     assert len(rows) <= 101, (
@@ -341,8 +360,8 @@ def test_pgwatch_topn_sql_executes_and_caps_rows(seeded_cur, metric_name):
 
 @pytest.mark.integration
 @pytest.mark.requires_postgres
-@pytest.mark.parametrize("metric_name", METRIC_KEYS)
-def test_pgwatch_topn_other_bucket_aggregates_tail(seeded_cur, metric_name):
+@pytest.mark.parametrize("metric_name,pg_version", _mr262_params())
+def test_pgwatch_topn_other_bucket_aggregates_tail(seeded_cur, metric_name, pg_version):
     """(c) When source rows > 100, exactly one `'$other$'` row exists
     and its counters equal the sum of the rows beyond the top-100."""
     seeded_cur.execute(SOURCE_ROW_COUNT_SQL[metric_name])
@@ -352,7 +371,8 @@ def test_pgwatch_topn_other_bucket_aggregates_tail(seeded_cur, metric_name):
         "rows; seed should have pushed past 100"
     )
 
-    sql = _load_sql(metric_name)
+    _skip_if_pg_version_below(seeded_cur, required_major=pg_version, sql_version=pg_version)
+    sql = _load_sql(metric_name, pg_version)
     seeded_cur.execute(sql.rstrip().rstrip(";"))
     colnames = [c.name for c in seeded_cur.description]
     rows = [dict(zip(colnames, r)) for r in seeded_cur.fetchall()]
@@ -530,27 +550,15 @@ def _full_cross_check_params():
 
 
 def _skip_if_pg_version_below(cur, required_major: int, sql_version: int) -> None:
-    """`table_stats` ships per-PG-major SQL variants. pgwatch's source
-    picker selects the highest matching variant at scrape time, so the
-    PG16+ SQL never runs on PG <16 in production. But the test
-    parametrize fans out both variants unconditionally — gate each on
-    the live cluster's PG major so a PG13 CI image (Debian bullseye
-    ships PG13/14) doesn't fail with "column last_seq_scan does not
-    exist" when the PG16+ SQL hits a missing column.
-
-    Production parity: the version picker in pgwatch's metric runner
-    enforces the same lower bound — this skip mirrors that gate at the
-    test layer.
-    """
+    """Run each versioned SQL only where its catalog columns exist."""
     cur.execute("show server_version_num")
     server_version_num = int(cur.fetchone()[0])
     server_major = server_version_num // 10000
     if server_major < required_major:
         pytest.skip(
-            f"table_stats SQL variant for PG {sql_version} requires server "
+            f"SQL variant for PG {sql_version} requires server "
             f"PG >= {required_major}, but live cluster is PG {server_major}; "
-            f"in production the version picker would route this cluster to "
-            f"the PG{TABLE_STATS_VARIANTS[0]} variant instead."
+            "in production the version picker selects an older variant."
         )
 
 

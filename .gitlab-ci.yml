@@ -243,6 +243,35 @@ mon:test:
         - .gitlab-ci.yml
     - if: '$CI_COMMIT_BRANCH == "main"'
 
+# Every selected v4 metric: real PG19 + prepare-db + both roles + old/new pgss.
+mon:pg19:metrics:
+  stage: test
+  image: oven/bun:1
+  needs:
+    - job: mon:build
+      artifacts: true
+  services:
+    - name: postgres:19
+      alias: pg19
+      command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "wal_level=logical"]
+  variables:
+    POSTGRES_PASSWORD: postgres
+    PGAI_TEST_PG_URL: "postgresql://postgres:postgres@pg19:5432/postgres"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends python3 python3-venv
+    - python3 -m venv /tmp/pg19-venv
+    - /tmp/pg19-venv/bin/pip install 'psycopg[binary]>=3.2,<4' PyYAML pytest -r reporter/requirements.txt
+    - cd cli && bun install && bun run embed-all && cd ..
+  script:
+    - /tmp/pg19-venv/bin/python quality/scripts/pg19-metrics.py
+  artifacts:
+    when: always
+    paths: [pg19-evidence/]
+    expire_in: 7 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
 # The pgai-mon image of this branch (linux/amd64) for the compose smoke test and
 # the dind e2e jobs. Its own job so the other images are not held up by the Rust
 # build. The registry layer cache makes it a pull when mon/ did not change
@@ -515,7 +544,7 @@ cli:clickhouse-like:tests:
   image: oven/bun:1
   parallel:
     matrix:
-      - PG_VERSION: ["15", "17", "18"]
+      - PG_VERSION: ["15", "17", "18", "19"]
   services:
     - name: postgres:${PG_VERSION}
       alias: pg
