@@ -31,6 +31,7 @@ export interface MonitoringCliffsOptions {
   instanceId?: string;
   orgId?: number;
   historyDays?: number;
+  sinceTs?: number | null;
   platform?: CloudPlatform;
   storageLimitOverrideBytes?: number | null;
   includeConePoints?: boolean;
@@ -135,26 +136,27 @@ export async function collectMonitoringCliffsReport(
     const rangeSpecs: V4PartSpec[] = [
       // Class A: daily last_over_time
       { id: "db_size", metric: "pgwatch_db_size_size_b", fn: "last_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "max_rel", metric: "pgwatch_table_size_detailed_total_relation_size_b", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "max_rel", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['table_name', '!=', '$other$']]` },
       { id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       // Class B: daily peak (max_over_time) so daytime spikes are never averaged away
       { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "replay_lag_max", metric: "pgwatch_pg_stat_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "replay_lag_max", metric: "pgwatch_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
     ];
 
     const instantSpecs: V4PartSpec[] = [
-      // Settings
-      { id: "pg_version_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'server_version_num']]` },
-      { id: "max_connections", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'max_connections']]` },
-      { id: "max_locks_per_tx", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'max_locks_per_transaction']]` },
-      { id: "shared_buffers", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'shared_buffers']]` },
-      { id: "work_mem", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'work_mem']]` },
-      { id: "lock_timeout_ms", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'lock_timeout']]` },
-      { id: "deadlock_timeout_ms", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=', 'deadlock_timeout']]` },
+      // Settings (label is setting_name; setting_normalized is bytes for memory, seconds for time)
+      { id: "pg_version_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'server_version_num']]` },
+      { id: "max_connections", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'max_connections']]` },
+      { id: "max_locks_per_tx", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'max_locks_per_transaction']]` },
+      { id: "shared_buffers", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'shared_buffers']]` },
+      { id: "work_mem", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'work_mem']]` },
+      { id: "lock_timeout_s", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'lock_timeout']]` },
+      { id: "deadlock_timeout_s", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'deadlock_timeout']]` },
       // Host resources (disk, IOPS, throughput, memory)
       { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
@@ -262,18 +264,23 @@ export async function collectMonitoringCliffsReport(
     };
 
     await fetchPromRange("db_size", "sum(last_over_time(pgwatch_db_size_size_b[1d]))", "sum");
-    await fetchPromRange("max_rel", "max(last_over_time(pgwatch_table_size_detailed_total_relation_size_b[1d]))", "max");
+    await fetchPromRange("max_rel", 'max(last_over_time(pgwatch_table_size_detailed_table_main_size_b{table_name!="$other$"}[1d]))', "max");
     await fetchPromRange("xid_age", "max(last_over_time(pgwatch_pg_database_wraparound_age_datfrozenxid[1d]))", "max");
     await fetchPromRange("mx_members", "max(last_over_time(pgwatch_multixact_size_members_bytes[1d]))", "max");
     await fetchPromRange("int4_pct", "max(last_over_time(pgwatch_pg_int4_headroom_used_pct[1d]))", "max");
     await fetchPromRange("uuid_idx_bytes", "max(last_over_time(pgwatch_pg_schema_limits_largest_uuid_index_bytes[1d]))", "max");
+    await fetchPromRange("max_toast_tuples", "max(last_over_time(pgwatch_pg_schema_limits_max_toast_reltuples[1d]))", "max");
     await fetchPromRange("conn_max", "sum(max_over_time(pgwatch_db_stats_numbackends[1d]))", "sum");
     await fetchPromRange("wal_max", "max(max_over_time(pgwatch_pg_wal_size_bytes[1d]))", "max");
-    await fetchPromRange("replay_lag_max", "max(max_over_time(pgwatch_pg_stat_replication_replay_lag_b[1d]))", "max");
+    await fetchPromRange("replay_lag_max", "max(max_over_time(pgwatch_replication_replay_lag_b[1d]))", "max");
 
-    await fetchPromScalar("pg_version_num", 'max(pgwatch_settings_numeric_value{name="server_version_num"})');
-    await fetchPromScalar("max_connections", 'max(pgwatch_settings_numeric_value{name="max_connections"})');
-    await fetchPromScalar("max_locks_per_tx", 'max(pgwatch_settings_numeric_value{name="max_locks_per_transaction"})');
+    await fetchPromScalar("pg_version_num", 'max(pgwatch_settings_numeric_value{setting_name="server_version_num"})');
+    await fetchPromScalar("max_connections", 'max(pgwatch_settings_numeric_value{setting_name="max_connections"})');
+    await fetchPromScalar("max_locks_per_tx", 'max(pgwatch_settings_numeric_value{setting_name="max_locks_per_transaction"})');
+    await fetchPromScalar("shared_buffers", 'max(pgwatch_settings_setting_normalized{setting_name="shared_buffers"})');
+    await fetchPromScalar("work_mem", 'max(pgwatch_settings_setting_normalized{setting_name="work_mem"})');
+    await fetchPromScalar("lock_timeout_s", 'max(pgwatch_settings_setting_normalized{setting_name="lock_timeout"})');
+    await fetchPromScalar("deadlock_timeout_s", 'max(pgwatch_settings_setting_normalized{setting_name="deadlock_timeout"})');
     await fetchPromScalar("host_disk_size", "max(host_disk_size_bytes)");
     await fetchPromScalar("host_disk_free", "min(host_disk_free_bytes)");
     await fetchPromScalar("host_mem_total", "max(host_os_memory_total_bytes)");
@@ -335,14 +342,15 @@ export async function collectMonitoringCliffsReport(
     pg_version: pgVersion,
     platform: opts.platform ?? "self_hosted",
     storage_limit_override_bytes: opts.storageLimitOverrideBytes,
+    since_ts: opts.sinceTs ?? null,
     include_cone_points: opts.includeConePoints,
     settings: {
       max_connections: g("max_connections") ?? undefined,
       max_locks_per_transaction: g("max_locks_per_tx") ?? undefined,
       shared_buffers_bytes: g("shared_buffers") ?? undefined,
       work_mem_bytes: g("work_mem") ?? undefined,
-      lock_timeout_ms: g("lock_timeout_ms") ?? undefined,
-      deadlock_timeout_ms: g("deadlock_timeout_ms") ?? undefined,
+      lock_timeout_ms: g("lock_timeout_s") !== null ? Math.round(g("lock_timeout_s")! * 1000) : undefined,
+      deadlock_timeout_ms: g("deadlock_timeout_s") !== null ? Math.round(g("deadlock_timeout_s")! * 1000) : undefined,
     },
     snapshots: {
       total_db_bytes: lastVal(s("db_size")),
@@ -427,6 +435,7 @@ export async function collectMonitoringCliffsReport(
       top_int4_used_pct: s("int4_pct"),
       max_xid_age: s("xid_age"),
       multixact_members_bytes: s("mx_members"),
+      max_toast_reltuples: s("max_toast_tuples"),
       total_connections_daily_max: s("conn_max"),
       pg_wal_bytes: s("wal_max"),
       largest_uuid_index_bytes: s("uuid_idx_bytes"),

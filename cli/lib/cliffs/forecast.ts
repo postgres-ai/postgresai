@@ -93,6 +93,11 @@ export function sliceLatestRegime(
     const prev = points[i - 1].value;
     const curr = points[i].value;
     if (prev > 0 && curr < prev * (1 - dropRatioThreshold)) {
+      // Ignore single-point downward glitches that immediately rebound on the next day
+      const next = i + 1 < points.length ? points[i + 1].value : null;
+      if (next !== null && next >= prev * (1 - dropRatioThreshold)) {
+        continue;
+      }
       cutIndex = i;
     }
   }
@@ -200,6 +205,8 @@ export interface ForecastOptions {
   sinceTs?: number | null;
   /** Daily aggregation mode ("max" for peak/saturation, "last" for monotonic counters) */
   aggregation?: "max" | "last";
+  /** Whether to detect step-down changepoints (default: true for "last", false for "max" weekly-cyclic peaks) */
+  detectChangepoint?: boolean;
   /** Minimum regime days before emitting a calendar ETA (default: 7) */
   minDaysForForecast?: number;
   /** Whether to include projected cone points for charting */
@@ -247,7 +254,10 @@ export function forecastTimeToLimit(
     0,
     Math.round((daily[daily.length - 1].ts - daily[0].ts) / MS_PER_DAY),
   );
-  const { regime, changepointDetected, changepointDate } = sliceLatestRegime(daily);
+  const detectCp = opts.detectChangepoint ?? (opts.aggregation ?? "max") === "last";
+  const { regime, changepointDetected, changepointDate } = detectCp
+    ? sliceLatestRegime(daily)
+    : { regime: daily, changepointDetected: false, changepointDate: null };
   const regimeDays = Math.max(
     0,
     Math.round((regime[regime.length - 1].ts - regime[0].ts) / MS_PER_DAY),
@@ -266,6 +276,11 @@ export function forecastTimeToLimit(
   }
 
   if (currentValue >= opts.limit) {
+    let slopeAtLimit: number | null = null;
+    if (dataQuality !== "insufficient") {
+      const ts = theilSenSlope(regime, regime[0].ts);
+      if (Number.isFinite(ts.slopePerDay)) slopeAtLimit = ts.slopePerDay;
+    }
     return {
       history_days: historyDays,
       regime_days: regimeDays,
@@ -274,7 +289,7 @@ export function forecastTimeToLimit(
       changepoint_date: changepointDate,
       seasonal_adjusted: false,
       data_quality: dataQuality === "insufficient" ? "instant" : dataQuality,
-      slope_per_day: null,
+      slope_per_day: slopeAtLimit,
       days_to_limit_p10: 0,
       days_to_limit_p50: 0,
       days_to_limit_p90: 0,

@@ -542,7 +542,7 @@ export async function handleToolCall(
       return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
     }
 
-    // Cliffs & Walls v2 + unified monitoring query tools
+    // Cliffs & Walls + unified monitoring query tools
     if (toolName === "list_walls_and_cliffs") {
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
@@ -551,13 +551,15 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
+      const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
         apiKey,
         apiBaseUrl,
         project,
         instanceId,
         orgId: scope.orgScope?.id,
-        historyDays: args.history_days !== undefined ? Number(args.history_days) : 30,
+        historyDays,
         platform: args.platform ? (String(args.platform) as CloudPlatform) : undefined,
         includeConePoints: Boolean(args.include_cone_points),
       });
@@ -583,35 +585,44 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
+      const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
         apiKey,
         apiBaseUrl,
         project,
         instanceId,
         orgId: scope.orgScope?.id,
-        historyDays: args.history_days !== undefined ? Number(args.history_days) : 30,
+        historyDays,
         platform: args.platform ? (String(args.platform) as CloudPlatform) : undefined,
         includeConePoints: true,
       });
       const needle = itemId.toLowerCase();
-      const item = report.items.find(
-        (i) => i.id.toLowerCase() === needle || i.id.toLowerCase().startsWith(needle),
-      );
-      if (!item) {
+      const exact = report.items.find((i) => i.id.toLowerCase() === needle);
+      const prefixMatches = exact
+        ? [exact]
+        : report.items.filter(
+            (i) => i.id.toLowerCase().startsWith(needle + "_") || i.id.toLowerCase().startsWith(needle),
+          );
+      if (prefixMatches.length !== 1) {
+        const hint =
+          prefixMatches.length > 1
+            ? `Ambiguous item_id '${itemId}'. Matches: ${prefixMatches.map((i) => i.id).join(", ")}`
+            : `Unknown item_id '${itemId}'. Available: ${report.items.map((i) => i.id).join(", ")}`;
         return {
-          content: [{ type: "text", text: `Unknown item_id '${itemId}'. Available: ${report.items.map((i) => i.id).join(", ")}` }],
+          content: [{ type: "text", text: hint }],
           isError: true,
         };
       }
-      return { content: [{ type: "text", text: JSON.stringify(item, null, 2) }] };
+      return { content: [{ type: "text", text: JSON.stringify(prefixMatches[0], null, 2) }] };
     }
 
     if (toolName === "simulate_upgrade_cliffs") {
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
       const targetPg = Number(String(args.target_pg_version ?? "").replace(/^pg/i, ""));
-      if (!Number.isFinite(targetPg) || targetPg < 14 || targetPg > 25) {
-        return { content: [{ type: "text", text: "target_pg_version must be a PostgreSQL major version (e.g., 18 or 19)" }], isError: true };
+      if (!Number.isInteger(targetPg) || targetPg < 14 || targetPg > 25) {
+        return { content: [{ type: "text", text: "target_pg_version must be an integer PostgreSQL major version (e.g., 18 or 19)" }], isError: true };
       }
       const project = args.project !== undefined ? String(args.project) : undefined;
       const instanceId = args.instance_id !== undefined ? String(args.instance_id) : undefined;
@@ -637,6 +648,9 @@ export async function handleToolCall(
       if (!query) {
         return { content: [{ type: "text", text: "query is required" }], isError: true };
       }
+      if (query.length > 32768) {
+        return { content: [{ type: "text", text: "query exceeds maximum length (32768 bytes)" }], isError: true };
+      }
       const project = args.project !== undefined ? String(args.project) : undefined;
       const instanceId =
         args.instance_id !== undefined
@@ -659,6 +673,16 @@ export async function handleToolCall(
           : requestedDialect === "promql" || requestedDialect === "v3_promql"
             ? "v3_promql"
             : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl });
+      if (dialect === "v4_sql") {
+        // Defense-in-depth client guard (server-side pgai-mon also enforces read-only SELECT-only DuckDB)
+        const stripped = query.replace(/^(\s*--[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*/g, "");
+        if (!/^(select|with)\b/i.test(stripped) || /\b(copy|attach|detach|install|load|pragma|set|call|create|drop|insert|update|delete|alter|read_csv|read_parquet|read_json|read_text|glob|httpfs)\b/i.test(stripped)) {
+          return {
+            content: [{ type: "text", text: "query_monitoring SQL must be a read-only SELECT/WITH query over monitoring tables/macros" }],
+            isError: true,
+          };
+        }
+      }
       const kind =
         dialect === "v4_sql"
           ? "sql"

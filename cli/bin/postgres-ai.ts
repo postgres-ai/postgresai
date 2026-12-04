@@ -5287,6 +5287,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
           instanceId,
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: Number(opts.days ?? 30) || 30,
+          sinceTs,
           platform,
           storageLimitOverrideBytes,
           includeConePoints: Boolean(opts.json),
@@ -5386,12 +5387,16 @@ withOrgOptions(cliffsCmd.command("simulate"))
   .option("--project <id|alias>", "project id, alias, or name")
   .option("--instance <uuid>", "monitoring instance uuid")
   .option("--db <url>", "direct PostgreSQL connection URL")
+  .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset")
+  .option("--since <YYYY-MM-DD>", "ignore monitoring samples before this date (manual baseline override)")
   .option("--json", "output JSON")
   .action(async (opts: {
     upgradeTo: string;
     project?: string;
     instance?: string;
     db?: string;
+    fixture?: string;
+    since?: string;
     json?: boolean;
   }) => {
     try {
@@ -5402,15 +5407,31 @@ withOrgOptions(cliffsCmd.command("simulate"))
         return;
       }
       const dbUrl = opts.db || cliffsCmd.opts().db;
+      const fixtureName = opts.fixture || cliffsCmd.opts().fixture;
+      const sinceRaw = opts.since || cliffsCmd.opts().since;
+      const sinceTs = sinceRaw ? Date.parse(sinceRaw) : null;
+      if (sinceRaw && (!sinceTs || !Number.isFinite(sinceTs))) {
+        console.error(`Invalid --since date '${sinceRaw}'. Expected ISO date like 2026-11-15.`);
+        process.exitCode = 1;
+        return;
+      }
       let report;
-      if (dbUrl) {
+      if (fixtureName) {
+        const fx = getCliffsFixture(fixtureName);
+        if (!fx) {
+          console.error(`Unknown fixture '${fixtureName}'.`);
+          process.exitCode = 1;
+          return;
+        }
+        report = evaluateCliffsAndWalls({ ...fx.input, since_ts: sinceTs });
+      } else if (dbUrl) {
         report = await collectDirectCliffsReport({ connectionString: dbUrl });
       } else {
         const rootOpts = program.opts<CliOptions>();
         const cfg = config.readConfig();
         const { apiKey } = getConfig(rootOpts);
         if (!apiKey) {
-          console.error("Pass --db <postgres://...> or run 'pgai auth'.");
+          console.error("Pass --db <postgres://...>, --fixture <name>, or run 'pgai auth'.");
           process.exitCode = 1;
           return;
         }
@@ -5423,6 +5444,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
           instanceId,
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: 7,
+          sinceTs,
         });
       }
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);

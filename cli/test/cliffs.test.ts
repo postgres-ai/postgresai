@@ -181,7 +181,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     const w1 = byId.get("W1_total_storage")!;
     expect(w1.status).toBe("warning");
     expect(w1.reclaim_simulation).not.toBeNull();
-    expect(w1.reclaim_simulation!.total_reclaimable_bytes).toBe(5.5 * TIB);
+    expect(w1.reclaim_simulation!.total_reclaimable_bytes).toBe(5.5 * TIB + 80 * GIB);
     expect(w1.reclaim_simulation!.extra_runway_days_p50!).toBeGreaterThan(40);
 
     // W3: int4 PK at 79% -> critical
@@ -225,7 +225,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(byId.get("C1_lockmanager_fastpath")!.status).toBe("watch"); // 21 <= 64 slots, only non_fastpath_rel_locks=35 watches
   });
 
-  test("v4 fixture suite covers all 10 Walls (W1-W10) and all 14 Cliffs (C1-C14) in active non-safe states", async () => {
+  test("v4 fixture suite covers all 11 Walls (W1-W11) and all 14 Cliffs (C1-C14) in active non-safe states", async () => {
     const { CATALOG, CLIFFS_FIXTURES } = await import("../lib/cliffs");
     const activeIds = new Set<string>();
     for (const fx of Object.values(CLIFFS_FIXTURES)) {
@@ -237,7 +237,37 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
       }
     }
     const allCatalogIds = Object.keys(CATALOG);
+    expect(allCatalogIds.length).toBe(25);
     const missing = allCatalogIds.filter((id) => !activeIds.has(id));
     expect(missing).toEqual([]);
+  });
+
+  test("Class B weekly-cyclic peak series does not falsely reset regime on weekend dips", () => {
+    const start = Date.UTC(2026, 9, 1);
+    const pts = [];
+    for (let d = 0; d < 28; d++) {
+      const isWeekend = d % 7 === 5 || d % 7 === 6;
+      const base = 40 + d * 1.2;
+      pts.push({ ts: start + d * 86_400_000, value: isWeekend ? base * 0.55 : base });
+    }
+    const res = forecastTimeToLimit(pts, { limit: 100, aggregation: "max" });
+    expect(res.changepoint_detected).toBe(false);
+    expect(res.regime_days).toBeGreaterThanOrEqual(25);
+    expect(res.data_quality).toBe("medium");
+    expect(res.days_to_limit_p50).not.toBeNull();
+  });
+
+  test("custom soft_limit_value matches forecast softLimit (W5 = 1 GiB) and invalid indexes join Buy Runway", () => {
+    const rep = evaluateCliffsAndWalls({
+      ...baseInput,
+      snapshots: {
+        ...baseInput.snapshots,
+        invalid_indexes_bytes: 2 * 1024 ** 3,
+      },
+    });
+    const w5 = rep.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5.soft_limit_value).toBe(1024 ** 3);
+    const w1 = rep.items.find((i) => i.id === "W1_total_storage")!;
+    expect(w1.reclaim_simulation?.options.some((o) => o.id === "drop_invalid_indexes")).toBe(true);
   });
 });

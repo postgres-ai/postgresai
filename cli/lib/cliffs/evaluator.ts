@@ -308,6 +308,14 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         extra_runway_days_p50: simulateReclaimRunwayDays(s.redundant_indexes_bytes, slope),
       });
     }
+    if (s.invalid_indexes_bytes && s.invalid_indexes_bytes > 10 * 1024 ** 2) {
+      reclaimOptions.push({
+        id: "drop_invalid_indexes",
+        label: `Drop invalid indexes (~${formatGiB(s.invalid_indexes_bytes)})`,
+        reclaimable_bytes: s.invalid_indexes_bytes,
+        extra_runway_days_p50: simulateReclaimRunwayDays(s.invalid_indexes_bytes, slope),
+      });
+    }
     const totalReclaim = reclaimOptions.reduce((sum, o) => sum + o.reclaimable_bytes, 0);
     const reclaimSim: ReclaimSimulation | null =
       totalReclaim > 0
@@ -361,10 +369,11 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const meta = CATALOG.W2_table_size_32tb;
     const current = s.largest_relation_bytes ?? null;
     const util = pct(current, RELATION_MAX_BYTES);
-    const forecast = ts.largest_relation_bytes?.length
+      const softLimit = Math.round(RELATION_MAX_BYTES * 0.65);
+      const forecast = ts.largest_relation_bytes?.length
       ? forecastTimeToLimit(ts.largest_relation_bytes, {
           limit: RELATION_MAX_BYTES,
-          softLimit: Math.round(RELATION_MAX_BYTES * 0.65),
+          softLimit,
           sinceTs,
           aggregation: "last",
           includeConePoints: includeCone,
@@ -381,6 +390,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       unit: meta.unit,
       current_value: current,
       limit_value: RELATION_MAX_BYTES,
+      soft_limit_value: Math.round(RELATION_MAX_BYTES * 0.65),
       utilization_pct: util,
       summary:
         current !== null
@@ -493,6 +503,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       unit: meta.unit,
       current_value: current,
       limit_value: XID_STOP_LIMIT,
+      soft_limit_value: failsafe,
       utilization_pct: util,
       summary:
         current !== null
@@ -575,6 +586,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         unit: meta.unit,
         current_value: membersBytes,
         limit_value: MULTIXACT_MEMBERS_MAX_BYTES,
+      soft_limit_value: 1 * GIB,
         utilization_pct: util,
         summary:
           membersBytes !== null
@@ -639,6 +651,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       unit: meta.unit,
       current_value: current,
       limit_value: ceiling,
+      soft_limit_value: ceiling ? Math.round(ceiling * 0.8) : null,
       utilization_pct: util,
       summary:
         current !== null && ceiling !== null
@@ -770,6 +783,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       effectiveLimit && ts.pg_wal_bytes?.length
         ? forecastTimeToLimit(ts.pg_wal_bytes, {
             limit: effectiveLimit,
+            sinceTs,
             aggregation: "max",
             includeConePoints: includeCone,
           })
@@ -1046,6 +1060,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const forecast = ts.temp_bytes_per_sec_daily_max?.length
       ? forecastTimeToLimit(ts.temp_bytes_per_sec_daily_max, {
           limit: warnThreshold,
+          sinceTs,
           aggregation: "max",
           includeConePoints: includeCone,
         })
@@ -1181,6 +1196,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         unit: meta.unit,
         current_value: 0,
         limit_value: ramLimit,
+        soft_limit_value: ramLimit ? (sharedBuf ?? Math.round(ramLimit * 0.75)) : null,
         utilization_pct: 0,
         summary: "No UUID-keyed B-tree indexes found (sequential integer keys are not exposed to the UUIDv4 random-leaf eviction cliff).",
         forecast: null,
@@ -1235,6 +1251,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         unit: meta.unit,
         current_value: idxBytes,
         limit_value: ramLimit,
+        soft_limit_value: ramLimit ? (sharedBuf ?? Math.round(ramLimit * 0.75)) : null,
         utilization_pct: util,
         summary:
           idxBytes !== null && ramLimit !== null
@@ -1414,6 +1431,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const forecast = ts.disk_iops_utilization_pct_daily_max?.length
       ? forecastTimeToLimit(ts.disk_iops_utilization_pct_daily_max, {
           limit: 85,
+          sinceTs,
           aggregation: "max",
           includeConePoints: includeCone,
         })
@@ -1495,6 +1513,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       forecast: ts.max_replay_lag_bytes_daily_max?.length
         ? forecastTimeToLimit(ts.max_replay_lag_bytes_daily_max, {
             limit: 5 * GIB,
+            sinceTs,
             aggregation: "max",
             includeConePoints: includeCone,
           })
@@ -1543,6 +1562,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       forecast: ts.autovacuum_workers_pct_daily_max?.length
         ? forecastTimeToLimit(ts.autovacuum_workers_pct_daily_max, {
             limit: 100,
+            sinceTs,
             aggregation: "max",
             includeConePoints: includeCone,
           })

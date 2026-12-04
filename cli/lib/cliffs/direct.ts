@@ -112,6 +112,8 @@ export async function collectDirectCliffsReport(
 
   await client.connect();
   try {
+    // Defense-in-depth: pin search_path to pg_catalog and enforce read-only transactions
+    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on");
     const verRows = await safeQuery(
       client,
       "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
@@ -203,7 +205,7 @@ export async function collectDirectCliffsReport(
           count(*)::int as total_conn,
           count(*) filter (where state = 'active')::int as active_conn,
           count(*) filter (where state = 'idle in transaction')::int as idle_in_tx,
-          coalesce(max(extract(epoch from (now() - xact_start))) filter (where xact_start is not null), 0)::float8 as longest_tx_s,
+          coalesce(max(extract(epoch from (now() - xact_start))) filter (where xact_start is not null and backend_type = 'client backend'), 0)::float8 as longest_tx_s,
           count(*) filter (where wait_event = 'LockManager')::int as w_lockmanager,
           count(*) filter (where wait_event in ('SubtransSLRU', 'SubtransControlLock', 'SubtransBuffer'))::int as w_subtrans,
           count(*) filter (where wait_event in ('SInvalRead', 'SInvalWrite'))::int as w_sinval,
@@ -216,7 +218,10 @@ export async function collectDirectCliffsReport(
       safeQuery(
         client,
         `select
-          coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::float8 as max_lag_bytes,
+          coalesce(max(pg_wal_lsn_diff(
+            case when pg_is_in_recovery() then pg_last_wal_receive_lsn() else pg_current_wal_lsn() end,
+            replay_lsn
+          )), 0)::float8 as max_lag_bytes,
           coalesce(max(extract(epoch from replay_lag)), 0)::float8 as max_lag_s,
           count(*)::int as replica_count
         from pg_stat_replication`,
@@ -224,20 +229,28 @@ export async function collectDirectCliffsReport(
       safeQuery(
         client,
         `select
-          (select n.nspname || '.' || c.relname || '|' || pg_relation_size(c.oid)::text
+          (select json_build_object('name', n.nspname || '.' || c.relname, 'bytes', pg_relation_size(c.oid)::int8)
            from pg_class c join pg_namespace n on n.oid = c.relnamespace
-           where c.relkind in ('r','m') and n.nspname not in ('pg_catalog','information_schema')
-           order by pg_relation_size(c.oid) desc limit 1) as largest_rel,
-          (select tn.nspname || '.' || ic.relname || '|' || pg_relation_size(i.indexrelid)::text
+           where c.relkind in ('r','m')
+             and c.relpersistence <> 't'
+             and n.nspname !~ '^pg_(catalog|toast|temp_)'
+             and n.nspname <> 'information_schema'
+             and not exists (select 1 from pg_locks l where l.relation = c.oid and l.mode = 'AccessExclusiveLock')
+           order by c.relpages desc limit 1) as largest_rel,
+          (select json_build_object('name', tn.nspname || '.' || ic.relname, 'bytes', pg_relation_size(i.indexrelid)::int8)
            from pg_index i
-           join pg_class ic on ic.oid = i.indexrelid
+           join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
            join pg_am am on am.oid = ic.relam and am.amname = 'btree'
-           join pg_class tc on tc.oid = i.indrelid
+           join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
            join pg_namespace tn on tn.oid = tc.relnamespace
-           join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
-           where tn.nspname not in ('pg_catalog','information_schema')
+           join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+           where i.indisvalid
+             and i.indkey[0] > 0
+             and tn.nspname !~ '^pg_(catalog|toast|temp_)'
+             and tn.nspname <> 'information_schema'
              and a.atttypid = 'uuid'::regtype
-           order by pg_relation_size(i.indexrelid) desc limit 1) as largest_uuid_idx`,
+             and not exists (select 1 from pg_locks l where l.relation = i.indexrelid and l.mode = 'AccessExclusiveLock')
+           order by ic.relpages desc limit 1) as largest_uuid_idx`,
       ),
       // Top named offenders for surgical inspect/remediation output
       safeQuery(
@@ -246,21 +259,33 @@ export async function collectDirectCliffsReport(
           (select coalesce(json_agg(t), '[]'::json) from (
             select n.nspname || '.' || c.relname as table, count(*)::int as indexes
             from pg_index i
-            join pg_class c on c.oid = i.indrelid
+            join pg_class c on c.oid = i.indrelid and c.relpersistence <> 't'
             join pg_namespace n on n.oid = c.relnamespace
-            where n.nspname not in ('pg_catalog','information_schema')
+            where n.nspname !~ '^pg_(catalog|toast|temp_)' and n.nspname <> 'information_schema'
             group by 1 order by 2 desc limit 5
           ) t) as top_indexed_tables,
           (select coalesce(json_agg(t), '[]'::json) from (
             select tn.nspname || '.' || ic.relname as index_name, tn.nspname || '.' || tc.relname as table, pg_relation_size(i.indexrelid)::int8 as bytes
-            from pg_index i
+            from (
+              select i.indexrelid, i.indrelid, ic.relname, ic.relpages
+              from pg_index i
+              join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
+              join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+              join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
+              join pg_namespace tn on tn.oid = tc.relnamespace
+              join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+              where i.indisvalid
+                and i.indkey[0] > 0
+                and tn.nspname !~ '^pg_(catalog|toast|temp_)'
+                and tn.nspname <> 'information_schema'
+                and a.atttypid = 'uuid'::regtype
+                and not exists (select 1 from pg_locks l where l.relation = i.indexrelid and l.mode = 'AccessExclusiveLock')
+              order by ic.relpages desc
+              limit 25
+            ) i
             join pg_class ic on ic.oid = i.indexrelid
-            join pg_am am on am.oid = ic.relam and am.amname = 'btree'
             join pg_class tc on tc.oid = i.indrelid
             join pg_namespace tn on tn.oid = tc.relnamespace
-            join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
-            where tn.nspname not in ('pg_catalog','information_schema')
-              and a.atttypid = 'uuid'::regtype
             order by 3 desc limit 5
           ) t) as top_uuid_indexes,
           (select coalesce(json_agg(t), '[]'::json) from (
@@ -268,25 +293,38 @@ export async function collectDirectCliffsReport(
                    max(a.attnum)::int as max_attnum,
                    count(*) filter (where a.attisdropped)::int as dropped_cols
             from pg_attribute a
-            join pg_class c on c.oid = a.attrelid and c.relkind in ('r','m')
+            join pg_class c on c.oid = a.attrelid and c.relkind in ('r','m') and c.relpersistence <> 't'
             join pg_namespace n on n.oid = c.relnamespace
-            where a.attnum > 0 and n.nspname not in ('pg_catalog','information_schema')
+            where a.attnum > 0 and n.nspname !~ '^pg_(catalog|toast|temp_)' and n.nspname <> 'information_schema'
             group by 1 order by 2 desc limit 5
           ) t) as top_wide_tables,
           (select coalesce(json_agg(t), '[]'::json) from (
             select n.nspname || '.' || c.relname as table, pg_total_relation_size(c.oid)::int8 as total_bytes
-            from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r','m') and n.nspname not in ('pg_catalog','information_schema')
+            from (
+              select c.oid, c.relname, c.relnamespace
+              from pg_class c join pg_namespace n on n.oid = c.relnamespace
+              where c.relkind in ('r','m')
+                and c.relpersistence <> 't'
+                and n.nspname !~ '^pg_(catalog|toast|temp_)'
+                and n.nspname <> 'information_schema'
+                and not exists (select 1 from pg_locks l where l.relation = c.oid and l.mode = 'AccessExclusiveLock')
+              order by c.relpages desc
+              limit 25
+            ) c
+            join pg_namespace n on n.oid = c.relnamespace
             order by 2 desc limit 5
           ) t) as top_largest_tables`,
       ),
     ]);
 
-    // Parse largest rel / idx
+    // Parse largest rel / idx (JSON object avoids delimiter collisions on relation names)
     const parseTaggedSize = (raw: unknown): { name: string | null; bytes: number | null } => {
-      if (!raw) return { name: null, bytes: null };
-      const [name, bStr] = String(raw).split("|");
-      return { name: name || null, bytes: num(bStr) };
+      if (!raw || typeof raw !== "object") return { name: null, bytes: null };
+      const obj = raw as { name?: unknown; bytes?: unknown };
+      return {
+        name: typeof obj.name === "string" && obj.name ? obj.name : null,
+        bytes: num(obj.bytes),
+      };
     };
     const largestRel = parseTaggedSize(relSizeRows[0]?.largest_rel);
     const largestUuidIdx = parseTaggedSize(relSizeRows[0]?.largest_uuid_idx);
@@ -473,11 +511,16 @@ export async function collectDirectCliffsReport(
       } else if ((item.id === "W2_table_size_32tb" || item.id === "C9_replica_apply_saturation") && off.top_largest_tables) {
         item.evidence.top_largest_tables = off.top_largest_tables;
       } else if (item.id === "C14_invalid_indexes_hot" && invalidIdxRows.length > 0) {
-        item.evidence.invalid_indexes = invalidIdxRows.slice(0, 10).map((r) => ({
-          schema: r.tag_schema_name ?? r.schemaname ?? "public",
-          index: r.tag_index_name ?? r.indexname ?? "",
-          drop_sql: `DROP INDEX CONCURRENTLY IF EXISTS ${String(r.tag_schema_name ?? "public")}.${String(r.tag_index_name ?? r.indexname ?? "")};`,
-        }));
+        const qIdent = (id: string) => `"${id.replace(/"/g, '""')}"`;
+        item.evidence.invalid_indexes = invalidIdxRows.slice(0, 10).map((r) => {
+          const schema = String(r.tag_schema_name ?? r.schemaname ?? "public");
+          const index = String(r.tag_index_name ?? r.indexname ?? "");
+          return {
+            schema,
+            index,
+            drop_sql: `DROP INDEX CONCURRENTLY IF EXISTS ${qIdent(schema)}.${qIdent(index)};`,
+          };
+        });
       }
     }
 

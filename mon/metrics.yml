@@ -4988,16 +4988,21 @@ metrics:
             coalesce(o.table_schema || '.' || o.table_name, '') as tag_table,
             coalesce(o.col_name, '') as tag_column,
             coalesce(o.col_type, format_type(s.data_type, null)) as tag_col_type,
-            coalesce(s.last_value, s.start_value)::numeric as current_val,
+            case
+              when has_sequence_privilege(sc.oid, 'SELECT, USAGE')
+                then coalesce(s.last_value, s.start_value)::numeric
+              else null
+            end as current_val,
             least(
               s.max_value::numeric,
               coalesce(o.col_type_max, s.max_value::numeric)
             ) as effective_max
           from pg_sequences s
-          join pg_class sc on sc.relname = s.sequencename
-          join pg_namespace sn on sn.oid = sc.relnamespace and sn.nspname = s.schemaname
+          join pg_namespace sn on sn.nspname = s.schemaname
+          join pg_class sc on sc.relnamespace = sn.oid and sc.relname = s.sequencename and sc.relkind = 'S'
           left join seq_owners o on o.seq_oid = sc.oid
-          where s.schemaname not in ('pg_catalog', 'information_schema')
+          where s.schemaname !~ '^pg_(catalog|toast|temp_)'
+            and s.schemaname <> 'information_schema'
             and s.increment_by > 0
             and s.max_value > 0
         )
@@ -5013,8 +5018,11 @@ metrics:
           greatest(effective_max - current_val, 0)::float8 as remaining,
           round((100.0 * greatest(current_val, 0) / nullif(effective_max, 0))::numeric, 4)::float8 as used_pct
         from seq_stats
-        where effective_max <= 2147483647
-           or (100.0 * greatest(current_val, 0) / nullif(effective_max, 0)) >= 1.0
+        where current_val is not null
+          and (
+            effective_max <= 2147483647
+            or (100.0 * greatest(current_val, 0) / nullif(effective_max, 0)) >= 1.0
+          )
         order by used_pct desc nulls last
         limit 30
     gauges:
@@ -5115,11 +5123,13 @@ metrics:
     sqls:
       11: |-
         with user_tables as (
-          select c.oid, c.reltoastrelid
+          select c.oid, c.reltoastrelid, c.relpages
           from pg_class c
           join pg_namespace n on n.oid = c.relnamespace
           where c.relkind in ('r', 'm')
-            and n.nspname not in ('pg_catalog', 'information_schema')
+            and c.relpersistence <> 't'
+            and n.nspname !~ '^pg_(catalog|toast|temp_)'
+            and n.nspname <> 'information_schema'
         ),
         col_counts as (
           select attrelid, max(attnum) as max_attnum
@@ -5128,13 +5138,35 @@ metrics:
             and attnum > 0
           group by attrelid
         ),
+        top_tables as (
+          select ut.oid, ut.reltoastrelid
+          from user_tables ut
+          where not exists (
+            select 1 from pg_locks l
+            where l.relation = ut.oid and l.mode = 'AccessExclusiveLock'
+          )
+          order by ut.relpages desc
+          limit 200
+        ),
         table_sizes as (
           select
-            ut.oid,
-            pg_table_size(ut.oid) as tbl_bytes,
-            case when ut.reltoastrelid <> 0 then pg_total_relation_size(ut.reltoastrelid) else 0 end as toast_bytes,
-            case when ut.reltoastrelid <> 0 then coalesce((select greatest(t.reltuples, 0)::int8 from pg_class t where t.oid = ut.reltoastrelid), 0) else 0 end as toast_tuples
+            tt.oid,
+            pg_table_size(tt.oid) as tbl_bytes,
+            case
+              when tt.reltoastrelid <> 0 and not exists (
+                select 1 from pg_locks l
+                where l.relation = tt.reltoastrelid and l.mode = 'AccessExclusiveLock'
+              )
+              then pg_total_relation_size(tt.reltoastrelid)
+              else 0
+            end as toast_bytes
+          from top_tables tt
+        ),
+        toast_tuples_agg as (
+          select coalesce(max(greatest(t.reltuples, 0)::int8), 0)::int8 as max_toast_reltuples
           from user_tables ut
+          join pg_class t on t.oid = ut.reltoastrelid
+          where ut.reltoastrelid <> 0
         ),
         cat_dead as (
           select coalesce(sum(n_dead_tup), 0)::int8 as dead_tup
@@ -5142,17 +5174,29 @@ metrics:
           where schemaname = 'pg_catalog'
             and relname in ('pg_class', 'pg_attribute', 'pg_type', 'pg_depend')
         ),
-        uuid_indexes as (
-          select
-            pg_relation_size(i.indexrelid) as idx_bytes
+        uuid_index_candidates as (
+          select i.indexrelid, ic.relpages
           from pg_index i
-          join pg_class ic on ic.oid = i.indexrelid
+          join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
           join pg_am am on am.oid = ic.relam and am.amname = 'btree'
-          join pg_class tc on tc.oid = i.indrelid
+          join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
           join pg_namespace tn on tn.oid = tc.relnamespace
-          join pg_attribute a on a.attrelid = i.indrelid and a.attnum = (i.indkey::int2[])[1]
-          where tn.nspname not in ('pg_catalog', 'information_schema')
+          join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+          where i.indisvalid
+            and i.indkey[0] > 0
+            and tn.nspname !~ '^pg_(catalog|toast|temp_)'
+            and tn.nspname <> 'information_schema'
             and a.atttypid = 'uuid'::regtype
+        ),
+        top_uuid_indexes as (
+          select pg_relation_size(u.indexrelid) as idx_bytes
+          from uuid_index_candidates u
+          where not exists (
+            select 1 from pg_locks l
+            where l.relation = u.indexrelid and l.mode = 'AccessExclusiveLock'
+          )
+          order by u.relpages desc
+          limit 200
         )
         select /* pgwatch_generated */
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
@@ -5160,10 +5204,10 @@ metrics:
           coalesce((select count(*) from col_counts where max_attnum >= 800), 0)::int8 as tables_gte_800_cols,
           coalesce((select dead_tup from cat_dead), 0)::int8 as catalog_dead_tuples,
           coalesce((select max(toast_bytes) from table_sizes), 0)::int8 as max_toast_size_bytes,
-          coalesce((select max(toast_tuples) from table_sizes), 0)::int8 as max_toast_reltuples,
+          coalesce((select max_toast_reltuples from toast_tuples_agg), 0)::int8 as max_toast_reltuples,
           coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib,
-          coalesce((select count(*) from uuid_indexes), 0)::int8 as uuid_index_count,
-          coalesce((select max(idx_bytes) from uuid_indexes), 0)::int8 as largest_uuid_index_bytes
+          coalesce((select count(*) from uuid_index_candidates), 0)::int8 as uuid_index_count,
+          coalesce((select max(idx_bytes) from top_uuid_indexes), 0)::int8 as largest_uuid_index_bytes
     gauges:
       - "*"
     statement_timeout_seconds: 15
