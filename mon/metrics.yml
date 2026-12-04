@@ -5065,6 +5065,14 @@ metrics:
       Tracks PG16+ backend subtransaction cache usage and overflows
       (PGPROC_MAX_CACHED_SUBXIDS = 64) via pg_stat_get_backend_subxact().
     sqls:
+      11: |-
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          0::int8 as overflowed_backends,
+          0::int8 as active_subxact_backends,
+          0::int8 as max_subxact_count,
+          0::float8 as max_subxact_pct_of_limit
+        where false
       16: |-
         with subx as (
           select (pg_stat_get_backend_subxact(beid)).*
@@ -5072,10 +5080,10 @@ metrics:
         )
         select /* pgwatch_generated */
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
-          count(*) filter (where overflowed)::int8 as overflowed_backends,
-          count(*) filter (where subxacts > 0)::int8 as active_subxact_backends,
-          coalesce(max(subxacts), 0)::int8 as max_subxact_count,
-          round((100.0 * coalesce(max(subxacts), 0) / 64.0)::numeric, 2)::float8 as max_subxact_pct_of_limit
+          count(*) filter (where subxact_overflowed)::int8 as overflowed_backends,
+          count(*) filter (where subxact_count > 0)::int8 as active_subxact_backends,
+          coalesce(max(subxact_count), 0)::int8 as max_subxact_count,
+          round((100.0 * coalesce(max(subxact_count), 0) / 64.0)::numeric, 2)::float8 as max_subxact_pct_of_limit
         from subx
     gauges:
       - "*"
