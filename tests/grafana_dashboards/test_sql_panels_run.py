@@ -112,6 +112,24 @@ def pgai_mon(tmp_path_factory, request):
     store = tmp_path_factory.mktemp("panel_store") / "store"
     with gzip.open(FIXTURE, "rb") as src:
         data = src.read()
+    if getattr(request, "param", None) == "pg18":
+        # PG18/pgss1.12 fixture: generic/custom and PG19-only families absent,
+        # while supported PG18 worker/buffer counters remain present.
+        series = [json.loads(line) for line in data.splitlines()]
+        absent = ("pgwatch_pg_stat_lock_", "pgwatch_pg_stat_autovacuum_scores_",
+                  "pgwatch_pg_stat_progress_repack_", "pgwatch_pg_stat_recovery_",
+                  "pgwatch_pg_stat_database_conflicts_", "pgwatch_pg_stat_subscription_stats_",
+                  "pgwatch_replication_slots_mem_exceeded_count", "pgwatch_replication_slots_slotsync_skip_count",
+                  "pgwatch_pg_stat_statements_generic_plan_calls", "pgwatch_pg_stat_statements_custom_plan_calls",
+                  "pgwatch_wal_wal_fpi_bytes", "pgwatch_wal_wal_bytes")
+        data = "".join(json.dumps(s) + "\n" for s in series
+                       if not s["metric"]["__name__"].startswith(absent)).encode()
+    if getattr(request, "param", None) == "delayed_scores":
+        series = [json.loads(line) for line in data.splitlines()]
+        for item in series:
+            if item["metric"]["__name__"].startswith("pgwatch_pg_stat_autovacuum_scores_"):
+                item.update(timestamps=[FIXTURE_END_MS - 420_000], values=[item["values"][-1]])
+        data = "".join(json.dumps(s) + "\n" for s in series).encode()
     if getattr(request, "param", None) == "slow":
         series = [json.loads(line) for line in data.splitlines()]
         series = [s for s in series if "bloat" in s["metric"]["__name__"]]
@@ -151,12 +169,93 @@ def pgai_mon(tmp_path_factory, request):
     shutil.rmtree(store, ignore_errors=True)
 
 
+def pg19_targets(url, end_ms=FIXTURE_END_MS, absent=False, interval_ms=30_000):
+    path = REPO_ROOT / "mon/grafana/dashboards/Dashboard_15_PostgreSQL_19_pgai_mon.json"
+    d = json.loads(path.read_text())
+    variables, _ = CP.resolve_variables(d, url, end_ms - 3_600_000, end_ms, {})
+    if absent:
+        # Keep real selector identities; ask for a time before ANY metric in the store.
+        end_ms -= 86_400_000
+    for p in CP.walk(d["panels"]):
+        for target in p.get("targets", []):
+            sql, left = CP.interpolate(target["url_options"]["data"], variables,
+                                       CP.builtin_vars(end_ms - 3_600_000, end_ms, interval_ms))
+            assert not left
+            result = CP.post(url, sql, fmt="csv" if target["type"] == "csv" else "objects",
+                             columns=target["columns"])
+            assert "error" not in result, (p["id"], result)
+            yield p["id"], target["refId"], result["rows"]
+
+
+def test_pg19_missing_metrics_are_empty_not_errors(pgai_mon):
+    results = list(pg19_targets(pgai_mon, absent=True))
+    assert results
+    assert all(not rows for _, _, rows in results)
+
+
+@pytest.mark.parametrize("pgai_mon", ["pg18"], indirect=True)
+def test_pg18_optional_metrics(pgai_mon):
+    results = {(pid, ref): rows for pid, ref, rows in pg19_targets(pgai_mon)}
+    for (pid, ref), rows in results.items():
+        assert bool(rows) == (pid in (202, 203)), (pid, ref, rows[:1])
+
+
+@pytest.mark.parametrize("pgai_mon", ["delayed_scores"], indirect=True)
+def test_pg19_scores_tolerate_a_late_scrape(pgai_mon):
+    rows = next(rows for pid, ref, rows in pg19_targets(pgai_mon) if pid == 401)
+    assert [(r["relname"], r["score"]) for r in rows] == [("t120", 7), ("t119", 3)]
+
+
+def test_pg19_rates_at_five_second_grafana_resolution(pgai_mon):
+    expected = {(101, "A"): 0.1, (102, "A"): 0.2, (103, "A"): 0.3,
+                (201, "A"): 0.2, (201, "B"): 0.3, (202, "A"): 0.1,
+                (202, "B"): 2 / 30, (203, "A"): 1 / 30}
+    seen = set()
+    for pid, ref, rows in pg19_targets(pgai_mon, interval_ms=5000):
+        if (pid, ref) in expected:
+            seen.add((pid, ref))
+            assert rows and len(rows) == 721
+            assert all(r["value"] == pytest.approx(expected[pid, ref]) for r in rows)
+            if pid >= 201:
+                assert all("other_database" not in r["__series"] for r in rows)
+    assert seen == set(expected)
+
+
+def test_pg19_values_and_identity(pgai_mon):
+    results = {(pid, ref): rows for pid, ref, rows in pg19_targets(pgai_mon)}
+    assert all(results.values())
+    shares = results[302, "A"]
+    assert {round(row["value"], 6) for row in shares} == {25, 50}
+    assert len(shares) == 2 * len({r["time"] for r in shares})  # no cross-identity join
+    scores = results[401, "A"]
+    assert [(r["relname"], r["score"]) for r in scores] == [("t120", 7), ("t119", 3)]
+    assert scores[0]["schemaname"] == "app"
+    assert scores[0]["for_wraparound"] == 0
+    repack = results[501, "A"][0]
+    assert repack["heap_blks_scanned"] == 500
+    assert repack["heap_blks_total"] == 1000
+    assert repack["phase"] == "seq scanning heap"
+    assert repack["relname"] == "app.t119" and repack["scanned_pct"] == 50
+    other = results[501, "A"][1]
+    assert other["relname"] == "app.t120" and other["scanned_pct"] is None
+    assert other["heap_blks_scanned"] == 1000
+    recovery = results[601, "A"][0]
+    assert recovery["pause_state"] == "not paused" and recovery["promote_triggered"] == 0
+    assert recovery["last_replayed_end_lsn"] == 102590
+    assert recovery["replay_end_lsn"] == 102690
+    assert recovery["last_replayed_tli"] == 2
+    assert recovery["recovery_last_xact_time"] == FIXTURE_END_MS
+    assert all(r["value"] == pytest.approx(4) for r in results[603, "A"])
+    assert all(row["value"] >= 0 for row in results[101, "A"])
+
+
+
 def test_every_panel_has_data(pgai_mon, tmp_path):
     out = tmp_path / "panels.json"
     rc = CP.main(["--url", pgai_mon, "--now-ms", str(FIXTURE_END_MS), "--var", f"query_id={QUERY_ID}",
                   "--json", str(out), "--quiet"])
     results = json.loads(out.read_text())
-    assert len(results) == 16
+    assert len(results) == 17
     bad = [(r["file"], p["panel"], p["title"], p["class"],
             [t.get("error") for t in p["targets"] if t.get("error")])
            for r in results for p in r["panels"] if p["class"] not in ("data", "none")]
