@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring v4's wait-event sampler no longer counts its own session. Its query is active while it runs, so every scrape added one `CPU*` active session to the monitored database: an idle server showed a constant 1.0 on dashboards 01 and 04, and on a 1 vCPU host Database health reported load above the vCPU count. The sampler now counts its own session as 0 and keeps its row (`CPU*`, no query ID), so an idle node (the sampler's database) still has a sample at every scrape and reads 0 active sessions (it was about 1.0), never missing data: the daily AAS collection stores 0 for an idle window, K005 reports 0 WAL waits, and N001 leaves out wait events and queries that were never active. The sampler's own query no longer appears among the top CPU queries (postgres-ai/postgresai#565).
+
 - Monitoring v4 supports PostgreSQL 14–19, with native PG18/19 metrics and a live PG19 compatibility gate covering monitoring-role permissions and pg_stat_statements extension upgrades (postgresai#570).
 
 - Monitoring v4's grouped wait-event charts (dashboard 04 "Active session history by event type" and "... by event type and event", dashboard 03 "Active session history") show the 20 series with the most active sessions over the range and sum the rest per wait event type into `<type> - $other$` (a type with one series past the 20 keeps it). The stack keeps its height and colors, and on long ranges the charts keep more time detail. They used to fill every series at every time step first: on a node with about 3,400 query IDs a day, dashboard 04 at 24 hours and 7 days ran the SQL reader out of memory (`413 out_of_memory`) and restarted it, failing the queries beside it too (postgres-ai/postgresai#545).
