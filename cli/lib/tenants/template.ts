@@ -194,9 +194,13 @@ export function composeFile(h: HostSettings, t: TenantSpec): string {
         mem_limit: "384m",
         read_only: true,
         // HOME is where DuckDB installs and loads its extensions (icu, ...): it must allow exec
-        // (Docker mounts a tmpfs noexec unless told exec),
-        // unlike /tmp (the writer's HOME is its data directory).
-        tmpfs: ["/tmp:noexec,nosuid,nodev,size=128m", "/home/pgai:exec,nosuid,nodev,size=64m"],
+        // (Docker mounts a tmpfs noexec unless told exec) and be owned by the tenant uid (otherwise
+        // Docker creates /home/pgai as 0755 root:root and the tenant gets Permission denied creating
+        // /home/pgai/.duckdb, #578), unlike /tmp (the writer's HOME is its data directory).
+        tmpfs: [
+          "/tmp:noexec,nosuid,nodev,size=128m",
+          `/home/pgai:exec,nosuid,nodev,size=64m,uid=${t.uid},gid=${t.uid},mode=0700`,
+        ],
         environment: {
           HOME: "/home/pgai",
           PGAI_MON_TOKEN_FILE: "/run/pgai/mon.token",
