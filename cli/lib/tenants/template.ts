@@ -48,9 +48,10 @@ export const UID_BASE = 70000;
 /**
  * One checkup report run (the VM box's postgres-reports.sh loop, once): the
  * pgai-mon read token and the box token are read from their files here, and
- * --use-current-time is passed when REPORT_FIRST=1 (the first report's window
- * ends now; later ones are hour-aligned). Doubled dollars escape compose
- * interpolation.
+ * when REPORT_FIRST=1 it waits for initial settings/db_stats samples via
+ * reporter.wait_ready (up to 5 min) and passes --use-current-time (the first
+ * report's window ends now; later ones are hour-aligned). Doubled dollars
+ * escape compose interpolation.
  */
 export const REPORT_SCRIPT = [
   "cfg=/app/.pgwatch-config",
@@ -58,7 +59,7 @@ export const REPORT_SCRIPT = [
   // the API token goes to the reporter in its environment, never in argv (ps shows argv to the whole host)
   'export PGAI_API_TOKEN="$$(sed -n "s/^api_key=//p" "$$cfg" | head -n 1)"',
   'project="$$(sed -n "s/^project_name=//p" "$$cfg" | head -n 1)"',
-  'first=""; [ "$${REPORT_FIRST:-0}" = 1 ] && first=--use-current-time',
+  'first=""; if [ "$${REPORT_FIRST:-0}" = 1 ]; then first=--use-current-time; python -m reporter.wait_ready "$$PGAI_MON_URL" /app/instances.yml 300 15 || true; fi',
   // it writes per-query files into the working directory: /tmp, the container's one writable place
   'cd /tmp',
   'exec python -m reporter.postgres_reports --mon-url "$$PGAI_MON_URL" --output /tmp/reports.json $$first --api-url "$$REPORTER_API_URL" --project-name "$$project"',
