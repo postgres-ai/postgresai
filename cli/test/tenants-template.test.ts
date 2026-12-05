@@ -87,11 +87,17 @@ describe("frozen tenant reader", () => {
     const d = yaml.load(composeFile(h, spec)) as any;
     const r = d.services["pgai-mon-reader"];
     expect(r.profiles).toEqual(["reader"]);
-    // DuckDB loads its extensions from HOME: a noexec HOME failed every query (found by story F2)
+    // DuckDB loads its extensions from HOME: a noexec HOME failed every query (found by story F2),
+    // and without uid/gid/mode Docker mounts /home/pgai as 0755 root:root so the tenant uid gets
+    // Permission denied creating /home/pgai/.duckdb when autoloading extensions like icu (#578).
     const home = (r.tmpfs as string[]).find((m) => m.startsWith(`${r.environment.HOME}:`));
     expect(home).toBeDefined();
+    const homeOpts = home!.split(":")[1].split(",");
     // Docker mounts a tmpfs noexec unless "exec" is given
-    expect(home!.split(":")[1].split(",")).toContain("exec");
+    expect(homeOpts).toContain("exec");
+    expect(homeOpts).toContain(`uid=${spec.uid}`);
+    expect(homeOpts).toContain(`gid=${spec.uid}`);
+    expect(homeOpts).toContain("mode=0700");
     expect(r.networks.default.aliases).toEqual(["pgai-mon"]);
     expect(r.read_only).toBe(true);
     expect(r.volumes).toContain("/etc/pgai/tenants/t70002/reader.yml:/etc/pgai-mon/pgai-mon.yml:ro");
