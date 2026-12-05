@@ -15,6 +15,7 @@ import type {
   DataQuality,
   ForecastConePoint,
   ForecastResult,
+  ObservedSeriesPoint,
   TimeSeriesPoint,
 } from "./types";
 
@@ -353,8 +354,14 @@ export function forecastTimeToLimit(
     else if (slopePerDay > 0) daysSoftP50 = Math.min(MAX_DAYS, Math.round((opts.softLimit - currentValue) / slopePerDay));
   }
 
+  let observedPoints: ObservedSeriesPoint[] | undefined;
   let projectedPoints: ForecastConePoint[] | undefined;
   if (opts.includeConePoints) {
+    observedPoints = regime.slice(-45).map((p) => ({
+      date: new Date(p.ts).toISOString().slice(0, 10),
+      ts: p.ts,
+      value: p.value,
+    }));
     const horizon = opts.coneHorizonDays ?? 180;
     const stepDays = Math.max(1, Math.round(horizon / 18));
     projectedPoints = [];
@@ -396,6 +403,7 @@ export function forecastTimeToLimit(
     days_to_soft_limit_p50: daysSoftP50,
     soft_breach_date_p50: daysSoftP50 !== null ? addDaysIso(lastPt.ts, daysSoftP50) : null,
     confidence_note: parts.join("; "),
+    ...(observedPoints ? { observed_points: observedPoints } : {}),
     ...(projectedPoints ? { projected_points: projectedPoints } : {}),
   };
 }

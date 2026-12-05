@@ -54,6 +54,13 @@ export interface TimeSeriesPoint {
   value: number;
 }
 
+export interface ObservedSeriesPoint {
+  /** ISO date (YYYY-MM-DD) */
+  date: string;
+  ts: number;
+  value: number;
+}
+
 export interface ForecastConePoint {
   /** ISO date (YYYY-MM-DD) */
   date: string;
@@ -85,6 +92,7 @@ export interface ForecastResult {
   days_to_soft_limit_p50: number | null;
   soft_breach_date_p50: string | null;
   confidence_note: string;
+  observed_points?: ObservedSeriesPoint[];
   projected_points?: ForecastConePoint[];
 }
 
