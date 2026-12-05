@@ -6,7 +6,8 @@ import { composeFile, REPORT_SCRIPT } from "../lib/tenants/template";
 const t = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 describe("daily checkup reports", () => {
-  test("the first report waits for data, then runs", () => {
+  test("the first report waits 3 minutes (matching VM boxes), then runs", () => {
+    expect(FIRST_REPORT_AFTER_MS).toBe(3 * 60_000);
     const started = Date.parse("2026-12-04T10:00:00Z");
     const startedAt = new Date(started).toISOString();
     expect(reportDue({ tenantId: t, startedAt, lastReportAt: null, now: started + FIRST_REPORT_AFTER_MS - 1 })).toBe(false);
@@ -28,9 +29,10 @@ describe("daily checkup reports", () => {
     expect(minutes.size).toBeGreaterThan(40);
   });
 
-  test("the reporter gets its API token in the environment, never in argv, and runs from writable /tmp (found by stories S8/S11)", () => {
+  test("the reporter gets its API token in the environment, never in argv, waits for data on first run, and runs from writable /tmp (found by stories S8/S11)", () => {
     expect(REPORT_SCRIPT).not.toContain("--token");
     expect(REPORT_SCRIPT).toContain("export PGAI_API_TOKEN=");
+    expect(REPORT_SCRIPT).toContain("python -m reporter.wait_ready");
     expect(REPORT_SCRIPT).toContain("cd /tmp; exec python -m reporter.postgres_reports");
   });
 
