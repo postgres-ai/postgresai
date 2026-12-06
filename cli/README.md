@@ -9,7 +9,8 @@ checkups, and an MCP server for humans and AI agents.
 
 Run `npx pgai skills` to install the bundled PostgresAI skill offline, without login.
 Global installation is the default; installed agents are auto-detected (fallback: Claude + universal).
-Use `--project` for the current directory or `--agent claude,agy,codex,cursor,universal` (`all` selects all).
+Use `--project` for the current directory or `--agent claude,agy,codex,cursor,opencode,universal` (`all` selects all).
+OpenCode uses `~/.config/opencode/skills` globally and `.agents/skills` in projects; custom config paths are not resolved. Auto-detection skips symlinked OpenCode config directories.
 Repeat `-a` to select more agents; names are case-insensitive. An optional skill name (e.g. `skills install postgresai`) selects a bundled skill.
 Shared project paths are written once. `skills list` shows installation status; `skills remove` removes the skill.
 Use `--dry-run --json` to inspect exact paths without writing. Links to another selected managed target inside the same scope are reported as `linked` and left untouched (including on remove). Other symlinked targets are refused;
@@ -24,7 +25,7 @@ an organization, then choose **Set up with your AI agent**. Follow the generated
 prompt to connect your PostgreSQL database and set up monitoring. For a billed monitoring box,
 confirm the subscription price and provide a payment method before deployment.
 
-Give Claude Code, Codex, or another coding agent the
+Give Claude Code, Codex, Cursor, OpenCode, or Google Antigravity the
 [PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/.claude/skills/postgresai/SKILL.md)
 and the [agent documentation index](https://postgres.ai/llms.txt).
 The skill guides monitoring setup and diagnosis using wait events, Active Session

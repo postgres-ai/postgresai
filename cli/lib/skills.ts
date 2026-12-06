@@ -11,6 +11,7 @@ const AGENTS = {
   antigravity: { home: ".gemini", global: ".gemini/config/skills", project: ".agents/skills", bin: "agy" },
   codex: { home: ".codex", global: ".codex/skills", project: ".agents/skills", bin: "codex" },
   cursor: { home: ".cursor", global: ".cursor/skills", project: ".cursor/skills", bin: "cursor" },
+  opencode: { home: ".config/opencode", global: ".config/opencode/skills", project: ".agents/skills", bin: "opencode" },
   universal: { home: ".agents", global: ".agents/skills", project: ".agents/skills", bin: "" },
 } as const;
 export type Agent = keyof typeof AGENTS;
@@ -35,6 +36,14 @@ export function validateSkillName(name: string): void {
 export function detectAgents(env: SkillsEnvironment): Agent[] {
   const found = (Object.keys(AGENTS) as Agent[]).filter((agent) => {
     const spec = AGENTS[agent];
+    // Dotfile managers may link either OpenCode config ancestor. Do not select
+    // a destination that the installer refuses, or suppress the safe fallback.
+    // Explicit --agent opencode still reports the ordinary symlink error.
+    if (agent === "opencode") {
+      try {
+        if ([".config", spec.home].some((dir) => stat(path.join(env.home, dir))?.isSymbolicLink())) return false;
+      } catch { return false; /* inaccessible or non-directory config ancestor */ }
+    }
     const directories = agent === "antigravity"
       ? [".gemini/antigravity-cli", ".gemini/config", ".gemini/antigravity"] : [spec.home];
     for (const dir of directories) {
@@ -60,7 +69,7 @@ function selectAgents(value: string | undefined, env: SkillsEnvironment): Agent[
   const selected = value.split(",").map((s) => s.trim().toLowerCase()).map((s) => s === "agy" ? "antigravity" : s);
   for (const name of selected) {
     if (name !== "all" && !Object.hasOwn(AGENTS, name)) {
-      throw new Error(`Unknown agent '${name}'. Choose claude, antigravity (agy), codex, cursor, universal, or all.`);
+      throw new Error(`Unknown agent '${name}'. Choose claude, antigravity (agy), codex, cursor, opencode, universal, or all.`);
     }
   }
   return [...new Set(selected.flatMap((name) => name === "all" ? Object.keys(AGENTS) as Agent[] : [name as Agent]))];
@@ -218,7 +227,7 @@ export function registerSkillsCommand(program: Command): void {
   function configure(cmd: Command, action: SkillsAction) {
     cmd.argument("[skill]", "bundled skill name (default: all)").addOption(new Option("-g, --global", "use home-directory agent paths (default)"))
       .addOption(new Option("-p, --project", "use current-directory project paths"))
-      .option("-a, --agent <agents>", "comma-separated claude, antigravity/agy, codex, cursor, universal, all (repeatable; default: auto-detect)", (value: string, previous?: string) => previous === undefined ? value : `${previous},${value}`)
+      .option("-a, --agent <agents>", "comma-separated claude, antigravity/agy, codex, cursor, opencode, universal, all (repeatable; default: auto-detect)", (value: string, previous?: string) => previous === undefined ? value : `${previous},${value}`)
       .option("--json", "output machine-readable JSON")
       .action((skill: string | undefined, _opts, cmd: Command) => {
         const opts = cmd.optsWithGlobals<SkillsOptions>();

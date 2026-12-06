@@ -28,10 +28,10 @@ Works with **Supabase** · **AWS RDS (incl. PrivateLink) / Aurora (direct)** · 
 
 The commands below target Monitoring v4; see [installation versions](#installation-versions) for release-channel requirements.
 
-Give your AI coding agent (Claude Code, Codex, Cursor) one command and let it connect, monitor, and diagnose your Postgres:
+Give your AI coding agent (Claude Code, Codex, Cursor, OpenCode, Google Antigravity) one command and let it connect, monitor, and diagnose your Postgres:
 
 ```bash
-npx skills add postgres-ai/postgresai --skill postgresai
+npx pgai skills
 ```
 
 Or start a local demo with sample Postgres traffic (requires Docker):
@@ -53,7 +53,7 @@ Monitoring v4 combines collection, Parquet storage, and SQL querying in one Rust
 | **Footprint** | 10 containers (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; supporting services in Compose |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
 | **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`pgai mon sql`) |
-| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx skills add`), **17-tool MCP server**, and SQL over metrics |
+| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
 
 ## Architecture
 
@@ -76,10 +76,10 @@ The unversioned `npx pgai` commands, global MCP installation, agent-guided deplo
 ### 1. With your AI coding agent (fastest)
 
 ```bash
-npx skills add postgres-ai/postgresai --skill postgresai
+npx pgai skills
 ```
 
-Requires Node.js 22.20+ for `npx skills`. Your agent loads [`.claude/skills/postgresai/SKILL.md`](.claude/skills/postgresai/SKILL.md) and guides authentication, read-only database setup (`postgres_ai_mon`), Cloud or self-hosted deployment, and root-cause analysis.
+Requires Node.js 18+ for `npx pgai skills`. Your agent loads [`.claude/skills/postgresai/SKILL.md`](.claude/skills/postgresai/SKILL.md) and guides authentication, read-only database setup (`postgres_ai_mon`), Cloud or self-hosted deployment, and root-cause analysis.
 
 Prefer starting in the browser? Open [PostgresAI Console](https://console.postgres.ai/addorg) and choose **Set up with your AI agent**.
 
