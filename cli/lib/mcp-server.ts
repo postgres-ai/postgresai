@@ -543,6 +543,24 @@ export async function handleToolCall(
     }
 
     // Cliffs & Walls + unified monitoring query tools
+    const VALID_CLOUD_PLATFORMS = new Set<CloudPlatform>([
+      "aws_rds",
+      "aws_aurora",
+      "gcp_cloudsql",
+      "supabase",
+      "azure_flex",
+      "self_hosted",
+    ]);
+    const parsePlatformArg = (raw: unknown): { value?: CloudPlatform; error?: string } => {
+      if (raw === undefined || raw === null) return {};
+      const s = String(raw).trim();
+      if (!s) return {};
+      if (!VALID_CLOUD_PLATFORMS.has(s as CloudPlatform)) {
+        return { error: `Invalid platform '${s}'. Allowed: ${[...VALID_CLOUD_PLATFORMS].join(", ")}` };
+      }
+      return { value: s as CloudPlatform };
+    };
+
     if (toolName === "list_walls_and_cliffs") {
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
@@ -551,11 +569,8 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
-      const VALID_PLATFORMS = new Set(["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"]);
-      const platform = args.platform !== undefined ? String(args.platform) : undefined;
-      if (platform && !VALID_PLATFORMS.has(platform)) {
-        return { content: [{ type: "text", text: `Invalid platform '${platform}'. Allowed: ${[...VALID_PLATFORMS].join(", ")}` }], isError: true };
-      }
+      const plat = parsePlatformArg(args.platform);
+      if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -565,7 +580,7 @@ export async function handleToolCall(
         instanceId,
         orgId: scope.orgScope?.id,
         historyDays,
-        platform: platform as CloudPlatform | undefined,
+        platform: plat.value,
         includeConePoints: Boolean(args.include_cone_points),
       });
       const includeSafe = args.include_safe === true;
@@ -590,11 +605,8 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
-      const VALID_PLATFORMS = new Set(["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"]);
-      const platform = args.platform !== undefined ? String(args.platform) : undefined;
-      if (platform && !VALID_PLATFORMS.has(platform)) {
-        return { content: [{ type: "text", text: `Invalid platform '${platform}'. Allowed: ${[...VALID_PLATFORMS].join(", ")}` }], isError: true };
-      }
+      const plat = parsePlatformArg(args.platform);
+      if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -604,7 +616,7 @@ export async function handleToolCall(
         instanceId,
         orgId: scope.orgScope?.id,
         historyDays,
-        platform: platform as CloudPlatform | undefined,
+        platform: plat.value,
         includeConePoints: true,
       });
       const needle = itemId.toLowerCase();

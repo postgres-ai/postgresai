@@ -27,7 +27,8 @@ function num(v: unknown): number | null {
 function parseSettingBytes(setting: string | undefined, unit: string | undefined): number | undefined {
   if (!setting) return undefined;
   const n = Number(setting);
-  if (!Number.isFinite(n) || n < 0) return undefined;
+  if (!Number.isFinite(n)) return undefined;
+  if (n < 0) return n; // Preserve PostgreSQL sentinel values like -1 (unlimited) without unit scaling
   switch (unit) {
     case "8kB":
       return n * 8192;
@@ -112,8 +113,8 @@ export async function collectDirectCliffsReport(
 
   await client.connect();
   try {
-    // Defense-in-depth: pin search_path, enforce read-only, and bound lock wait to 500ms
-    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on; set lock_timeout = '500ms'");
+    // Defense-in-depth: pin search_path and enforce read-only before reading pg_settings
+    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on");
     const verRows = (await safeQuery(
       client,
       "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
@@ -130,7 +131,7 @@ export async function collectDirectCliffsReport(
     const roles = roleRows.map((r) => String(r.rolname));
     const platform = opts.platform ?? detectPlatform(opts.connectionString, roles);
 
-    // Settings
+    // Read server settings BEFORE applying session lock_timeout so C11 sees the real server lock_timeout
     const settingRows = (await safeQuery(
       client,
       `select name, setting, unit from pg_settings where name in (
@@ -143,6 +144,8 @@ export async function collectDirectCliffsReport(
         'autovacuum_max_workers'
       )`,
     )) ?? [];
+    // Bound relation lock waits for all subsequent catalog/size queries
+    await client.query("set lock_timeout = '500ms'");
     const settingMap = new Map<string, { setting: string; unit?: string }>();
     for (const r of settingRows) {
       settingMap.set(String(r.name), {
@@ -345,17 +348,20 @@ export async function collectDirectCliffsReport(
       }
     }
 
-    // Parse int4 headroom
-    const topInt4: Int4HeadroomEntry[] = (int4Rows ?? []).map((r) => ({
-      schema: String(r.tag_schema ?? ""),
-      sequence: String(r.tag_sequence ?? ""),
-      table: String(r.tag_table ?? ""),
-      column: String(r.tag_column ?? ""),
-      col_type: String(r.tag_col_type ?? ""),
-      last_value: num(r.last_value) ?? 0,
-      max_value: num(r.max_value) ?? 2_147_483_647,
-      used_pct: num(r.used_pct) ?? 0,
-    }));
+    // Parse int4 headroom (undefined on query failure so W3 reports unknown, not safe)
+    const topInt4: Int4HeadroomEntry[] | undefined =
+      int4Rows === null
+        ? undefined
+        : int4Rows.map((r) => ({
+            schema: String(r.tag_schema ?? ""),
+            sequence: String(r.tag_sequence ?? ""),
+            table: String(r.tag_table ?? ""),
+            column: String(r.tag_column ?? ""),
+            col_type: String(r.tag_col_type ?? ""),
+            last_value: num(r.last_value) ?? 0,
+            max_value: num(r.max_value) ?? 2_147_483_647,
+            used_pct: num(r.used_pct) ?? 0,
+          }));
 
     // Parse SLRU hit ratios (require >= 1,000 total reads so cold-start dev instances don't false-positive)
     const slruHit = (nameNeedle: string): number | null => {
