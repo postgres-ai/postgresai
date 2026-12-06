@@ -12,16 +12,16 @@ an organization, then choose **Set up with your AI agent**. Follow the generated
 prompt to connect your PostgreSQL database and set up monitoring. For a billed monitoring box,
 confirm the subscription price and provide a payment method before deployment.
 
-Give Claude Code, Codex, or another coding agent the
+Give Claude Code, Codex, Cursor, OpenCode, or Google Antigravity the
 [PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/.claude/skills/postgresai/SKILL.md)
 and the [agent documentation index](https://postgres.ai/llms.txt).
 The skill guides monitoring setup and diagnosis using wait events, Active Session
 History (ASH), daily checkups, and prioritized Issues with recommendations.
 
-Install the skill for your agent (the `skills` installer requires Node.js 22.20+):
+Install the bundled skill for your agent (requires Node.js 18+):
 
 ```bash
-npx skills add postgres-ai/postgresai --skill postgresai
+npx pgai skills
 ```
 
 ### MCP setup

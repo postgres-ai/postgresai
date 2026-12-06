@@ -32,24 +32,35 @@ describe("bundled skills and paths", () => {
     expect(second.skipped).toEqual(result.installed);
     expect(fs.statSync(result.installed[0]).mtimeMs).toBe(time);
   });
-  for (const [agent, relative] of Object.entries({ claude: ".claude/skills", antigravity: ".gemini/config/skills", agy: ".gemini/config/skills", codex: ".codex/skills", cursor: ".cursor/skills", universal: ".agents/skills" })) {
+  for (const [agent, relative] of Object.entries({ claude: ".claude/skills", antigravity: ".gemini/config/skills", agy: ".gemini/config/skills", codex: ".codex/skills", cursor: ".cursor/skills", opencode: ".config/opencode/skills", universal: ".agents/skills" })) {
     test(`explicit ${agent} global path`, () => {
       const env = sandbox();
       expect(runSkills("install", { agent, global: true }, env).installed).toEqual([path.join(env.home, relative, "postgresai/SKILL.md")]);
     });
   }
+  test("OpenCode project install, list and remove use the shared path", () => {
+    const env = sandbox();
+    const options = { agent: "opencode", project: true };
+    const file = path.join(env.cwd, ".agents/skills/postgresai/SKILL.md");
+    expect(runSkills("install", options, env).installed).toEqual([file]);
+    expect(fs.readFileSync(file, "utf8")).toBe(canonical);
+    expect(runSkills("list", options, env).targets[0].status).toBe("installed");
+    expect(runSkills("remove", options, env).removed).toEqual([file]);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.readdirSync(env.home)).toEqual([]);
+  });
   test("project all deduplicates shared paths and leaves home untouched", () => {
     const env = sandbox();
     const result = runSkills("install", { agent: "all,agy,codex", project: true }, env);
     expect(result.installed).toHaveLength(3);
-    expect(result.targets.find((t) => t.path.includes(".agents"))?.agents).toEqual(["antigravity", "codex", "universal"]);
+    expect(result.targets.find((t) => t.path.includes(".agents"))?.agents).toEqual(["antigravity", "codex", "opencode", "universal"]);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
   test("dry-run creates nothing and includes exact paths", () => {
     const env = sandbox();
     const result = runSkills("install", { agent: "all", dryRun: true }, env);
     expect(result.dry_run).toBe(true);
-    expect(result.targets).toHaveLength(5);
+    expect(result.targets).toHaveLength(6);
     expect(result.installed).toEqual([]);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
@@ -82,19 +93,49 @@ describe("bundled skills and paths", () => {
 });
 
 describe("detection", () => {
-  for (const [dir, agent] of [[".claude", "claude"], [".gemini/config", "antigravity"], [".codex", "codex"], [".cursor", "cursor"], [".agents", "universal"]] as const) {
+  for (const [dir, agent] of [[".claude", "claude"], [".gemini/config", "antigravity"], [".codex", "codex"], [".cursor", "cursor"], [".config/opencode", "opencode"], [".agents", "universal"]] as const) {
     test(`detect ${dir}`, () => {
       const env = sandbox(); fs.mkdirSync(path.join(env.home, dir), { recursive: true });
       expect(detectAgents(env)).toEqual([agent]);
     });
   }
-  for (const [bin, agent] of [["claude", "claude"], ["agy", "antigravity"], ["codex", "codex"], ["cursor", "cursor"]] as const) {
+  for (const [bin, agent] of [["claude", "claude"], ["agy", "antigravity"], ["codex", "codex"], ["cursor", "cursor"], ["opencode", "opencode"]] as const) {
     test(`detect executable ${bin}, not plain file`, () => {
       const env = sandbox(); const file = path.join(env.path, bin);
       fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
       expect(detectAgents(env)).toEqual(["claude", "universal"]);
       fs.chmodSync(file, 0o755);
       expect(detectAgents(env)).toEqual([agent]);
+    });
+  }
+  test("non-directory .config does not break detection", () => {
+    const env = sandbox(); fs.writeFileSync(path.join(env.home, ".config"), "file");
+    expect(detectAgents(env)).toEqual(["claude", "universal"]);
+  });
+  test("bare .config does not imply OpenCode", () => {
+    const env = sandbox(); fs.mkdirSync(path.join(env.home, ".config"));
+    expect(detectAgents(env)).toEqual(["claude", "universal"]);
+  });
+  for (const relative of [".config", ".config/opencode"]) {
+    test(`linked ${relative} preserves safe fallback even with OpenCode on PATH`, () => {
+      const env = sandbox();
+      const destination = path.join(env.cwd, "dotfiles");
+      fs.mkdirSync(path.join(destination, "opencode"), { recursive: true });
+      const link = path.join(env.home, relative);
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(destination, link);
+      fs.writeFileSync(path.join(env.path, "opencode"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      expect(detectAgents(env)).toEqual(["claude", "universal"]);
+      const result = runSkills("install", {}, env);
+      expect(result.errors).toEqual([]);
+      expect(result.installed).toEqual([
+        path.join(env.home, ".claude/skills/postgresai/SKILL.md"),
+        path.join(env.home, ".agents/skills/postgresai/SKILL.md"),
+      ]);
+      expect(fs.readdirSync(destination)).toEqual(["opencode"]);
+      expect(runSkills("install", { agent: "opencode" }, env).errors[0].message).toContain("Refusing symlink");
+      fs.mkdirSync(path.join(env.home, ".codex"));
+      expect(detectAgents(env)).toEqual(["claude", "codex", "universal"]);
     });
   }
   test("plain Gemini CLI does not suppress fallback", () => {
@@ -199,7 +240,7 @@ describe("CLI integration signed out with network forbidden", () => {
       const env = sandbox(); const result = cli(env, [...args, "--json", "--agent", "all"]);
       expect(result.status).toBe(0);
       const value = JSON.parse(result.stdout);
-      expect(value.installed).toHaveLength(args.includes("--project") ? 3 : 5);
+      expect(value.installed).toHaveLength(args.includes("--project") ? 3 : 6);
       expect(value.installed.every((file: string) => fs.readFileSync(file, "utf8") === canonical)).toBe(true);
       expect(result.stderr).toBe("");
     });
