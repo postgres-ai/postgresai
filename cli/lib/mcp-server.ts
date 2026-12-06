@@ -551,6 +551,11 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const VALID_PLATFORMS = new Set(["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"]);
+      const platform = args.platform !== undefined ? String(args.platform) : undefined;
+      if (platform && !VALID_PLATFORMS.has(platform)) {
+        return { content: [{ type: "text", text: `Invalid platform '${platform}'. Allowed: ${[...VALID_PLATFORMS].join(", ")}` }], isError: true };
+      }
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -560,7 +565,7 @@ export async function handleToolCall(
         instanceId,
         orgId: scope.orgScope?.id,
         historyDays,
-        platform: args.platform ? (String(args.platform) as CloudPlatform) : undefined,
+        platform: platform as CloudPlatform | undefined,
         includeConePoints: Boolean(args.include_cone_points),
       });
       const includeSafe = args.include_safe === true;
@@ -585,6 +590,11 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const VALID_PLATFORMS = new Set(["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"]);
+      const platform = args.platform !== undefined ? String(args.platform) : undefined;
+      if (platform && !VALID_PLATFORMS.has(platform)) {
+        return { content: [{ type: "text", text: `Invalid platform '${platform}'. Allowed: ${[...VALID_PLATFORMS].join(", ")}` }], isError: true };
+      }
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -594,16 +604,14 @@ export async function handleToolCall(
         instanceId,
         orgId: scope.orgScope?.id,
         historyDays,
-        platform: args.platform ? (String(args.platform) as CloudPlatform) : undefined,
+        platform: platform as CloudPlatform | undefined,
         includeConePoints: true,
       });
       const needle = itemId.toLowerCase();
       const exact = report.items.find((i) => i.id.toLowerCase() === needle);
       const prefixMatches = exact
         ? [exact]
-        : report.items.filter(
-            (i) => i.id.toLowerCase().startsWith(needle + "_") || i.id.toLowerCase().startsWith(needle),
-          );
+        : report.items.filter((i) => i.id.toLowerCase().startsWith(needle + "_"));
       if (prefixMatches.length !== 1) {
         const hint =
           prefixMatches.length > 1

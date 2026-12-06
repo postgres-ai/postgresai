@@ -27,7 +27,7 @@ function num(v: unknown): number | null {
 function parseSettingBytes(setting: string | undefined, unit: string | undefined): number | undefined {
   if (!setting) return undefined;
   const n = Number(setting);
-  if (!Number.isFinite(n)) return undefined;
+  if (!Number.isFinite(n) || n < 0) return undefined;
   switch (unit) {
     case "8kB":
       return n * 8192;
@@ -74,12 +74,12 @@ function detectPlatform(connectionString: string, roles: string[]): CloudPlatfor
   return "self_hosted";
 }
 
-async function safeQuery(client: Client, sql: string): Promise<Record<string, unknown>[]> {
+async function safeQuery(client: Client, sql: string): Promise<Record<string, unknown>[] | null> {
   try {
     const res = await client.query(sql);
     return (res.rows as Record<string, unknown>[]) ?? [];
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -87,13 +87,13 @@ async function runEmbeddedMetric(
   client: Client,
   metricName: string,
   pgMajor: number,
-): Promise<Record<string, unknown>[]> {
+): Promise<Record<string, unknown>[] | null> {
   try {
     const sql = getMetricSql(metricName, pgMajor);
-    if (!sql) return [];
+    if (!sql) return null;
     return await safeQuery(client, sql);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -112,26 +112,26 @@ export async function collectDirectCliffsReport(
 
   await client.connect();
   try {
-    // Defense-in-depth: pin search_path to pg_catalog and enforce read-only transactions
-    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on");
-    const verRows = await safeQuery(
+    // Defense-in-depth: pin search_path, enforce read-only, and bound lock wait to 500ms
+    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on; set lock_timeout = '500ms'");
+    const verRows = (await safeQuery(
       client,
       "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
-    );
+    )) ?? [];
     const pgVersion = String(verRows[0]?.server_version ?? "16.0");
     const pgMajor = parsePgMajor(verRows[0]?.server_version_num as number | string | undefined ?? pgVersion);
     const database = String(verRows[0]?.db ?? "");
 
     // Detect platform from roles
-    const roleRows = await safeQuery(
+    const roleRows = (await safeQuery(
       client,
       "select rolname from pg_roles where rolname in ('rdsadmin', 'cloudsqladmin', 'supabase_admin', 'azure_pg_admin')",
-    );
+    )) ?? [];
     const roles = roleRows.map((r) => String(r.rolname));
     const platform = opts.platform ?? detectPlatform(opts.connectionString, roles);
 
     // Settings
-    const settingRows = await safeQuery(
+    const settingRows = (await safeQuery(
       client,
       `select name, setting, unit from pg_settings where name in (
         'max_connections', 'reserved_connections', 'superuser_reserved_connections',
@@ -142,7 +142,7 @@ export async function collectDirectCliffsReport(
         'lock_timeout', 'deadlock_timeout', 'max_slot_wal_keep_size',
         'autovacuum_max_workers'
       )`,
-    );
+    )) ?? [];
     const settingMap = new Map<string, { setting: string; unit?: string }>();
     for (const r of settingRows) {
       settingMap.set(String(r.name), {
@@ -326,14 +326,14 @@ export async function collectDirectCliffsReport(
         bytes: num(obj.bytes),
       };
     };
-    const largestRel = parseTaggedSize(relSizeRows[0]?.largest_rel);
-    const largestUuidIdx = parseTaggedSize(relSizeRows[0]?.largest_uuid_idx);
+    const largestRel = parseTaggedSize(relSizeRows?.[0]?.largest_rel);
+    const largestUuidIdx = parseTaggedSize(relSizeRows?.[0]?.largest_uuid_idx);
 
     // Parse wraparound
     let maxXidAge: number | null = null;
     let maxXidDb: string | null = null;
     let maxMxidAge: number | null = null;
-    for (const r of wrapRows) {
+    for (const r of wrapRows ?? []) {
       const xa = num(r.age_datfrozenxid);
       if (xa !== null && (maxXidAge === null || xa > maxXidAge)) {
         maxXidAge = xa;
@@ -346,7 +346,7 @@ export async function collectDirectCliffsReport(
     }
 
     // Parse int4 headroom
-    const topInt4: Int4HeadroomEntry[] = int4Rows.map((r) => ({
+    const topInt4: Int4HeadroomEntry[] = (int4Rows ?? []).map((r) => ({
       schema: String(r.tag_schema ?? ""),
       sequence: String(r.tag_sequence ?? ""),
       table: String(r.tag_table ?? ""),
@@ -359,6 +359,7 @@ export async function collectDirectCliffsReport(
 
     // Parse SLRU hit ratios (require >= 1,000 total reads so cold-start dev instances don't false-positive)
     const slruHit = (nameNeedle: string): number | null => {
+      if (slruRows === null) return null;
       let hits = 0;
       let reads = 0;
       let found = false;
@@ -376,7 +377,8 @@ export async function collectDirectCliffsReport(
       return total > 0 ? (100 * hits) / total : 100;
     };
 
-    const sumBytes = (rows: Record<string, unknown>[], keys: string[]): number | null => {
+    const sumBytes = (rows: Record<string, unknown>[] | null, keys: string[]): number | null => {
+      if (rows === null) return null;
       if (rows.length === 0) return 0;
       let total = 0;
       for (const r of rows) {
@@ -391,17 +393,17 @@ export async function collectDirectCliffsReport(
       return total;
     };
 
-    const act = actRows[0] ?? {};
-    const fp = fpRows[0] ?? {};
-    const subx = subtransRows[0] ?? {};
-    const notif = notifyRows[0] ?? {};
-    const sch = schemaRows[0] ?? {};
-    const mx = mxSizeRows[0] ?? {};
-    const repl = replRows[0] ?? {};
-    const avw = avWorkerRows[0] ?? {};
+    const act = actRows?.[0] ?? {};
+    const fp = fpRows?.[0] ?? {};
+    const subx = subtransRows?.[0] ?? {};
+    const notif = notifyRows?.[0] ?? {};
+    const sch = schemaRows?.[0] ?? {};
+    const mx = mxSizeRows?.[0] ?? {};
+    const repl = replRows?.[0] ?? {};
+    const avw = avWorkerRows?.[0] ?? {};
 
-    const inactiveSlots = slotRows.filter((r) => num(r.non_active_int) === 1).length;
-    const maxSlotLag = slotRows.reduce((m, r) => Math.max(m, num(r.restart_lsn_lag_b) ?? 0), 0);
+    const inactiveSlots = slotRows === null ? null : slotRows.filter((r) => num(r.non_active_int) === 1).length;
+    const maxSlotLag = slotRows === null ? null : slotRows.reduce((m, r) => Math.max(m, num(r.restart_lsn_lag_b) ?? 0), 0);
     const hasReplicas = (num(repl.replica_count) ?? 0) > 0;
 
     const evalInput: CliffsEvaluationInput = {
@@ -427,12 +429,12 @@ export async function collectDirectCliffsReport(
         max_slot_wal_keep_size_bytes: getSetBytes("max_slot_wal_keep_size"),
       },
       snapshots: {
-        total_db_bytes: num(dbSizeRows[0]?.total_bytes),
+        total_db_bytes: num(dbSizeRows?.[0]?.total_bytes),
         table_bloat_bytes: sumBytes(tableBloatRows, ["extra_size", "bloat_size", "bloat_bytes"]),
         index_bloat_bytes: sumBytes(btreeBloatRows, ["extra_size", "bloat_size", "bloat_bytes"]),
         unused_indexes_bytes: sumBytes(unusedIdxRows, ["index_size_bytes", "size_bytes", "pg_relation_size"]),
         redundant_indexes_bytes: sumBytes(redundantIdxRows, ["index_size_bytes", "size_bytes", "redundant_size_bytes"]),
-        invalid_indexes_count: invalidIdxRows.length,
+        invalid_indexes_count: invalidIdxRows === null ? null : invalidIdxRows.length,
         invalid_indexes_bytes: sumBytes(invalidIdxRows, ["index_size_bytes", "size_bytes"]),
 
         largest_relation_bytes: largestRel.bytes,
@@ -461,7 +463,7 @@ export async function collectDirectCliffsReport(
         tables_gte_50_indexes: num(fp.tables_gte_50_indexes),
         max_partitions_per_table: num(fp.max_partitions_per_table),
 
-        pg_wal_bytes: num(walSizeRows[0]?.bytes),
+        pg_wal_bytes: num(walSizeRows?.[0]?.bytes),
         inactive_replication_slots: inactiveSlots,
         max_slot_wal_lag_bytes: maxSlotLag,
 
@@ -493,14 +495,14 @@ export async function collectDirectCliffsReport(
 
         autovacuum_active_workers: num(avw.active_workers),
         autovacuum_max_workers: num(avw.max_workers) ?? getSetNum("autovacuum_max_workers"),
-        autovacuum_blocked_count: avBlockedRows.length,
+        autovacuum_blocked_count: avBlockedRows === null ? null : avBlockedRows.length,
       },
     };
 
     const report = evaluateCliffsAndWalls(evalInput);
 
     // Attach surgical named offender lists to item evidence
-    const off = topOffendersRows[0] ?? {};
+    const off = topOffendersRows?.[0] ?? {};
     for (const item of report.items) {
       if (item.id === "C1_lockmanager_fastpath" && off.top_indexed_tables) {
         item.evidence.top_indexed_tables = off.top_indexed_tables;
@@ -510,17 +512,21 @@ export async function collectDirectCliffsReport(
         item.evidence.top_wide_tables = off.top_wide_tables;
       } else if ((item.id === "W2_table_size_32tb" || item.id === "C9_replica_apply_saturation") && off.top_largest_tables) {
         item.evidence.top_largest_tables = off.top_largest_tables;
-      } else if (item.id === "C14_invalid_indexes_hot" && invalidIdxRows.length > 0) {
+      } else if (item.id === "C14_invalid_indexes_hot" && invalidIdxRows && invalidIdxRows.length > 0) {
         const qIdent = (id: string) => `"${id.replace(/"/g, '""')}"`;
-        item.evidence.invalid_indexes = invalidIdxRows.slice(0, 10).map((r) => {
-          const schema = String(r.tag_schema_name ?? r.schemaname ?? "public");
-          const index = String(r.tag_index_name ?? r.indexname ?? "");
-          return {
-            schema,
-            index,
-            drop_sql: `DROP INDEX CONCURRENTLY IF EXISTS ${qIdent(schema)}.${qIdent(index)};`,
-          };
-        });
+        item.evidence.invalid_indexes = invalidIdxRows
+          .slice(0, 10)
+          .map((r) => {
+            const schema = String(r.tag_schema_name ?? r.schemaname ?? "").trim();
+            const index = String(r.tag_index_name ?? r.indexname ?? "").trim();
+            if (!schema || !index) return null;
+            return {
+              schema,
+              index,
+              drop_sql: `DROP INDEX CONCURRENTLY IF EXISTS ${qIdent(schema)}.${qIdent(index)};`,
+            };
+          })
+          .filter((x): x is { schema: string; index: string; drop_sql: string } => x !== null);
       }
     }
 
