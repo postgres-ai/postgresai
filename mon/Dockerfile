@@ -75,8 +75,9 @@ COPY mon/sql/macros.sql /usr/share/pgai-mon/macros.sql
 # (sslrootcert=/etc/ssl/certs/rds-global-bundle.pem). A host bind mount still overrides it.
 # The reporter image ships the same file.
 COPY reporter/certs/rds-global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem
-# Supabase's root CA (Supabase Root 2021 CA, published by Supabase), so a shared machine's
-# tenants verify Supabase direct hosts (verify-full; see PGAI_MON_MIN_SSLMODE in pgconn.rs).
+# Supabase's root CA (Supabase Root 2021 CA, published by Supabase). pgconn.rs uses both
+# bundles for verify-ca and verify-full to RDS and Supabase direct hosts without an sslrootcert,
+# and a shared machine's tenants get verify-full on these hosts (PGAI_MON_MIN_SSLMODE).
 COPY reporter/certs/supabase-prod-ca-2021.pem /etc/ssl/certs/supabase-prod-ca-2021.pem
 # Fails the build if the binary cannot load here (glibc, libstdc++).
 RUN /usr/local/bin/pgai-mon --version
