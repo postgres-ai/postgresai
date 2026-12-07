@@ -471,6 +471,56 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(cli(env, ["skills", "rm"]).status).toBe(0);
     expect(cli(env, ["skill", "uninstall"]).status).toBe(0);
   });
+  test("skills --uninstall removes bundled skills including postgres-hacking and supports all flags", () => {
+    const env = sandbox();
+    const installed = cli(env, ["skills", "--all", "--project", "--agent", "claude", "--json"]);
+    expect(installed.status).toBe(0);
+    const hackingFile = path.join(env.cwd, ".claude/skills/postgres-hacking/SKILL.md");
+    const coreFile = path.join(env.cwd, ".claude/skills/postgresai/SKILL.md");
+    expect(fs.existsSync(hackingFile)).toBe(true);
+    expect(fs.existsSync(coreFile)).toBe(true);
+
+    // Dry-run --uninstall reports action="remove" and would remove text without deleting anything.
+    const dryJson = cli(env, ["skills", "--uninstall", "--project", "--agent", "claude", "--dry-run", "--json"]);
+    expect(dryJson.status).toBe(0);
+    const dryPayload = JSON.parse(dryJson.stdout);
+    expect(dryPayload.action).toBe("remove");
+    expect(dryPayload.scope).toBe("project");
+    expect(dryPayload.dry_run).toBe(true);
+    expect(dryPayload.removed).toEqual([]);
+    expect(fs.existsSync(hackingFile)).toBe(true);
+
+    const dryText = cli(env, ["skills", "--uninstall", "--project", "--agent", "claude", "--dry-run"]);
+    expect(dryText.status).toBe(0);
+    expect(dryText.stdout).toContain("would remove:");
+    expect(dryText.stdout).not.toContain("would install:");
+    expect(dryText.stdout).not.toContain("Ask your agent:");
+
+    // Scoped --skill removal removes only postgres-hacking and keeps core skills.
+    const onlyHacking = cli(env, ["skills", "--uninstall", "--project", "--agent", "claude", "--skill", "postgres-hacking", "--json"]);
+    expect(onlyHacking.status).toBe(0);
+    expect(JSON.parse(onlyHacking.stdout).removed).toEqual([hackingFile]);
+    expect(fs.existsSync(hackingFile)).toBe(false);
+    expect(fs.existsSync(coreFile)).toBe(true);
+
+    // Re-install postgres-hacking, then plain --uninstall cleans up all bundled skills including postgres-hacking.
+    expect(cli(env, ["skills", "--project", "--agent", "claude", "--skill", "postgres-hacking", "--json"]).status).toBe(0);
+    expect(fs.existsSync(hackingFile)).toBe(true);
+    const full = cli(env, ["skills", "--uninstall", "--project", "--agent", "claude", "--json"]);
+    expect(full.status).toBe(0);
+    const fullPayload = JSON.parse(full.stdout);
+    expect(fullPayload.action).toBe("remove");
+    expect(fullPayload.removed).toHaveLength(ALL_SKILLS.length);
+    expect(fs.existsSync(hackingFile)).toBe(false);
+    expect(fs.existsSync(coreFile)).toBe(false);
+
+    // Works with the singular `skill` alias too and rejects conflicting subcommand.
+    expect(cli(env, ["skill", "--uninstall", "--project", "--agent", "claude", "--json"]).status).toBe(0);
+    const badCombo = cli(env, ["skills", "--uninstall", "install", "--project", "--agent", "claude", "--json"]);
+    expect(badCombo.status).toBe(1);
+    expect(JSON.parse(badCombo.stdout).error).toContain("Cannot combine --uninstall");
+    expect(fs.existsSync(coreFile)).toBe(false);
+  });
   test("linked Claude skill does not prevent healthy targets and list is successful", () => {
     const env = sandbox();
     fs.mkdirSync(path.join(env.home, ".claude/skills"), { recursive: true });
@@ -752,5 +802,55 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     const conflictJson = runCmd(env, ["skills", "-g", "install", "-p", "--json"]);
     expect(conflictJson.exitCode).toBe(1);
     expect(JSON.parse(conflictJson.stdout).error).toContain("either --global or --project");
+  });
+
+  test("root --uninstall flag removes all skills including postgres-hacking with dry-run, skill filter, and text/JSON output", () => {
+    const env = sandbox();
+    const installed = runCmd(env, ["skills", "--all", "-a", "claude"]);
+    expect(installed.exitCode).toBe(0);
+    const hackingDir = path.join(env.home, ".claude/skills/postgres-hacking");
+    const coreDir = path.join(env.home, ".claude/skills/postgresai");
+    expect(fs.existsSync(hackingDir)).toBe(true);
+    expect(fs.existsSync(coreDir)).toBe(true);
+
+    // Dry-run --uninstall formats "would remove:" and omits install/opt-in hints.
+    const dryUninstall = runCmd(env, ["skills", "--uninstall", "-a", "claude", "--dry-run"]);
+    expect(dryUninstall.exitCode).toBe(0);
+    expect(dryUninstall.stdout).toContain("PostgresAI skills -- global (dry run)");
+    expect(dryUninstall.stdout).toContain("would remove:");
+    expect(dryUninstall.stdout).not.toContain("Opt-in skills available:");
+    expect(dryUninstall.stdout).not.toContain("Ask your agent:");
+    expect(fs.existsSync(hackingDir)).toBe(true);
+
+    // Targeted --uninstall --skill removes only the selected skill.
+    const partial = runCmd(env, ["skills", "--uninstall", "-a", "claude", "--skill", "postgres-hacking"]);
+    expect(partial.exitCode).toBe(0);
+    expect(partial.stdout).toContain("removed:");
+    expect(partial.stdout).not.toContain("Ask your agent:");
+    expect(fs.existsSync(hackingDir)).toBe(false);
+    expect(fs.existsSync(coreDir)).toBe(true);
+
+    // Re-install all, then --uninstall cleans up every bundled skill including postgres-hacking.
+    expect(runCmd(env, ["skills", "--include-hacking", "-a", "claude"]).exitCode).toBe(0);
+    expect(fs.existsSync(hackingDir)).toBe(true);
+    const removedAll = runCmd(env, ["skills", "--uninstall", "-a", "claude"]);
+    expect(removedAll.exitCode).toBe(0);
+    expect(removedAll.stdout).toContain("removed:");
+    expect(removedAll.stdout).not.toContain("Opt-in skills available:");
+    expect(removedAll.stdout).not.toContain("Ask your agent:");
+    expect(fs.existsSync(hackingDir)).toBe(false);
+    expect(fs.existsSync(coreDir)).toBe(false);
+
+    // Project scope + JSON mode and conflicting subcommand guard.
+    const projJson = runCmd(env, ["skills", "--uninstall", "-p", "-a", "claude", "--json"]);
+    expect(projJson.exitCode).toBe(0);
+    const parsed = JSON.parse(projJson.stdout);
+    expect(parsed.action).toBe("remove");
+    expect(parsed.scope).toBe("project");
+    expect(parsed.skills).toEqual([...ALL_SKILLS]);
+
+    const badSubcmd = runCmd(env, ["skills", "--uninstall", "list", "-a", "claude"]);
+    expect(badSubcmd.exitCode).toBe(1);
+    expect(badSubcmd.stderr).toContain("Error: Cannot combine --uninstall with 'list'");
   });
 });

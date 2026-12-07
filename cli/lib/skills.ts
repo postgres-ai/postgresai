@@ -416,6 +416,7 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
 }
 
 export function registerSkillsCommand(program: Command): void {
+  type SkillsCommandOptions = SkillsOptions & { uninstall?: boolean };
   const command = program.command("skills").alias("skill").description("install bundled PostgreSQL and PostgresAI agent skills (offline, no login)");
   function configure(cmd: Command, action: SkillsAction) {
     cmd.argument("[skill]", "bundled skill name (comma-separated; default: core skills)")
@@ -427,34 +428,38 @@ export function registerSkillsCommand(program: Command): void {
       .option("--include-hacking", "include the opt-in postgres-hacking skill alongside core skills")
       .option("--json", "output machine-readable JSON")
       .action((skillArg: string | undefined, _opts, cmd: Command) => {
-        const parentOpts = cmd === command ? {} : command.opts<SkillsOptions>();
-        const localOpts = cmd.opts<SkillsOptions>();
-        const opts = cmd.optsWithGlobals<SkillsOptions>();
+        const parentOpts = cmd === command ? {} : command.opts<SkillsCommandOptions>();
+        const localOpts = cmd.opts<SkillsCommandOptions>();
+        const opts = cmd.optsWithGlobals<SkillsCommandOptions>();
         const agentValues = [parentOpts.agent, localOpts.agent].filter((value): value is string => value !== undefined);
         opts.agent = agentValues.length ? agentValues.join(",") : undefined;
         const skillValues = [parentOpts.skill, localOpts.skill, skillArg].filter((value): value is string => value !== undefined);
         opts.skill = skillValues.length ? skillValues.join(",") : undefined;
         opts.all = Boolean(parentOpts.all || localOpts.all);
         opts.includeHacking = Boolean(parentOpts.includeHacking || localOpts.includeHacking);
-        if (action === "list") opts.dryRun = false;
+        const effectiveAction: SkillsAction = cmd === command && localOpts.uninstall ? "remove" : action;
+        if (effectiveAction === "list") opts.dryRun = false;
         try {
-          const result = runSkills(action, opts);
+          if (parentOpts.uninstall && action !== "remove") {
+            throw new Error(`Cannot combine --uninstall with '${action}'. Use 'pgai skills --uninstall' or 'pgai skills remove'.`);
+          }
+          const result = runSkills(effectiveAction, opts);
           if (result.errors.length) process.exitCode = 1;
           if (opts.json) { console.log(JSON.stringify(result)); return; }
           console.log(`PostgresAI skills -- ${result.scope}${result.dry_run ? " (dry run)" : ""}`);
           for (const target of result.targets) {
             if (target.error) { console.log(`${target.status}: ${target.path} -- ${target.error}`); continue; }
-            const status = target.status === "linked" ? "linked" : action === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${action === "install" && target.status === "different" ? "update" : action}` : action === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
+            const status = target.status === "linked" ? "linked" : effectiveAction === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${effectiveAction === "install" && target.status === "different" ? "update" : effectiveAction}` : effectiveAction === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
             const fileNote = target.files.length > 1 ? `, ${target.files.length} files` : "";
             console.log(`${status}: ${target.path} (${target.agents.join(", ")}${fileNote})`);
           }
-          const hasUninstalledOptIn = action === "list"
+          const hasUninstalledOptIn = effectiveAction === "list"
             ? result.targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
-            : (action === "install" && !result.dry_run && result.errors.length === 0);
+            : (effectiveAction === "install" && !result.dry_run && result.errors.length === 0);
           if (!opts.all && !opts.includeHacking && !opts.skill && OPT_IN_SKILLS.length > 0 && hasUninstalledOptIn) {
             console.log(`Opt-in skills available: ${OPT_IN_SKILLS.join(", ")} (install with --skill ${OPT_IN_SKILLS[0]} or --all).`);
           }
-          if (action === "install" && !result.dry_run && result.skills.includes("postgresai") && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
+          if (effectiveAction === "install" && !result.dry_run && result.skills.includes("postgresai") && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (opts.json) console.log(JSON.stringify({ error: message }));
@@ -462,6 +467,7 @@ export function registerSkillsCommand(program: Command): void {
           process.exitCode = 1;
         }
       });
+    if (cmd === command) cmd.option("--uninstall", "remove bundled skills (alias for skills remove)");
     if (action !== "list") cmd.option("--dry-run", "show paths without writing");
   }
   configure(command, "install");

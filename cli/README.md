@@ -9,11 +9,11 @@ checkups, and an MCP server for humans and AI agents.
 
 Run `npx pgai skills` to install the bundled PostgresAI skills offline, without login (6 defaults: `postgresai` + 5 core PG 17–19 skills; add `--include-hacking`, `--all`, or `--skill <names>` for `postgres-hacking` or specific skills).
 Global install is the default; installed agents auto-detect (fallback: Claude + universal). Use `--project` or `-a claude,agy,codex,cursor,opencode,universal` (`all` selects all; repeatable, case-insensitive).
-OpenCode uses `~/.config/opencode/skills` globally and `.agents/skills` in projects (symlinked OpenCode config dirs skipped on auto-detect). Shared project paths write once; `skills list` checks status, `skills remove` deletes managed files.
+OpenCode uses `~/.config/opencode/skills` globally and `.agents/skills` in projects (symlinked OpenCode config dirs skipped on auto-detect). Shared project paths write once; `skills list` checks status, `skills remove` (or `skills --uninstall`) deletes managed files.
 Use `--dry-run --json` to inspect exact paths without writing. Links to another selected managed target inside the same scope are reported as `linked` and left untouched (including on remove). Other symlinked targets are refused;
 healthy targets continue, with a nonzero exit if any install/removal target fails. `list` shows symlinks without failing.
 Install reports `updated` when replacing an older or modified skill; remove preserves modified skills and unrelated files.
-Aliases: `add` (install), `ls` (list), `rm` / `uninstall` (remove). Bare `~/.gemini` alone does not imply Antigravity.
+Aliases: `add` (install), `ls` (list), `rm` / `uninstall` / `--uninstall` (remove). Bare `~/.gemini` alone does not imply Antigravity.
 
 ## Use with AI agents
 

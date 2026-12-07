@@ -39,6 +39,13 @@ npx pgai skills --include-hacking
 npx skills add postgres-ai/postgresai
 ```
 
+```bash
+# Preview paths, check status, or uninstall (modified and unrelated files are preserved)
+npx pgai skills --dry-run
+npx pgai skills list
+npx pgai skills uninstall          # or: npx pgai skills --uninstall
+```
+
 Six modular Apache-2.0 skills (61 Markdown files, ~7,000 lines) give coding agents production PostgreSQL engineering skills with zero vendor hosting ads. Every SQL snippet, catalog query, and version-specific claim passes `361/361` automated checks on live Postgres servers across PostgreSQL 17.12, 18.7, and 19.0. In our 13-arm benchmark, these skills ranked `#1` overall at `93.8%` average (`17/18 Strong`, `11/18 Perfect`, `0` critical errors) and averaged `90.6%` across Claude, Codex/GPT, and Gemini. Read the [full launch writeup and benchmark results](https://postgres.ai/blog/20261207-postgres-agent-skills).
 
 | Skill | Files | What it covers |
