@@ -10,6 +10,10 @@
 #   is_instance_level: run once per node instead of per database.
 #   node_status: primary | standby, run only on that role.
 #   statement_timeout_seconds, storage_name: as in pgwatch. init_sql is parsed but never run.
+#   null_rows_keep_last (pgai-mon only): a row whose columns other than `epoch_ns` and `tag_*`
+#     are all NULL (an object that exists but could not be read this run) repeats the previous
+#     run's samples of the series that carry all of its labels, instead of them going stale
+#     (table_size_detailed, #562). They repeat for as long as such rows come back.
 #   Columns: `epoch_ns` is the sample time, `tag_*` columns become labels (prefix stripped),
 #   int4/int8/float4/float8/bool columns become `pgwatch_<metric>_<column>` series and other text
 #   (and pg_lsn) columns labels. Columns of any other type (NUMERIC with the default
@@ -3560,50 +3564,100 @@ metrics:
       recomputed from the summed total_relation_size_b. The `$other$`
       sentinel cannot collide with a real schema/table identifier
       (`$` is illegal as the first character of an unquoted identifier).
+      A table locked by DDL (an AccessExclusiveLock, granted or queued,
+      on the table, its TOAST table or one of their indexes) cannot be
+      measured without waiting for the lock, which would fail the whole
+      run at the collector's lock_timeout. Its row is kept with NULL
+      sizes, and `null_rows_keep_last` makes the collector repeat the
+      table's previous values instead of letting its series go stale,
+      which dipped the dashboards' size totals for the run (#562). A
+      locked table is kept even with no size, and ranks by an estimate
+      from the catalog's page counts (relpages of the table, its TOAST
+      table and their indexes, as of their last vacuum or analyze, with
+      no fsm/vm forks); past the top 100 it counts in the `'$other$'`
+      sums with that estimate. A locked table whose estimate is far
+      below its size (never vacuumed, relpages 0) can drop out of the
+      top 100 for the run and go stale.
+    null_rows_keep_last: true
     sqls:
       11: |-
-        with table_sizes as ( /* pgwatch_generated */
+        with lock_rels as materialized ( /* pgwatch_generated */
+          -- relations under an AccessExclusiveLock, granted or queued: a size
+          -- function on them would wait for it
+          select distinct relation
+          from pg_locks
+          where locktype = 'relation'
+            and mode = 'AccessExclusiveLock'
+            and database in (0, (select oid from pg_database where datname = current_database()))
+        ),
+        locked_rels as materialized (
+          -- those relations, and the tables (or TOAST tables) of the locked indexes
+          select relation from lock_rels
+          union
+          select i.indrelid from pg_index i join lock_rels l on l.relation = i.indexrelid
+        ),
+        tables as materialized (
           select
-            current_database() as tag_datname,
-            n.nspname as tag_schema,
-            c.relname as tag_table_name,
-            c.oid as table_oid,
+            n.nspname,
+            c.relname,
+            c.oid,
             c.reltoastrelid,
-            pg_relation_size(c.oid, 'main') as table_main_size_b,
-            pg_relation_size(c.oid, 'fsm') as table_fsm_size_b,
-            pg_relation_size(c.oid, 'vm') as table_vm_size_b,
-            pg_indexes_size(c.oid) as table_indexes_size_b,
-            pg_relation_size(c.reltoastrelid, 'main') as toast_main_size_b,
-            pg_relation_size(c.reltoastrelid, 'fsm') as toast_fsm_size_b,
-            pg_relation_size(c.reltoastrelid, 'vm') as toast_vm_size_b,
-            pg_indexes_size(c.reltoastrelid) as toast_indexes_size_b,
-            pg_total_relation_size(c.reltoastrelid) as toast_total_size_b,
-            pg_total_relation_size(c.oid) as total_relation_size_b
+            c.relpages,
+            (c.oid in (select relation from locked_rels)
+             or c.reltoastrelid in (select relation from locked_rels)) as locked
           from pg_class c
           join pg_namespace n on n.oid = c.relnamespace
           where c.relkind in ('r', 'p', 'm')
             and n.nspname not in ('information_schema', 'pg_toast')
-            and not exists (
-              select 1 from pg_locks
-              where relation = c.oid and mode = 'AccessExclusiveLock'
-            )
+        ),
+        table_sizes as (
+          select
+            current_database() as tag_datname,
+            nspname as tag_schema,
+            relname as tag_table_name,
+            locked,
+            -- a locked table's estimate (catalog page counts, no lock taken; a partitioned
+            -- table has relpages -1)
+            case when locked then greatest(t.relpages, 0)::int8 * current_setting('block_size')::int8 end as est_main_b,
+            case when locked then coalesce((
+              select sum(greatest(ic.relpages, 0))::int8 from pg_index i join pg_class ic on ic.oid = i.indexrelid
+              where i.indrelid = t.oid), 0) * current_setting('block_size')::int8 end as est_indexes_b,
+            case when locked then (
+              coalesce((select greatest(r.relpages, 0)::int8 from pg_class r where r.oid = t.reltoastrelid), 0)
+              + coalesce((
+                select sum(greatest(ic.relpages, 0))::int8 from pg_index i join pg_class ic on ic.oid = i.indexrelid
+                where i.indrelid = t.reltoastrelid), 0)
+              ) * current_setting('block_size')::int8 end as est_toast_b,
+            case when not locked then pg_relation_size(oid, 'main') end as table_main_size_b,
+            case when not locked then pg_relation_size(oid, 'fsm') end as table_fsm_size_b,
+            case when not locked then pg_relation_size(oid, 'vm') end as table_vm_size_b,
+            case when not locked then pg_indexes_size(oid) end as table_indexes_size_b,
+            case when not locked then pg_relation_size(reltoastrelid, 'main') end as toast_main_size_b,
+            case when not locked then pg_relation_size(reltoastrelid, 'fsm') end as toast_fsm_size_b,
+            case when not locked then pg_relation_size(reltoastrelid, 'vm') end as toast_vm_size_b,
+            case when not locked then pg_indexes_size(reltoastrelid) end as toast_indexes_size_b,
+            case when not locked then pg_total_relation_size(oid) end as total_relation_size_b
+          from tables t
         ),
         ranked as (
           select
             row_number() over (
-              order by total_relation_size_b desc nulls last,
+              order by coalesce(total_relation_size_b, est_main_b + est_indexes_b + est_toast_b) desc nulls last,
                        tag_schema, tag_table_name
             ) as rownum,
             *
           from table_sizes
-          where total_relation_size_b > 0
+          where locked or total_relation_size_b > 0
         )
         select
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
           tag_datname,
           tag_schema,
           tag_table_name,
-          abs(greatest(ceil(log((total_relation_size_b + 1) / 10 ^ 6)), 0))::text as tag_size_cardinality_mb,
+          -- NULL for a locked table (greatest() would turn it into '0')
+          case when total_relation_size_b is not null
+            then abs(greatest(ceil(log((total_relation_size_b + 1) / 10 ^ 6)), 0))::text
+          end as tag_size_cardinality_mb,
           table_main_size_b,
           table_fsm_size_b,
           table_vm_size_b,
@@ -3622,17 +3676,18 @@ metrics:
           current_database() as tag_datname,
           '$other$'::text as tag_schema,
           '$other$'::text as tag_table_name,
-          abs(greatest(ceil(log((coalesce(sum(total_relation_size_b), 0) + 1) / 10 ^ 6)), 0))::text as tag_size_cardinality_mb,
-          coalesce(sum(table_main_size_b), 0)::int8 as table_main_size_b,
+          abs(greatest(ceil(log((coalesce(sum(coalesce(total_relation_size_b, est_main_b + est_indexes_b + est_toast_b)), 0) + 1) / 10 ^ 6)), 0))::text as tag_size_cardinality_mb,
+          -- a locked table counts with its estimate: main, indexes and TOAST (its forks as 0)
+          coalesce(sum(coalesce(table_main_size_b, est_main_b)), 0)::int8 as table_main_size_b,
           coalesce(sum(table_fsm_size_b), 0)::int8 as table_fsm_size_b,
           coalesce(sum(table_vm_size_b), 0)::int8 as table_vm_size_b,
-          coalesce(sum(table_indexes_size_b), 0)::int8 as table_indexes_size_b,
+          coalesce(sum(coalesce(table_indexes_size_b, est_indexes_b)), 0)::int8 as table_indexes_size_b,
           coalesce(sum(toast_main_size_b), 0)::int8 as toast_main_size_b,
           coalesce(sum(toast_fsm_size_b), 0)::int8 as toast_fsm_size_b,
           coalesce(sum(toast_vm_size_b), 0)::int8 as toast_vm_size_b,
           coalesce(sum(toast_indexes_size_b), 0)::int8 as toast_indexes_size_b,
-          coalesce(sum(total_relation_size_b), 0)::int8 as total_relation_size_b,
-          coalesce(sum(toast_main_size_b + toast_fsm_size_b + toast_vm_size_b + toast_indexes_size_b), 0)::int8 as total_toast_size_b
+          coalesce(sum(coalesce(total_relation_size_b, est_main_b + est_indexes_b + est_toast_b)), 0)::int8 as total_relation_size_b,
+          coalesce(sum(coalesce(toast_main_size_b + toast_fsm_size_b + toast_vm_size_b + toast_indexes_size_b, est_toast_b)), 0)::int8 as total_toast_size_b
         from ranked
         where rownum > 100
         group by ()

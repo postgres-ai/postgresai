@@ -752,7 +752,11 @@ def test_pgwatch_topn_syntax_only_no_other_when_below_cap(
 # For pg_total_relation_size: filters relkind = 'r' only.
 # For pg_class: filters non-system schemas + relkind in ('r','i','m','v').
 # For table_size_detailed: filters relkind in ('r','p','m') +
-#   non-system schemas + no AccessExclusiveLock + total_relation_size_b > 0.
+#   non-system schemas + total_relation_size_b > 0. The metric keeps a table
+#   under an AccessExclusiveLock: in the top 100 with NULL sizes (the
+#   collector repeats its last ones), past it in the '$other$' sums with a
+#   relpages estimate (#562). The test cluster holds no such lock, so every
+#   size here is read.
 # For table_stats: filters partition-leaves + non-temp + non-timescaledb
 #   schemas + no AccessExclusiveLock. On a test cluster with no partition
 #   roots the rows_pre_rank set is exactly q_tstats minus partition roots,
@@ -790,10 +794,6 @@ SOURCE_VIEW_SUM_SQL_267 = {
           join pg_namespace n on n.oid = c.relnamespace
           where c.relkind in ('r', 'p', 'm')
             and n.nspname not in ('information_schema', 'pg_toast')
-            and not exists (
-              select 1 from pg_locks
-              where relation = c.oid and mode = 'AccessExclusiveLock'
-            )
         )
         select
           coalesce(sum(table_main_size_b), 0)::int8 as table_main_size_b,
