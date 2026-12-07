@@ -20,23 +20,33 @@
       },
       "license": "Apache-2.0",
       "skills": [
-        "./.claude/skills/postgres-migrations",
-        "./.claude/skills/postgres-query-tuning",
-        "./.claude/skills/postgres-schema-design",
-        "./.claude/skills/postgres-operations",
-        "./.claude/skills/postgres-testing",
-        "./.claude/skills/postgres-hacking"
+        "./skills/postgres-migrations",
+        "./skills/postgres-query-tuning",
+        "./skills/postgres-schema-design",
+        "./skills/postgres-operations",
+        "./skills/postgres-testing",
+        "./skills/postgres-hacking"
       ]
     },
     {
       "name": "pgai",
-      "source": "./.claude",
+      "source": "./",
+      "strict": false,
       "description": "Free PostgreSQL 17-19 skills (migrations, query tuning, schema design, operations, testing, core hacking) plus PostgresAI monitoring, health checks, and root cause analysis",
       "version": "1.1.0",
       "author": {
         "name": "PostgresAI"
       },
-      "license": "Apache-2.0"
+      "license": "Apache-2.0",
+      "skills": [
+        "./skills/postgres-migrations",
+        "./skills/postgres-query-tuning",
+        "./skills/postgres-schema-design",
+        "./skills/postgres-operations",
+        "./skills/postgres-testing",
+        "./skills/postgres-hacking",
+        "./skills/postgresai"
+      ]
     }
   ]
 }

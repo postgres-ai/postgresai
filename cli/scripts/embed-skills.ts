@@ -33,7 +33,7 @@ function collectSkillFiles(skillDir: string, currentDir = skillDir, acc: Record<
 }
 
 const cli = resolve(import.meta.dir, "..");
-const skillsRoot = resolve(cli, "../.claude/skills");
+const skillsRoot = resolve(cli, "../skills");
 const rawSkillDirs = readdirSync(skillsRoot).filter((name) => !name.startsWith("."));
 
 const skillNames = rawSkillDirs

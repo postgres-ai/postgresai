@@ -13,7 +13,7 @@ prompt to connect your PostgreSQL database and set up monitoring. For a billed m
 confirm the subscription price and provide a payment method before deployment.
 
 Give Claude Code, Codex, Cursor, OpenCode, or Google Antigravity the
-[PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/.claude/skills/postgresai/SKILL.md)
+[PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/skills/postgresai/SKILL.md)
 and the [agent documentation index](https://postgres.ai/llms.txt).
 The skill guides monitoring setup and diagnosis using wait events, Active Session
 History (ASH), daily checkups, and prioritized Issues with recommendations.

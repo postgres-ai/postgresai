@@ -56,14 +56,33 @@ Six modular, vendor-agnostic PostgreSQL engineering skills (Apache 2.0) give cod
 
 Read the [launch writeup and benchmark methodology](https://postgres.ai/blog/20261207-postgres-agent-skills) or the [skills installation docs](https://postgres.ai/docs/postgresai-howtos/how-to-install-skills).
 
-| Skill | What it covers |
-|---|---|
-| [`postgres-migrations`](.claude/skills/postgres-migrations/SKILL.md) | Zero-downtime DDL, lock queues, `lock_timeout` retries, `CREATE INDEX CONCURRENTLY`, `DETACH PARTITION CONCURRENTLY`, ORM migrations, and major upgrades (`pg_upgrade`, logical) |
-| [`postgres-query-tuning`](.claude/skills/postgres-query-tuning/SKILL.md) | `EXPLAIN (ANALYZE, BUFFERS)` analysis, `pg_stat_statements` triage, index design, `CREATE STATISTICS`, `pg_plan_advice` / `pg_stash_advice`, pagination, `work_mem`, and PG 18 AIO |
-| [`postgres-schema-design`](.claude/skills/postgres-schema-design/SKILL.md) | Primary keys (`BIGINT` identity vs UUIDv7), data types, column alignment, temporal constraints, partitioning, JSONB/TOAST, subtransaction safety, and index-friendly RLS |
-| [`postgres-operations`](.claude/skills/postgres-operations/SKILL.md) | Production triage, `VACUUM` and bloat, `pg_repack` and PG 19 `REPACK (CONCURRENTLY)`, XID wraparound, lock trees, wait events, `pg_stat_io`, PgBouncer, WAL/replication, and pgBackRest/PITR |
-| [`postgres-testing`](.claude/skills/postgres-testing/SKILL.md) | Lock-mode proofs, three-state migration checks, planner-stats imitation, cold/warm cache runs, `pg_stat_statements` diffs, `pgbench` harnesses, and thin-clone verification |
-| [`postgres-hacking`](.claude/skills/postgres-hacking/SKILL.md) *(opt-in)* | Building PostgreSQL from source (Meson/autotools, assertions, ASan/UBSan), regress/isolation/TAP tests, injection points, bug reproducers, `pgindent`, CommitFest, and `pgsql-hackers` etiquette |
+### What is included and when to use each skill
+
+Each skill in [`skills/`](skills/) opens with a compact `SKILL.md` router and a `Never generate` blocklist, then loads deeper version-tagged reference guides only when the task needs them.
+
+| Skill | Use cases | Key guardrails and PG 17-19 coverage |
+|---|---|---|
+| [`postgres-migrations`](skills/postgres-migrations/SKILL.md) | Adding columns, constraints, indexes, or FKs on live tables; ORM migrations; major upgrades | `lock_timeout` retry loops (never `100ms` vs `1s` `deadlock_timeout`), `NOT NULL ... NOT VALID`, never combining `SET NOT NULL` + `DROP CONSTRAINT` (full-table scan on PG 12-19), `ADD COLUMN` + `ANALYZE`, `DETACH PARTITION CONCURRENTLY`, `int4` to `int8` PK swaps, `pg_upgrade` and logical upgrades |
+| [`postgres-query-tuning`](skills/postgres-query-tuning/SKILL.md) | Fixing slow SQL, designing indexes, reading `EXPLAIN` plans, triaging `pg_stat_statements` | Buffer-first `EXPLAIN (ANALYZE, BUFFERS)`, partial/composite/covering/GIN/GiST/BRIN indexes, `OR` + `LIMIT` and `OFFSET` traps, prepared-statement generic plan cliffs, PG 18 AIO and `PARAM_EXTERN` squashing, PG 19 `pg_stat_statements` 1.13 (`generic_plan_calls`/`custom_plan_calls`), `pg_plan_advice`/`pg_stash_advice` |
+| [`postgres-schema-design`](skills/postgres-schema-design/SKILL.md) | Modeling new tables, picking keys and types, partitioning, JSONB/TOAST, Row-Level Security | `BIGINT` identity vs PG 18 `uuidv7()`, column alignment, virtual generated columns, temporal constraints, 64-subtransaction SLRU limits, partition lock budgets, index-friendly RLS |
+| [`postgres-operations`](skills/postgres-operations/SKILL.md) | Triaging production incidents, bloat, disk/connection exhaustion, replication lag, backups | Autovacuum tuning, `pg_repack` and PG 19 `REPACK (CONCURRENTLY)`, XID/MultiXact wraparound and `xmin` blockers, PG 19 `Buffer:*` waits and `io_min_workers`/`io_max_workers`, `pg_stat_io`, PgBouncer, WAL/checkpoints, pgBackRest/PITR |
+| [`postgres-testing`](skills/postgres-testing/SKILL.md) | Proving migration locks and query plans before deploying to production | Lock-mode proofs, three-state migration checks, PG 18+ `pg_restore_*_stats()`, cold vs warm cache runs, `pg_stat_statements` diffs, `pgbench` harnesses, vendor-neutral thin clones |
+| [`postgres-hacking`](skills/postgres-hacking/SKILL.md) *(opt-in)* | Building PostgreSQL from source, debugging C internals, submitting core patches | Meson/autotools builds with assertions and ASan/UBSan, regress/isolation/TAP tests, injection points, minimal reproducers, `pgindent`, CommitFest, `pgsql-hackers` etiquette |
+
+```text
+skills/
+├── postgres-migrations/     # Live DDL safety, lock queues, ORM migrations, upgrades
+│   ├── SKILL.md             # Trigger router + "Never generate" blocklist
+│   └── references/          # 12 focused topic guides loaded on demand
+├── postgres-query-tuning/   # Slow SQL, EXPLAIN (ANALYZE, BUFFERS), indexes, PG 18/19 planner
+├── postgres-schema-design/  # New schemas, keys/types, partitioning, subtransactions, RLS
+├── postgres-operations/     # Production triage, VACUUM/bloat, PG 19 REPACK, waits, WAL, PITR
+├── postgres-testing/        # Lock proofs, 3-state migration tests, stats cloning, pgbench
+├── postgres-hacking/        # Opt-in (--include-hacking): PostgreSQL C core development
+└── postgresai/              # Scoped: activates only when you ask for PostgresAI monitoring/checkups
+```
+
+**Safe installer behavior:** `npx pgai skills` auto-detects installed agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, plus universal `.agents/skills`), preserves user-modified files on re-install (unless `--force` is passed), prunes stale files on upgrade, and removes cleanly with `npx pgai skills --uninstall`.
 
 <p align="center">
   <a href="https://postgres.ai/blog/20261207-postgres-agent-skills">
@@ -71,7 +90,7 @@ Read the [launch writeup and benchmark methodology](https://postgres.ai/blog/202
   </a>
 </p>
 
-**Scoped platform skill:** `npx pgai skills` (requires Node.js 18+) installs the 5 core production skills above plus [`postgresai`](.claude/skills/postgresai/SKILL.md), which activates only when you ask to onboard, monitor, or check a database with PostgresAI (never on standalone PostgreSQL questions). Prefer only the standalone PostgreSQL skills with zero platform skill? Use `npx skills add postgres-ai/postgresai` or `claude plugin install postgres-skills@postgresai`.
+**Scoped platform skill:** `npx pgai skills` (requires Node.js 18+) installs the 5 core production skills above plus [`postgresai`](skills/postgresai/SKILL.md), which activates only when you ask to onboard, monitor, or check a database with PostgresAI (never on standalone PostgreSQL questions). Prefer only the standalone PostgreSQL skills with zero platform skill? Use `npx skills add postgres-ai/postgresai` or `claude plugin install postgres-skills@postgresai`.
 
 Battle-tested in the PostgresAI team's work with [GitLab, Miro, Chewy, Suno, Supabase, Gadget, and more](https://postgres.ai). Spotted a PostgreSQL 19 edge case or want to add a production pattern? Open an issue or pull request.
 
@@ -210,7 +229,7 @@ This ASH query sums per-series averages over recorded samples without zero-filli
 
 | Path | What lives here |
 |---|---|
-| [`.claude/skills/`](.claude/skills/) | 6 free PostgreSQL 17-19 engineering skills (`postgres-*`) + scoped [`postgresai`](.claude/skills/postgresai/SKILL.md) platform skill |
+| [`skills/`](skills/) | 6 free PostgreSQL 17-19 engineering skills (`postgres-*`) + scoped [`postgresai`](skills/postgresai/SKILL.md) platform skill |
 | [`mon/`](mon/) | `pgai-mon` Rust binary: Postgres collector (`mon/metrics.yml`), Parquet/S3 store, DuckDB SQL engine, and v4 Grafana dashboards |
 | [`cli/`](cli/) | `pgai` / `postgresai` CLI and 17-tool stdio MCP server ([CLI reference](cli/README.md)) |
 | [`reporter/`](reporter/) | Continuous Database Health insight generator reading from `pgai-mon` |

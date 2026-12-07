@@ -30,7 +30,7 @@ function sandbox(): SkillsEnvironment {
 }
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
-const skillsRoot = path.resolve(import.meta.dir, "../../.claude/skills");
+const skillsRoot = path.resolve(import.meta.dir, "../../skills");
 const canonical = fs.readFileSync(path.join(skillsRoot, "postgresai/SKILL.md"), "utf8");
 const expectedDefaultPaths = (base: string, relatives: string[], skills: readonly string[] = DEFAULT_SKILLS) =>
   skills.flatMap((skill) => relatives.map((rel) => path.join(base, rel, skill, "SKILL.md")));
