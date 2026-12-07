@@ -17,7 +17,7 @@ import { Client } from "pg";
 import { startMcpServer } from "../lib/mcp-server";
 import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PER_REQUEST, fetchIssueComments, createIssueComment, fetchIssue, recordIssueView, cliViewVia, createIssue, updateIssue, describeNotifyOutcome, checkNotifyPossible, updateIssueComment, fetchActionItem, fetchActionItems, createActionItem, updateActionItem, presentIssue, type ConfigChange } from "../lib/issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, renderMarkdownForTerminal, parseFlexibleDate, formatReportsForTerminal, type ReportKind } from "../lib/reports";
-import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
+import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, planArg, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
 import {
   executeJoeCommand,
   listProjects,
@@ -4903,7 +4903,7 @@ function signedIn(opts: { yes?: boolean; json?: boolean }): boolean {
 type ConnectOpts = {
   provider?: string; clickhouseKey?: string; selfHosted?: boolean; resetPassword?: boolean; wait?: string | boolean; coupon?: string;
   monitoringUser?: string; yes?: boolean; json?: boolean; debug?: boolean; dbUrl?: string; name?: string; cloud?: string; location?: string; vcpus?: string;
-  supabaseProject?: string; ipFirst?: boolean; ipAllowed?: boolean;
+  plan?: string; supabaseProject?: string; ipFirst?: boolean; ipAllowed?: boolean;
   privatelink?: boolean; vpceService?: string; hostStats?: boolean; hostStatsRole?: string; awsProfile?: string; aws?: boolean; terraform?: boolean;
 };
 
@@ -4923,8 +4923,10 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   const explicit = providerArg(opts.provider);
   // --provider supabase (or --supabase-project) without a URL: the project is picked from the org's list (postgresai#438).
   const projectMode = !urlArg?.trim() && !opts.dbUrl?.trim() && (explicit === "supabase" || (!explicit && !!opts.supabaseProject?.trim()));
+  // --ip-first without a URL: fetch and print the shared monitoring machine allowlist without connecting to a DB.
+  const ipFirstNoUrl = !!opts.ipFirst && !opts.selfHosted && !urlArg?.trim() && !opts.dbUrl?.trim() && !projectMode;
   let url = "";
-  if (!projectMode) {
+  if (!projectMode && !ipFirstNoUrl) {
     try {
       url = databaseUrlArg(urlArg, opts.dbUrl, "pgai mon deploy");
     } catch (err) {
@@ -4934,12 +4936,18 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   // With JSON output, stderr is the event stream: every line of it is a JSON event
   // (console.error and console.warn too, since the preAction hook).
   const json = jsonOutput(opts.json);
-  const name = projectMode ? "" : (() => { try { return databaseName(url); } catch { return ""; } })();
-  if (!projectMode && (!name || !/^postgres(ql)?:\/\//.test(url))) {
+  const name = projectMode || ipFirstNoUrl ? "" : (() => { try { return databaseName(url); } catch { return ""; } })();
+  if (!projectMode && !ipFirstNoUrl && (!name || !/^postgres(ql)?:\/\//.test(url))) {
     return optionError({ status: "failed", provider: "self-managed", name, next: "Pass a URL: pgai mon deploy postgresql://user:password@host:5432/dbname" }, opts.json);
   }
   // Else the host's provider.
-  const provider = projectMode ? "supabase" : PROVIDERS.find((p) => p === explicit) ?? detectCloudProvider(url);
+  const provider = projectMode ? "supabase" : ipFirstNoUrl ? (PROVIDERS.find((p) => p === explicit) ?? "self-managed") : PROVIDERS.find((p) => p === explicit) ?? detectCloudProvider(url);
+  let plan: "startup" | "scale" | undefined;
+  try {
+    plan = planArg(opts.plan);
+  } catch (err) {
+    return optionError({ status: "failed", provider, name, next: errorText(err) }, opts.json);
+  }
   let minutes: number;
   try {
     minutes = waitMinutes(opts.wait, 20);
@@ -5007,7 +5015,7 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
       // RDS over PrivateLink (postgresai#454): the printed SQL ran, with this password and nonce.
       // Only for an RDS: a value left in the shell from one resume never stops another database's deploy.
       const resumed = provider === "rds" && process.env.PGAI_MON_NONCE ? { nonce: process.env.PGAI_MON_NONCE, monitoringPassword: process.env.PGAI_MON_PASSWORD } : {};
-      result = await connect(url, { ...opts, ...resumed, vcpus, waitMs: minutes * 60_000 }, {
+      result = await connect(url, { ...opts, ...resumed, plan, vcpus, waitMs: minutes * 60_000 }, {
         ...api,
         selfHosted: async (monitoringUrl, env) => {
           // A child `mon local-install`: the URL, API key and ClickHouse key ride in its
@@ -5180,7 +5188,8 @@ const mon = program.command("mon").description("monitoring services management")
 sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (default: host[:port]/database)",
   "the box's region on its cloud (default: the database's region when that cloud has it; see below)",
   "where the monitoring box runs: aws or hetzner (default: the database's cloud, else aws)")
-  .description("deploy PostgresAI Cloud monitoring for a database: prepare it, provision the monitoring box, print its Database health and dashboard")
+  .description("deploy PostgresAI Cloud monitoring for a database: prepare it, start monitoring (shared machine for Starter/14-day free trial, or a dedicated Scale box), print Database health and dashboards")
+  .option("--plan <plan>", "monitoring plan: starter (14-day free trial on the shared machine, no card required, then $16/mo) or scale (dedicated box); not yet supported for Supabase or AWS PrivateLink")
   .option("--provider <provider>", "generic (direct PostgreSQL URL; alias: self-managed) | clickhouse | rds | supabase (default: detected from the host)")
   .option("--clickhouse-key <id:secret>", "ClickHouse Cloud API key (Basic Service API Reader) for CPU, memory and disk; or CLICKHOUSE_KEY_ID + CLICKHOUSE_KEY_SECRET")
   .option("--self-hosted", "run the monitoring stack on this machine (mon local-install) instead of PostgresAI Cloud")
@@ -5189,7 +5198,7 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   .option("--coupon <code>", "promotion code for the organization's monitoring subscription (applies when it is first created)")
   .option("--vcpus <n>", "vCPUs of the database server; without it there is no AAS (database load) data (asked at a terminal; Supabase: from the project's compute size)")
   .option("--supabase-project <name|project-id>", "the Supabase project to monitor (its exact name, or its project ID), instead of a URL; implies --provider supabase")
-  .option("--ip-first", "reserve the monitoring box's IP and stop before the box: the IP is kept for a week, so you can allow it on the database and continue the deploy afterwards with --ip-allowed (PostgresAI Cloud only)")
+  .option("--ip-first", "reserve the monitoring box's IP and stop before the box: the IP is kept for a week, so you can allow it on the database and continue the deploy afterwards with --ip-allowed (PostgresAI Cloud only); on the shared monitoring machine, prints the fixed IPv4/IPv6 allowlist without requiring a URL")
   .option("--ip-allowed", "the database now allows the reserved IP: create the box with it")
   .option("--privatelink", "RDS: monitor over AWS PrivateLink (the instance is not publicly accessible; default: decided from AWS or public DNS)")
   .option("--no-privatelink", "RDS: monitor directly (the instance is publicly accessible)")
@@ -5202,12 +5211,22 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   .addHelpText("after", [
     "",
     "Steps (each skipped when already done; safe to re-run): sign in, prepare the database",
-    "(an admin URL creates the postgres_ai_mon role; otherwise the SQL is printed), provision",
-    "the monitoring box, wait, print Database health (health_url) and Grafana, signed in with",
-    "your PostgresAI account (dashboard_url). The box runs its first checkup at first_checkup_eta",
-    "at the earliest (3 minutes after it is ready), once every target has data (at most 30 minutes).",
+    "(an admin URL creates the postgres_ai_mon role; otherwise the SQL is printed), start",
+    "monitoring, wait, print Database health (health_url) and dashboards (console_url on the",
+    "shared machine; Grafana dashboard_url on a dedicated box). The first checkup runs at",
+    "first_checkup_eta at the earliest (3 minutes after it is ready), once every target has",
+    "data (at most 30 minutes).",
     "",
-    "Where the box runs: the platform decides, as the console does, and deploy prints it before the",
+    "Shared monitoring machine (Starter / 14-day free trial): new organizations start with a",
+    "14-day free trial on the Starter plan (no card required) on PostgresAI's shared monitoring",
+    "machine, with native Console dashboards (console_url) and fixed IPv4/IPv6 egress addresses.",
+    "TLS is required on the shared machine (use sslmode=require or verify-full; sslmode=disable,",
+    "allow, and prefer are rejected). Run `pgai mon deploy --ip-first` (with or without a URL)",
+    "to print the shared allowlist (step \"allow_shared\"; exits 0 without a URL, exit 3 with a URL)",
+    "before connecting. Pass --plan scale to deploy a dedicated monitoring box instead (not yet",
+    "supported for Supabase or AWS PrivateLink).",
+    "",
+    "Where a dedicated box runs (--plan scale or Scale orgs): the platform decides, as the console does, and deploy prints it before the",
     "price (\"Monitoring box: AWS, us-east-2 (same region as your database)\"). Without --cloud and",
     "--location: the database's cloud and region (a Supabase project's region, an RDS, Aurora, EC2,",
     "Neon or Supabase pooler host), else AWS us-east-1. --location is a region of that cloud; a cloud",
@@ -5218,13 +5237,16 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "place, the price and the choices (\"choices\" in the JSON result): re-run with --yes, and with",
     "--cloud/--location to pick another place.",
     "",
-    "Network: the database must be reachable from this machine. The monitoring box connects from its",
-    "own static IP, shown before the box is created when PostgresAI can't reach the database the way",
-    "an IP allowlist refuses (timeout, refused, no pg_hba.conf entry), or with --ip-first: deploy then",
-    "stops at the IP (\"step\":\"allow_ip\" with ip, cidr, host, port, reserved_until; exit 3 when not",
-    "at a terminal). Allow it on the database, then re-run with --ip-allowed (at a terminal: Enter).",
-    "The IP is held 7 days and stays the box's for its life. If the box still can't connect, it waits",
-    "up to 90 minutes, then is removed and the IP kept: allow it and re-run with --ip-allowed.",
+    "Network: the database must be reachable from this machine (except for --ip-first, Supabase, or",
+    "AWS PrivateLink). On the shared machine, allow the fixed IPv4/IPv6 addresses shown by --ip-first",
+    "(step \"allow_shared\") and connect over TLS (sslmode=require or verify-full). For a dedicated",
+    "box, the box connects from its own static IP,",
+    "shown before the box is created when PostgresAI can't reach the database the way an IP allowlist",
+    "refuses (timeout, refused, no pg_hba.conf entry), or with --ip-first: deploy then stops at the",
+    "IP (\"step\":\"allow_ip\" with ip, cidr, host, port, reserved_until; exit 3 when not at a terminal).",
+    "Allow it on the database, then re-run with --ip-allowed (at a terminal: Enter). The IP is held",
+    "7 days and stays the box's for its life. If the box still can't connect, it waits up to",
+    "90 minutes, then is removed and the IP kept: allow it and re-run with --ip-allowed.",
     "",
     "Amazon RDS that is not publicly accessible: over AWS PrivateLink (nothing becomes public, no",
     "port is opened). Run deploy anywhere (where it can't reach the database, it prints the setup SQL",
@@ -5277,21 +5299,25 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "PGAI_MON_NONCE (RDS over PrivateLink: with PGAI_MON_PASSWORD, the printed SQL ran; see above).",
     "",
     "Examples:",
+    "  pgai mon deploy --ip-first",
+    "  pgai mon deploy 'postgresql://postgres:<password>@<host>:5432/postgres?sslmode=require'",
+    "  pgai mon deploy '<url>' --plan scale --cloud hetzner --location nbg1",
     "  pgai mon deploy 'postgresql://postgres:<password>@<host>.pg.clickhouse.cloud:5432/postgres?sslmode=require'",
     "  CLICKHOUSE_KEY_ID=... CLICKHOUSE_KEY_SECRET=... pgai mon deploy '<url>'",
     "  pgai mon deploy --provider supabase",
     "  pgai mon deploy --supabase-project <name|project-id> --yes --json",
     "  pgai mon deploy 'postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres'",
-    "  pgai mon deploy '<url>' --cloud hetzner --location nbg1",
     "  pgai mon deploy '<url>' --self-hosted",
     "  pgai mon deploy 'postgresql://postgres:<password>@<instance>.<id>.<region>.rds.amazonaws.com:5432/app'",
     "  pgai mon deploy '<rds-url>' --yes --json --vpce-service com.amazonaws.vpce.<region>.vpce-svc-<id>",
   ].join("\n"))
   .action((urlArg: string | undefined, opts: ConnectOpts, cmd: Command) => {
-    // The URL is the argument or --db-url (not needed for a Supabase project, postgresai#438):
+    // The URL is the argument or --db-url (not needed for a Supabase project, postgresai#438,
+    // or for --ip-first to print the shared monitoring machine allowlist):
     // without any, Commander's own error for a missing argument.
     const supabase = providerArg(opts.provider) === "supabase" || (!opts.provider && !!opts.supabaseProject?.trim());
-    if (!urlArg?.trim() && !opts.dbUrl?.trim() && !supabase) {
+    const ipFirstNoUrl = !!opts.ipFirst && !opts.selfHosted && !supabase;
+    if (!urlArg?.trim() && !opts.dbUrl?.trim() && !supabase && !ipFirstNoUrl) {
       return cmd.error("error: missing required argument 'database-url' (or --provider supabase to pick a Supabase project)");
     }
     return runConnect(urlArg, opts);

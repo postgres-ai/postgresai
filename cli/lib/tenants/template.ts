@@ -135,6 +135,7 @@ export function composeFile(h: HostSettings, t: TenantSpec): string {
   const common = {
     user,
     restart: "no",
+    pids_limit: 256,
     cap_drop: ["ALL"],
     security_opt: ["no-new-privileges:true"],
     logging: { driver: "json-file", options: { "max-size": "10m", "max-file": "3" } },
