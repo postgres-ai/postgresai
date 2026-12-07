@@ -287,9 +287,11 @@ For another file or variable, use it in place of `./.env` and `DATABASE_URL`.
 An admin URL (a superuser, or the provider's admin user) is best: the deploy
 uses it once to create its own role.
 
-PostgresAI Cloud connects to the database over the internet, from the
-monitoring box's own static IP (see `allow_ip` below for a database that only
-accepts listed IPs). If the host is
+PostgresAI Cloud connects to the database over the internet — from the shared
+monitoring machine's fixed IPv4/IPv6 egress addresses on Starter/trial (TLS
+required: `sslmode=require` or `verify-full`; `sslmode=disable`, `allow`, and
+`prefer` are rejected; see `allow_shared` below) or from the monitoring box's
+own static IP on Scale (see `allow_ip` below). If the host is
 `localhost`, `127.*`, `::1`, `host.docker.internal`, a `*.internal` or
 docker-compose service name, or a private address (`10.*`, `172.16-31.*`,
 `192.168.*`), tell the user PostgresAI Cloud cannot reach it, and offer
@@ -305,20 +307,25 @@ before asking for payment. Ask which plan the user wants unless they already
 specified it. Self-hosted monitoring is Apache 2.0 software on the user's own
 infrastructure; do not describe it as a free cloud trial.
 
-`pgai mon deploy` has no plan-selection flag: its billing quote comes from the
-organization's backend configuration. Do not invent `--plan` or `--tier`, or
-assume that a Starter choice changes the CLI's quote.
+`pgai mon deploy` accepts `--plan starter` (shared monitoring machine: 14-day
+free trial with no card required for new organizations, then $16/cluster/month)
+or `--plan scale` (dedicated monitoring box, $512/cluster/month). Pass `--plan`
+to match the user's choice on direct URL deploys; omit it for Supabase CLI and
+AWS PrivateLink deploys, where `--plan` is not yet supported (the organization's
+default plan applies there).
 
-The deploy result supplies a `price` string, not separate plan or billing-period
-fields. For a billed quote, read the plan and interval from that text, for example
-`$512.00/month per database cluster (scale plan)`. Free or included quotes may
-name neither: quote them verbatim, do not treat a missing plan as a mismatch, and
-do not infer that "free" means Starter or promise a cloud trial. If the user
-requires a particular plan and the quote cannot establish it, resolve that with
-support before deployment.
+The deploy result supplies a `trial` flag (when starting a 14-day Starter free
+trial, no card required) or a `price` string (not separate plan or
+billing-period fields). For a billed quote, read the plan and interval from that
+text, for example `$512.00/month per database cluster (scale plan)`. Free or
+included quotes may name neither: quote them verbatim, do not treat a missing
+plan as a mismatch, and do not infer that "free" means Starter unless `trial:
+true` is present. If the user requires a particular plan and the quote cannot
+establish it, resolve that with support before deployment.
 
-If a billed quote names a different plan from the user's choice, stop before
-`--yes`. Explain that the CLI cannot select their intended plan. Link to the
+If a billed quote still names a different plan from the user's choice (for
+example on Supabase or AWS PrivateLink where `--plan` is not yet supported, or
+when `--plan` was refused), stop before `--yes`. Link to the
 [plan choices](https://postgres.ai/pricing) and the
 [Console setup guide](https://postgres.ai/docs/monitoring/getting-started)
 (Monitoring → Start setup → choose a plan) for the separate Console flow.
@@ -333,11 +340,14 @@ confirmation that the plan issue is resolved, then re-run the same deploy
 coupon-validation quota. If the quote still mismatches, stop and use support;
 never substitute the advertised list price for the returned final price.
 
-The price comes from the deploy run without `--yes`, which needs the database
-from step 1. Without `--yes` it creates nothing; it checks the connection
-and returns `action_required` with the `price` (for the command, see step 4–5;
-leave out `--yes`). If it cannot connect, say why (`next`) and go back to
-step 1. Always show the final price, with any coupon.
+The trial confirmation or price comes from the deploy run without `--yes`, which
+needs the database from step 1. Without `--yes`, free trials, billed deploys,
+and dedicated boxes with cloud choice create nothing and return
+`action_required` with `trial: true` or `price` (non-trial, non-billed
+shared-machine deploys — such as another database on an already-monitored
+cluster or a free slot — proceed without `--yes`). For the command, see step
+4–5; leave out `--yes`. If it cannot connect, say why (`next`) and go back to
+step 1. Always show the trial terms or final price, with any coupon.
 
 If the user gave a coupon (see `action_required` below), add `--coupon
 <code>`. It applies when the organization's monitoring subscription is first
@@ -408,7 +418,11 @@ either changed, go back to "2–3" for the new price first.
 The result is JSON on stdout. Act on `status` and `next`, and never stay
 silent about a failure:
 
-- `ready`: done. Take `health_url` and `dashboard_url` from this result.
+- `ready`: done. If `"step": "allow_shared"` (from URL-less `pgai mon deploy --ip-first`),
+  give the user the fixed `allowlist` (`ipv4`, `ipv6`) to allow on their database,
+  then run the deploy with the database URL. Otherwise take `health_url` and the
+  dashboard link (`console_url` on the shared monitoring machine where
+  `dashboard_url` is `null`, or `dashboard_url` on a dedicated box) from this result.
 - `in_progress`: poll with
   `pgai mon instances watch <id> --org <alias> --json --no-wait` every few
   minutes, and start step 6 meanwhile. The box usually becomes `ready` within
@@ -418,6 +432,13 @@ silent about a failure:
   URL): stop, say what went wrong in plain words (`next`), and go back to
   step 1.
 - `action_required`: read `next`.
+  - It has `"step": "allow_shared"`: the shared monitoring machine's fixed
+    egress addresses (`allowlist: { ipv4, ipv6 }`; nothing was created, and the
+    database was not probed). `pgai mon deploy --ip-first --json` works without
+    a URL (returns `status: "ready"`, exit 0) or with a URL (returns
+    `status: "action_required"`, exit 3). Tell the user to allow those IPv4/IPv6
+    addresses on the database and ensure TLS (`sslmode=require` or `verify-full`),
+    then re-run `pgai mon deploy` without `--ip-first` once allowed.
   - It has `"step": "allow_ip"`: the monitoring box's IP was reserved before
     the box (`ip`, `cidr`, `host`, `port`, held until `reserved_until`), either
     because the database didn't let PostgresAI in the way an IP allowlist
@@ -584,7 +605,8 @@ ask them to tell you when they have approved.
 
 When the deploy is `ready` or `in_progress`, send a clear success message,
 such as: "Success, congrats: health data collection has started. Let's come
-back in a few minutes." Give the dashboard link (`dashboard_url`), and say
+back in a few minutes." Give the dashboard link (`console_url` on the shared
+machine, or `dashboard_url` on a dedicated box), and say
 what the setup created (see Rules).
 
 **The ready signal** is the initial checkup: the box's first report, which
@@ -642,7 +664,8 @@ Once findings are in, tell the user, in plain words, worst first:
 Group minor items at the end, then list the issues PostgresAI opened. If you
 deployed without `--vcpus`, say again that AAS needs the vCPU count. Say what
 the monitoring setup created, and give the Database health link (`health_url`)
-and the dashboard link (`dashboard_url`), whichever the deploy returned.
+and the dashboard link (`console_url` on the shared machine, or `dashboard_url`
+on a dedicated box), whichever the deploy returned.
 Say when the detailed reports and recommendations will be ready (about 24
 hours after the deploy), what they add, and that you can go through them
 together then. End with one question, on its own after the report: whether to

@@ -337,7 +337,7 @@ export class TenantManager {
     if (!healthy || !ids.length || !this.desired) return;
     for (const id of ids) {
       const t = this.desired.tenants.find((x) => x.tenant_id === id);
-      if (!t || this.stopping) continue;
+      if (!t || t.state !== "active" || this.stopping) continue;
       await this.startTenant(t, false, healthy).catch((e) => log(`roll back ${id}: ${(e as Error).message}`));
     }
     this.journal.save();
@@ -405,7 +405,7 @@ export class TenantManager {
     const batch = r.batches[r.idx];
     for (const id of batch) {
       const t = d.tenants.find((x) => x.tenant_id === id);
-      if (!t || this.stopping) continue;
+      if (!t || t.state !== "active" || this.stopping) continue;
       await this.startTenant(t, false, target).catch((e) => log(`rollout ${id}: ${(e as Error).message}`));
     }
     this.journal.save();
@@ -443,10 +443,12 @@ export class TenantManager {
     return "not warm: jobs may time out on the first try";
   }
 
-  /** Running and collected within DEGRADED_AFTER_MS. */
+  /** Running on the rollout target and collected within DEGRADED_AFTER_MS (non-active/removed tenants no longer gate rollouts). */
   private async collecting(id: string): Promise<boolean> {
     const j = this.journal.entries.get(id);
-    if (!j) return true;
+    const t = this.desired?.tenants.find((x) => x.tenant_id === id);
+    if (!j || j.applied_state !== "active" || !t || t.state !== "active") return true;
+    if (this.rollout && j.version !== this.rollout.target) return false;
     const uid = UID_BASE + j.uid_number;
     if (!summarize(await this.host.ps(uid, this.composePath(uid))).running) return false;
     const last = lastCollectMs(await this.health(uid));
@@ -468,9 +470,12 @@ export class TenantManager {
   async reconcile(takeover: boolean): Promise<void> {
     if (!this.desired) return;
     if (takeover) for (const t of this.desired.tenants) if (t.state === "active") this.pendingTakeover.add(t.tenant_id);
-    // a tenant the running rollout already moved is the rollout's to judge: restarting it here (on
-    // the last healthy version) would hide a crashing new version from the health check (REV !626 r2)
-    const moved = new Set(this.rollout ? this.rollout.batches.slice(0, this.rollout.idx).flat() : []);
+    // a tenant in the batch the running rollout is currently health-checking is the rollout's to
+    // judge: restarting it here (on the last healthy version) would hide a crashing new version
+    // from the health check (REV !626 r2/r3). Tenants already on the host's target version keep
+    // it across start/restart (unless the rollout is aborting or committed_version pins them).
+    const moved = new Set(this.rollout && this.rollout.idx > 0 ? this.rollout.batches[this.rollout.idx - 1] ?? [] : []);
+    const hostTarget = this.desired.host.rollout !== "abort" ? this.desired.host.version : null;
     const actions = plan(this.desired, this.journal.entries, await this.running(), { takeover })
       .map((a) => withPendingTakeover(a, this.pendingTakeover))
       .filter((a) => !(a.kind === "start" && moved.has(a.tenant.tenant_id)));
@@ -478,7 +483,9 @@ export class TenantManager {
     for (const a of actions) {
       if (this.stopping) return;
       try {
-        await this.apply(a);
+        const prev = a.kind === "start" || a.kind === "restart" ? this.journal.entries.get(a.tenant.tenant_id) : undefined;
+        const ver = hostTarget && prev && !prev.committed_version && prev.version === hostTarget ? hostTarget : undefined;
+        await this.apply(a, ver);
         if (a.kind === "start") this.pendingTakeover.delete(a.tenant.tenant_id);
       } catch (e) {
         log(`${a.kind} ${"tenant" in a ? a.tenant.tenant_id : a.tenant_id} failed: ${(e as Error).message}`);
@@ -488,12 +495,12 @@ export class TenantManager {
     this.journal.save();
   }
 
-  private async apply(a: Action): Promise<void> {
+  private async apply(a: Action, versionOverride?: string): Promise<void> {
     switch (a.kind) {
       case "create":
       case "start":
       case "restart":
-        return this.startTenant(a.tenant, a.kind === "start" ? a.takeover : false);
+        return this.startTenant(a.tenant, a.kind === "start" ? a.takeover : false, versionOverride);
       case "stop": {
         const uid = UID_BASE + a.tenant.uid_number;
         const wasRunning = summarize(await this.host.ps(uid, this.composePath(uid))).running;
@@ -502,7 +509,7 @@ export class TenantManager {
         // (REV !626 r2: frozen -> suspended left the reader up for good)
         const prevState = this.journal.entries.get(a.tenant.tenant_id)?.applied_state;
         if (a.to !== "frozen" && (this.readersUp.delete(a.tenant.tenant_id) || prevState === "frozen")) {
-          await this.host.stopReader(uid, this.composePath(uid)).catch(() => undefined);
+          await this.host.stopReader(uid, this.composePath(uid)).catch((e) => log(`reader stop ${a.tenant.tenant_id}: ${(e as Error).message}`));
         }
         // A clean stop uploaded what pgai-mon held: the store is complete up to now (data_through of a
         // frozen tenant; its health is gone once stopped, so the last upload seen running is older).
@@ -542,6 +549,11 @@ export class TenantManager {
     for (const t of this.desired?.tenants ?? []) {
       const j = this.journal.entries.get(t.tenant_id);
       if (!j || (j.applied_state !== "active" && j.applied_state !== "frozen") || this.creds.has(t.tenant_id)) continue;
+      const holder = uidHeldBy(this.journal.entries, t.tenant_id, t.uid_number);
+      if (holder) {
+        log(`credentials of ${t.tenant_id} not registered: uid ${UID_BASE + t.uid_number} still belongs to ${holder}`);
+        continue;
+      }
       const uid = UID_BASE + t.uid_number;
       const file = `${configDir(this.cfg.host, uid)}/creds.token`;
       if (!fs.existsSync(file)) continue;
@@ -631,7 +643,7 @@ export class TenantManager {
     this.creds.set(this.credSource(t, uid, credsToken, secrets));
     // an unfrozen tenant's reader answers to the same name as its writer: gone first
     if (this.readersUp.delete(t.tenant_id) || prev?.applied_state === "frozen") {
-      await this.host.stopReader(uid, this.composePath(uid)).catch(() => undefined);
+      await this.host.stopReader(uid, this.composePath(uid)).catch((e) => log(`reader stop ${t.tenant_id}: ${(e as Error).message}`));
     }
     await this.host.up(uid, this.composePath(uid));
     this.journal.entries.set(t.tenant_id, {
@@ -650,6 +662,8 @@ export class TenantManager {
   }
 
   private async refreshBoxToken(t: DesiredTenant): Promise<void> {
+    const holder = uidHeldBy(this.journal.entries, t.tenant_id, t.uid_number);
+    if (holder) throw new Error(`uid ${UID_BASE + t.uid_number} still belongs to ${holder} on this machine; box token not refreshed`);
     const uid = UID_BASE + t.uid_number;
     const secrets = await this.channel.secrets(t.tenant_id);
     if (!secrets.box_token) return;

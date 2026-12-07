@@ -35,6 +35,10 @@ describe("tenant templates", () => {
     expect(m.mem_limit).toBe("512m");
     expect(m.stop_grace_period).toBe("60s");
     expect(m.cap_drop).toEqual(["ALL"]);
+    expect(m.pids_limit).toBe(256);
+    expect(d.services["instance-jobs"].pids_limit).toBe(256);
+    expect(d.services["pgai-mon-reader"].pids_limit).toBe(256);
+    expect(d.services["postgres-reports"].pids_limit).toBe(256);
     expect(m.environment.PGAI_MON_MIN_SSLMODE).toBe("require");
     expect(m.environment.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBe("http://169.254.170.2/s3");
     expect(m.environment.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE).toBe("/run/pgai/creds.token");

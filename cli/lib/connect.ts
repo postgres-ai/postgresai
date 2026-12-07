@@ -289,8 +289,8 @@ export interface ConnectDeps {
    */
   deployOptions?(args: { db_host?: string; supabase_project_ids?: string[]; cloud?: string; location?: string; check_stock?: boolean }): Promise<DeployOptions>;
   /** What the next box costs, with the coupon checked. */
-  /** `cluster`: lower(host):port of the URL, which the price is per. */
-  quote(coupon?: string, cluster?: string): Promise<Quote>;
+  /** `cluster`: lower(host):port of the URL, which the price is per. `plan`: optional software_plan ('startup' | 'scale'). */
+  quote(coupon?: string, cluster?: string, plan?: string): Promise<Quote>;
   /** The console page where the org adds a payment method, when the quote names none. */
   billingUrl(orgAlias: string): string;
   /** Asks a person; false when nobody can be asked. */
@@ -385,6 +385,8 @@ export interface ConnectOptions {
   cloud?: string;
   /** --location: a region of the box's cloud (default: the platform's choice). */
   location?: string;
+  /** --plan: starter (shared monitoring machine, 14-day free trial) or scale (dedicated box). */
+  plan?: string;
   /** --vcpus: the database server's vCPUs; AAS is collected only with them. */
   vcpus?: number;
   /** --supabase-project: the Supabase project (ref or name) to monitor, instead of its URL (postgresai#438). */
@@ -787,6 +789,8 @@ export function resultLines(r: ConnectResult): string[] {
 const cloudWord = (cloud: string): string => ({ aws: "AWS", hetzner: "Hetzner" } as Record<string, string>)[cloud] ?? cloud;
 
 function personLines(r: ConnectResult): string[] {
+  // platform-all#1378: --ip-first on the shared machine: its fixed addresses, nothing created.
+  if (r.step === "allow_shared") return [...sharedAddressLines(r.allowlist), r.next];
   const who = r.name || "this database";
   // What the next action carries after its first part ("; --name ignored ...", a prepare note).
   const extra = (r.next ?? "").split("; ").slice(1).join("; ");
@@ -815,8 +819,6 @@ function personLines(r: ConnectResult): string[] {
     case "deleted":
       return [`Deleting the monitoring of ${who}.${billing ? ` Billing: ${billing}.` : ""}${r.next && r.next !== "none" ? ` ${r.next}` : ""}`];
     default:
-      // platform-all#1378: --ip-first on the shared machine: its fixed addresses, nothing created.
-      if (r.step === "allow_shared") return [...sharedAddressLines(r.allowlist), r.next];
       // platform-all#987: the IP to allow, then how to go on.
       if (r.step === "allow_ip") {
         // After [s]top at the prompt (which showed the IP and why): only how to go on.
@@ -905,6 +907,31 @@ async function billingFor(q: Quote, name: string, opts: ConnectOptions, deps: Co
   return { billing, billingPage, billingUrl, accepted: q.billed };
 }
 
+/** Normalize --plan / plan argument to platform software_plan ('startup' | 'scale'). */
+export function planArg(raw: string | undefined, agent?: boolean): "startup" | "scale" | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "starter" || v === "startup") return "startup";
+  if (v === "scale") return "scale";
+  throw new Error(`${agent ? "plan" : "--plan"} must be starter or scale`);
+}
+
+/** Return the first weak sslmode parameter anywhere in the URL's query string. */
+function weakSslmode(url: string): string | undefined {
+  let params: URLSearchParams;
+  try {
+    params = new URL(url).searchParams;
+  } catch {
+    return undefined;
+  }
+  for (const [key, val] of params) {
+    if (key.toLowerCase() !== "sslmode") continue;
+    const v = val.toLowerCase();
+    if (v === "disable" || v === "allow" || v === "prefer") return v;
+  }
+  return undefined;
+}
+
 export async function connect(url: string, opts: ConnectOptions, deps: ConnectDeps): Promise<ConnectResult> {
   const started = deps.now();
   let step: ProgressEvent["event"] = "preparing";
@@ -921,8 +948,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   };
   // --supabase-project names a Supabase project: no URL is needed (postgresai#438).
   const project = opts.supabaseProject?.trim();
-  const provider = (providerArg(opts.provider) ?? (!url && project ? "supabase" : detectCloudProvider(url))) as Provider;
+  const provider = (providerArg(opts.provider) ?? (!url ? (project ? "supabase" : "self-managed") : detectCloudProvider(url))) as Provider;
   if (!PROVIDERS.includes(provider)) throw new Error(`--provider must be one of: generic, ${PROVIDERS.join(", ")}`);
+  const plan = planArg(opts.plan, opts.agent);
   if (project !== undefined && provider !== "supabase") {
     return { status: "action_required", provider, name: url ? databaseName(url) : "", next: "--supabase-project applies to Supabase only: leave it out, or use --provider supabase" };
   }
@@ -931,6 +959,34 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
     return { status: "action_required", provider, name: url ? databaseName(url) : "", next: `${opts.agent ? "ip_first / ip_allowed apply" : "--ip-first and --ip-allowed apply"} to PostgresAI Cloud monitoring of a database URL only` };
   }
   if (!url) {
+    if (opts.ipFirst && !opts.selfHosted && provider !== "supabase") {
+      let quote: Quote;
+      try {
+        quote = await deps.quote(opts.coupon, undefined, plan);
+      } catch (err) {
+        if (err instanceof HttpStatusError && err.status === 403) return { status: "action_required", provider, name: "", next: notAdminNext };
+        throw err;
+      }
+      if (quote.placement === "shared" || quote.placement === "queued") {
+        return {
+          status: "ready",
+          provider,
+          name: "",
+          step: "allow_shared",
+          shared: true,
+          ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
+          next: `Allow these addresses on your database, then run ${opts.agent ? "deploy_monitoring with database_url" : "pgai mon deploy <database-url>"}`,
+        };
+      }
+      return {
+        status: "action_required",
+        provider,
+        name: "",
+        next: opts.agent
+          ? "Pass database_url to reserve a dedicated monitoring box's IP with ip_first: true"
+          : "Pass the database URL to reserve a dedicated monitoring box's IP: pgai mon deploy <database-url> --ip-first",
+      };
+    }
     if (provider !== "supabase") return { status: "action_required", provider, name: "", next: "Pass the database URL: pgai mon deploy postgresql://user:password@host:5432/dbname (Supabase: --provider supabase)" };
     if (opts.selfHosted) return { status: "action_required", provider, name: "", next: "--self-hosted needs the database URL: pass the project's connection string" };
     return deploySupabaseProject(undefined, opts, deps, progress);
@@ -956,14 +1012,24 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   if (monitoringUser && Buffer.byteLength(monitoringUser) > 63) {
     return { status: "action_required", provider, name, next: `${opts.agent ? "monitoring_user" : "--monitoring-user"} must be at most 63 bytes (Postgres truncates longer role names)` };
   }
-  try {
-    const collector = await collectorConnection(url, deps.verifyTls);
-    const required = splitChannelBinding(url).value === "require";
-    url = collector.url;
-    if (collector.note) progress("preparing", `${required ? "Warning" : "Note"}: ${collector.note}`);
-    if (required && caNote(url)) progress("preparing", `Note: ${caNote(url)}`);
-  } catch (err) {
-    return { status: "action_required", provider, name, next: err instanceof Error ? err.message : String(err) };
+  const resolveCollector = async (): Promise<ConnectResult | undefined> => {
+    try {
+      const collector = await collectorConnection(url, deps.verifyTls);
+      const required = splitChannelBinding(url).value === "require";
+      url = collector.url;
+      if (collector.note) progress("preparing", `${required ? "Warning" : "Note"}: ${collector.note}`);
+      if (required && caNote(url)) progress("preparing", `Note: ${caNote(url)}`);
+      return undefined;
+    } catch (err) {
+      return { status: "action_required", provider, name, next: err instanceof Error ? err.message : String(err) };
+    }
+  };
+  // With --ip-first on Cloud, wait until after the shared-machine allow_shared check so
+  // channel_binding=require does not open a TLS connection to a firewalled database first.
+  const deferCollector = !!opts.ipFirst && !opts.selfHosted;
+  if (!deferCollector) {
+    const collectorErr = await resolveCollector();
+    if (collectorErr) return collectorErr;
   }
   const cluster = clusterOf(url)!;
   let vcpus = opts.vcpus;
@@ -1126,6 +1192,42 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
     }
     const prepOpts = { resetPassword: opts.resetPassword, warn, ...(storedPassword ? { storedPassword, others, otherRefs } : {}), ...(monitoringUser ? { monitoringUser } : {}) };
     if (!opts.selfHosted) {
+      // What the cluster costs, and (platform-all#1378) where it runs: a trial or Starter
+      // cluster goes to PostgresAI's shared monitoring machine, with no box to place.
+      const where = { db_host: new URL(url).hostname };
+      const weak = weakSslmode(url);
+      let quote: Quote | undefined;
+      const fetchQuote = async (): Promise<Quote | ConnectResult> => {
+        try {
+          return await deps.quote(opts.coupon, clusterOf(url), plan);
+        } catch (err) {
+          // Not an org admin: the user's to act on, as with pgai dblab deploy (postgresai#412).
+          if (err instanceof HttpStatusError && err.status === 403) return { status: "action_required", provider, name, next: notAdminNext };
+          throw err;
+        }
+      };
+      // Quote before probing the database when --ip-first is set (the database may not be
+      // reachable yet) or when sslmode is weak (reject plaintext on the shared machine before
+      // opening any connection to the database).
+      if (opts.ipFirst || weak) {
+        const q = await fetchQuote();
+        if ("status" in q) return q;
+        quote = q;
+        if (quote.placement === "shared" || quote.placement === "queued") {
+          if (weak) {
+            return { status: "failed", provider, name, shared: true,
+              next: `sslmode=${weak} is not allowed: PostgresAI connects to your database over the internet, so TLS is required. Use sslmode=require (or verify-full), or leave sslmode out` };
+          }
+          if (opts.ipFirst) {
+            return { status: "action_required", provider, name, step: "allow_shared", shared: true, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
+              next: `Nothing was created. Allow these addresses on the database, then re-run ${opts.agent ? "deploy_monitoring without ip_first" : "pgai mon deploy without --ip-first"}` };
+          }
+        }
+      }
+      if (deferCollector) {
+        const collectorErr = await resolveCollector();
+        if (collectorErr) return collectorErr;
+      }
       // A URL that cannot work is told so before any price is asked (nothing is changed here).
       const probe = await deps.prepare(url, provider, { ...prepOpts, check: true }).catch((err) => {
         // A server that cannot be reached: say which ("timeout expired" alone does not).
@@ -1139,16 +1241,10 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         }
         return { status: "action_required", provider, name, ...refusal };
       }
-      // What the cluster costs, and (platform-all#1378) where it runs: a trial or Starter
-      // cluster goes to PostgresAI's shared monitoring machine, with no box to place.
-      const where = { db_host: new URL(url).hostname };
-      let quote: Quote;
-      try {
-        quote = await deps.quote(opts.coupon, clusterOf(url));
-      } catch (err) {
-        // Not an org admin: the user's to act on, as with pgai dblab deploy (postgresai#412).
-        if (err instanceof HttpStatusError && err.status === 403) return { status: "action_required", provider, name, next: notAdminNext };
-        throw err;
+      if (!quote) {
+        const q = await fetchQuote();
+        if ("status" in q) return q;
+        quote = q;
       }
       if (quote.placement === "shared" || quote.placement === "queued") {
         sharedQuote = quote;
@@ -1161,18 +1257,6 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         if (addresses.length && !opts.ipFirst) progress("preparing", addresses.join("\n"), { shared: true });
         if (opts.cloud?.trim() || opts.location?.trim()) {
           progress("preparing", `${[opts.cloud?.trim() && flag("cloud"), opts.location?.trim() && flag("location")].filter(Boolean).join(" and ")} ignored: Starter and trial databases run on the shared monitoring machine`);
-        }
-        // The shared machine connects over the internet: a URL without TLS is refused here, before the
-        // database is prepared, rather than by the platform after it (found by story L6).
-        const weak = /[?&]sslmode=(disable|allow|prefer)(&|$)/i.exec(url)?.[1]?.toLowerCase();
-        if (weak) {
-          return { status: "failed", provider, name, shared: true,
-            next: `sslmode=${weak} is not allowed: PostgresAI connects to your database over the internet, so TLS is required. Use sslmode=require (or verify-full), or leave sslmode out` };
-        }
-        // Its addresses are fixed: --ip-first shows them and creates nothing (exit 3).
-        if (opts.ipFirst) {
-          return { status: "action_required", provider, name, step: "allow_shared", shared: true, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
-            next: `Nothing was created. Allow these addresses on the database, then re-run ${opts.agent ? "deploy_monitoring without ip_first" : "pgai mon deploy without --ip-first"}` };
         }
         if (quote.trial) {
           const days = quote.trial_days ?? 14;
@@ -1282,6 +1366,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         ...(provider === "clickhouse" ? { provider } : {}),
         ...(key && ch ? { clickhouse_org_id: ch.orgId, clickhouse_key_id: key.keyId, clickhouse_key_secret: key.keySecret } : {}),
         ...(opts.coupon ? { promo_code: opts.coupon } : {}),
+        ...(plan ? { software_plan: plan } : {}),
         // The price shown was accepted: without it the platform creates no billed box.
         ...(accepted ? { accept_price: true } : {}),
         // pgai mon deploy --name (postgresai#412); where the box runs, as the platform answered above.
@@ -1686,6 +1771,9 @@ function supabaseOptionsRefused(opts: ConnectOptions): string | undefined {
   if (opts.monitoringUser !== undefined && opts.monitoringUser.trim() !== DEFAULT_MONITORING_USER) {
     return `${opts.agent ? "monitoring_user" : "--monitoring-user"} does not apply to Supabase: PostgresAI creates ${DEFAULT_MONITORING_USER} through the Supabase Management API`;
   }
+  if (opts.plan !== undefined && opts.plan.trim() !== "") {
+    return `${opts.agent ? "plan" : "--plan"} is not supported for Supabase CLI deploys yet; choose Starter or Scale in the Console, or omit ${opts.agent ? "plan" : "--plan"} to use the organization's default plan.`;
+  }
   return undefined;
 }
 
@@ -2070,6 +2158,9 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
     [opts.resetPassword || undefined, "--reset-password", "reset_password"], [opts.monitoringUser, "--monitoring-user", "monitoring_user"]] as const)
     .find(([v]) => v !== undefined && v !== "");
   if (notHere) return stop(`${flag(notHere[1], notHere[2])} does not apply over ${PL}: the box runs on AWS in ${ep.region} (the RDS's region), as ${DEFAULT_MONITORING_USER}, in a project named ${ep.id}`);
+  if (opts.plan !== undefined && opts.plan.trim() !== "") {
+    return stop(`${flag("--plan", "plan")} is not supported for AWS PrivateLink deploys yet; omit ${flag("--plan", "plan")} to use the organization's default plan.`);
+  }
   if ((opts.monitoringPassword === undefined) !== (opts.nonce === undefined)) {
     return stop(opts.agent ? "Pass monitoring_password and nonce together (both from the prepare_db result)" : "Set PGAI_MON_PASSWORD and PGAI_MON_NONCE together (both from the printed SQL's result), or neither");
   }
@@ -3018,7 +3109,11 @@ export function platformDeps(p: { apiKey: string; apiBaseUrl: string; uiBaseUrl:
     prepare: (url: string, provider: Provider, o: { resetPassword?: boolean; check?: boolean; storedPassword?: boolean; others?: string[]; otherRefs?: string[]; monitoringUser?: string; warn?: Warn } = {}) => prepareDatabase(url, provider, { ...o, agent: p.agent }),
     unprepare: (url: string, monitoringUser?: string, o: { warn?: Warn } = {}) => unprepareDatabase(url, { ...o, agent: p.agent, monitoringUser }),
     clickhouseOrg: clickhouseOrgFor,
-    quote: (coupon?: string, cluster?: string) => rpc<Quote>("cloud_monitoring_quote", { ...(coupon ? { promo_code: coupon } : {}), ...(cluster ? { db_server: cluster } : {}) }),
+    quote: (coupon?: string, cluster?: string, plan?: string) => rpc<Quote>("cloud_monitoring_quote", {
+      ...(coupon ? { promo_code: coupon } : {}),
+      ...(cluster ? { db_server: cluster } : {}),
+      ...(plan ? { software_plan: plan } : {}),
+    }),
     billingUrl: (orgAlias: string) => `${p.uiBaseUrl}/${orgAlias}/billing`,
     supabaseStart: (dbUrl: string) => rpc<{ connected: true; project_ref: string } | { auth_url: string; session_id: string; expires_at?: string }>("cloud_monitoring_supabase_start", { db_url: dbUrl }),
     supabaseStatus: (sessionId: string) => rpc<{ status: "pending" | "connected" | "error"; error?: string }>("cloud_monitoring_supabase_status", { session_id: sessionId }),
