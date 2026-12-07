@@ -335,8 +335,13 @@ export function forecastTimeToLimit(
 
   const df = Math.max(1, adjusted.length - 2);
   const t80 = tCritical80(df);
-  const slopeHigh = slopePerDay + t80 * slopeSe; // faster burn -> earlier p10 breach
-  const slopeLow = slopePerDay - t80 * slopeSe; // slower burn -> later p90 breach
+  // Combine empirical slope SE with Prophet-style future trend-drift uncertainty:
+  // even a smooth historical trend has future growth-rate uncertainty that narrows
+  // as sqrt(regime_days) increases and widens with forecast horizon.
+  const futureDriftSe = Math.abs(slopePerDay) * 0.22 * Math.sqrt(30 / Math.max(7, regimeDays));
+  const totalSlopeSpread = Math.hypot(t80 * slopeSe, futureDriftSe);
+  const slopeHigh = slopePerDay + totalSlopeSpread; // faster burn -> earlier p10 breach
+  const slopeLow = slopePerDay - totalSlopeSpread; // slower burn -> later p90 breach
 
   const remaining = Math.max(0, opts.limit - currentValue);
   const MAX_DAYS = 365 * 10;
@@ -367,12 +372,15 @@ export function forecastTimeToLimit(
     projectedPoints = [];
     for (let d = stepDays; d <= horizon; d += stepDays) {
       const ts = lastPt.ts + d * MS_PER_DAY;
+      const p50Val = Math.max(0, currentValue + slopePerDay * d);
+      // Prophet-style widening fan: future changepoint uncertainty grows super-linearly with horizon
+      const fanSpread = totalSlopeSpread * d * (1 + 0.35 * Math.sqrt(d / 90));
       projectedPoints.push({
         date: addDaysIso(lastPt.ts, d),
         ts,
-        p10: Math.max(0, currentValue + slopeLow * d),
-        p50: Math.max(0, currentValue + slopePerDay * d),
-        p90: Math.max(0, currentValue + slopeHigh * d),
+        p10: Math.max(0, p50Val - fanSpread),
+        p50: p50Val,
+        p90: Math.max(0, p50Val + fanSpread),
       });
     }
   }

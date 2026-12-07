@@ -261,7 +261,12 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           : null;
 
     const util = pct(currentBytes, limitBytes);
-    const softLimitBytes = limitBytes ? Math.round(limitBytes * 0.75) : null;
+    // Multi-TiB hard cloud ceilings (>= 32 TiB) take months to shard/migrate:
+    // Action SLO starts at 60% and >= 75% (e.g. 48 TiB of 64 TiB) is already CRITICAL.
+    const isHardCloudScale = Boolean(limitBytes && limitBytes >= 32 * 1024 ** 4);
+    const softLimitBytes = limitBytes
+      ? Math.round(limitBytes * (isHardCloudScale ? 0.60 : 0.75))
+      : null;
     const forecast =
       limitBytes && ts.total_db_bytes?.length
         ? forecastTimeToLimit(ts.total_db_bytes, {
@@ -332,7 +337,12 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       kind: meta.kind,
       category: meta.category,
       predictability_class: meta.predictability_class,
-      status: statusFromRunwayAndPct(util, forecast, 65, 80),
+      status: statusFromRunwayAndPct(
+        util,
+        forecast,
+        isHardCloudScale ? 60 : 65,
+        isHardCloudScale ? 75 : 80,
+      ),
       unit: meta.unit,
       current_value: currentBytes,
       soft_limit_value: softLimitBytes,

@@ -179,7 +179,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
 
     // W1: Total storage has reclaim simulation buying extra runway
     const w1 = byId.get("W1_total_storage")!;
-    expect(w1.status).toBe("warning");
+    expect(w1.status).toBe("critical");
     expect(w1.reclaim_simulation).not.toBeNull();
     expect(w1.reclaim_simulation!.total_reclaimable_bytes).toBe(5.5 * TIB + 80 * GIB);
     expect(w1.reclaim_simulation!.extra_runway_days_p50!).toBeGreaterThan(40);
