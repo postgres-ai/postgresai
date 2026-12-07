@@ -16,7 +16,7 @@ order by created_at desc
 limit 20;
 ```
 
-**Execution safety:** `EXPLAIN ANALYZE` **executes** the statement. A `statement_timeout` does not stop a destructive write from committing before the timeout fires. Even inside `BEGIN; EXPLAIN (ANALYZE, BUFFERS, WAL) ...; ROLLBACK;`, rollback cannot undo sequence consumption, generated WAL, locks already held, or external side effects from triggers or functions (a volatile `SELECT` carries the same risk). Default to plain `EXPLAIN` on production, and run mutating `EXPLAIN ANALYZE` only on an isolated clone with external effects contained. If `pgai joe` is available, run warm and cold `EXPLAIN` loops against a pinned thin clone; otherwise use an isolated restore and `psql`.
+**Execution safety:** `EXPLAIN ANALYZE` **executes** the statement. A `statement_timeout` does not stop a destructive write from committing before the timeout fires. Even inside `BEGIN; EXPLAIN (ANALYZE, BUFFERS, WAL) ...; ROLLBACK;`, rollback cannot undo sequence consumption, generated WAL, locks already held, or external side effects from triggers or functions (a volatile `SELECT` carries the same risk). Default to plain `EXPLAIN` on production, and run mutating `EXPLAIN ANALYZE` only on an isolated restore or snapshot-pinned copy-on-write clone with external effects contained.
 
 ## Compare buffer visits and latency
 

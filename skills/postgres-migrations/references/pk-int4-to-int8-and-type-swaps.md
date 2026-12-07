@@ -2,22 +2,24 @@
 
 Running `ALTER TABLE t ALTER COLUMN id TYPE bigint` rewrites the table and every index on `id` under `ACCESS EXCLUSIVE`. On large production tables, replace it with an expand-contract shadow column swap.
 
-## Step-by-step `int4` to `int8` primary key swap
+## Step-by-step `int4` to `int8` PK swap (ordinary tables only)
+
+**Ordinary tables only:** `CREATE UNIQUE INDEX CONCURRENTLY` and `ADD CONSTRAINT ... PRIMARY KEY USING INDEX` fail on partitioned parents, even after attaching concurrent leaf indexes (`ALTER INDEX ... ATTACH PARTITION`). For partitioned tables, migrate to a new `bigint` partitioned table (dual-write or logical replication cutover) instead.
 
 ### 1. Add shadow column
 
-For a non-null primary key, add the shadow column with `NOT NULL DEFAULT 0`. On PG 11+, this is metadata-only and sets `pg_attribute.attnotnull = true` right away, so later `ADD PRIMARY KEY USING INDEX` skips the `SET NOT NULL` full-table verification scan (promoting a nullable column instead triggers an `ACCESS EXCLUSIVE` table scan):
+For a non-null PK, add `bigint NOT NULL DEFAULT 0` (metadata-only on PG 11+, sets `attnotnull = true` so `ADD PRIMARY KEY USING INDEX` skips a full-table scan):
 
 ```sql
 -- run inside client lock_timeout retry loop
 alter table events add column id_bigint bigint not null default 0;
 ```
 
-For **nullable child FKs**, omit `NOT NULL DEFAULT 0` (`event_id_bigint bigint`) so `NULL` rows stay `NULL` and never turn into `0`.
+For **nullable child FKs**, omit `NOT NULL DEFAULT 0` (`event_id_bigint bigint`) so `NULL` stays `NULL`.
 
-### 2. Install unconditional sync trigger and backfill in batches
+### 2. Unconditional sync trigger and batched backfill
 
-Install an unconditional trigger copying `NEW.id` into `NEW.id_bigint` on every `INSERT` and `UPDATE` before backfilling. Do **not** guard with `if new.id_bigint = 0`, because that skips nonzero supplied values and cannot distinguish a legitimate `id = 0`:
+Copy `NEW.id` into `NEW.id_bigint` unconditionally on every `INSERT`/`UPDATE` (do **not** guard with `if new.id_bigint = 0`, which breaks nonzero supplied values and legitimate `id = 0`):
 
 ```sql
 create or replace function sync_events_id_bigint()
@@ -35,11 +37,11 @@ create trigger trg_sync_events_id_bigint
   for each row execute function sync_events_id_bigint();
 ```
 
-Backfill `WHERE id_bigint IS DISTINCT FROM id` in PK-range batches of 200-1,000 rows (~100ms per transaction) with a ~100ms throttle pause between commits ([batched-backfills.md](batched-backfills.md)), using the same unconditional trigger and `IS DISTINCT FROM` filter on child FK tables. Confirm zero mismatched rows in parent and child tables before advancing.
+Backfill `WHERE id_bigint IS DISTINCT FROM id` in PK-range batches of 200-1,000 rows (~100ms/tx) with ~100ms pauses ([batched-backfills.md](batched-backfills.md)), applying the same trigger and filter to child FK tables. Verify zero mismatched rows before advancing.
 
-### 3. Build indexes and replacement foreign keys concurrently
+### 3. Build indexes and replacement FKs concurrently
 
-Outside any transaction on a direct or session-pooled connection, build the new unique PK index and secondary indexes referencing `id`:
+Outside any transaction on a direct or session-pooled connection, build the unique PK index and secondary indexes:
 
 ```sql
 set statement_timeout = 0;
@@ -47,13 +49,13 @@ create unique index concurrently idx_events_id_bigint_pk on events (id_bigint);
 reset statement_timeout;
 ```
 
-On child tables referencing `events(id)`, widen the FK column (`event_id_bigint`, preserving nullability), build supporting indexes `CONCURRENTLY`, and add + validate FKs pointing to `events(id_bigint)` (`NOT VALID` -> `VALIDATE CONSTRAINT` in workload lock order).
+On child tables, widen FK columns, build supporting indexes `CONCURRENTLY`, and add + validate replacement FKs (`NOT VALID` -> `VALIDATE CONSTRAINT` in workload lock order).
 
-### 4. Audit `attnum` bindings and all column dependencies before swapping
+### 4. Audit `attnum` bindings and validate `CHECK`s before cutover
 
-PostgreSQL binds column-specific triggers (`UPDATE OF`, `WHEN`), `CHECK` constraints, views, RLS policies, generated columns, publication column lists, and `REPLICA IDENTITY` indexes to `pg_attribute.attnum` or relation/index OIDs. Renaming `id` -> `id_old` and `id_bigint` -> `id` leaves them bound to `id_old`.
+Column-specific triggers (`UPDATE OF`, `WHEN`), `CHECK` constraints, views, RLS policies, generated columns, publication column lists, and `REPLICA IDENTITY` indexes bind to `pg_attribute.attnum` or OIDs, staying on `id_old` after rename.
 
-This query finds `UPDATE OF` and `WHEN` triggers (inspect `pg_proc.prosrc` separately for trigger bodies referencing `NEW.id` by name):
+Find `UPDATE OF` and `WHEN` triggers (inspect `pg_proc.prosrc` separately for `NEW.id` references):
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -69,13 +71,13 @@ where not t.tgisinternal
 order by c.relname, t.tgname;
 ```
 
-Also inventory `CHECK` constraints (`pg_constraint`), views/matviews (`pg_depend`/`pg_rewrite`), RLS policies (`pg_policy`), generated expressions (`pg_attrdef`), publication column lists (`pg_publication_rel.prattrs`), and `REPLICA IDENTITY` (`relreplident`/`indisreplident`). Record `tgenabled` (`O`, `D`, `R`, `A`) and definitions to recreate on the new `id` and compare before dropping `id_old`.
+Also inventory `CHECK`s (`pg_constraint`), views/matviews (`pg_depend`/`pg_rewrite`), RLS policies (`pg_policy`), generated expressions (`pg_attrdef`), publication columns (`pg_publication_rel.prattrs`), and `REPLICA IDENTITY`, recording `tgenabled` (`O`/`D`/`R`/`A`).
+
+**Never validate `CHECK` constraints inside the `ACCESS EXCLUSIVE` cutover:** Add replacement `CHECK`s on `id_bigint` **before** cutover with `NOT VALID` and run `VALIDATE CONSTRAINT` under `SHARE UPDATE EXCLUSIVE` (they stay on the column across rename), or add `NOT VALID` in cutover and run `VALIDATE CONSTRAINT` **after `COMMIT`**. Adding a default-validated `CHECK` inside cutover scans the full table while blocking reads and writes.
 
 ### 5. Atomic swap transaction
 
-Preconditions: app and ORM types for `id` must already be 64-bit, and pools must reconnect/flush right after cutover because cached prepared statements returning `id` fail with `"cached plan must not change result type"`.
-
-Run inside one `lock_timeout`-retried transaction. You **must** drop or replace `trg_sync_events_id_bigint` **and** drop `NOT NULL` on `id_old` before `COMMIT` (otherwise inserts fail on missing `NEW.id_bigint` or `id_old NOT NULL`).
+Preconditions: app/ORM types for `id` are 64-bit, and pools will reconnect/flush after cutover (`"cached plan must not change result type"`). Drop `trg_sync_events_id_bigint` and `NOT NULL` on `id_old` before `COMMIT`:
 
 ```sql
 begin;
@@ -102,29 +104,28 @@ alter sequence events_id_seq as bigint;
 alter sequence events_id_seq owned by events.id;
 alter table events alter column id set default nextval('events_id_seq');
 
--- recreate attnum-bound triggers, CHECKs, policies, or REPLICA IDENTITY on new `id` here
+-- recreate attnum-bound triggers, policies, or REPLICA IDENTITY on new `id` here
+-- any CHECK added here MUST be NOT VALID (run VALIDATE CONSTRAINT after COMMIT)
 commit;
 ```
 
 Swap notes:
-- **`GENERATED ... AS IDENTITY` alternative:** Replace **both** the `id_old` nullability/default statements and the `SERIAL` sequence statements in the swap transaction above with:
+- **`GENERATED ... AS IDENTITY`:** Capture `last_value`, `is_called`, increment, direction, cache, and bounds under `ACCESS EXCLUSIVE`, then replace the `id_old` nullability/default and `SERIAL` lines above with:
   ```sql
   alter table events alter column id_old drop identity;
   alter table events alter column id_old drop not null;
   alter table events alter column id drop default;
   alter table events alter column id add generated by default as identity (start with 1800000001);
   ```
-  Capture sequence allocation state (`last_value`, `is_called`), increment, direction, and bounds under `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` before dropping identity. Drop identity **before** `DROP NOT NULL`, match the original mode (`BY DEFAULT` vs `ALWAYS`), increment, cache, and direction, widen bounds to `bigint` (`NO MAXVALUE` / `NO MINVALUE`), and set `START WITH` to the next safe value in the sequence direction.
-- **Child-table FK cutover:** Swap the child FK column, drop its sync trigger, drop `NOT NULL` (and any default) on the retired `event_id_old` column for required FKs so new child inserts omitting `event_id_old` do not fail with `23502`, and preserve nullability on nullable FKs. For required FKs added with `NOT NULL DEFAULT 0`, also run `ALTER TABLE child ALTER COLUMN event_id DROP DEFAULT;` on the promoted shadow column inside the swap transaction; otherwise inserts omitting the FK column silently insert `0` and fail with `23503` (or link to a bogus `id = 0` row).
-- **Optional reverse sync (`id` -> `id_old`):** Install only if legacy readers still read `id_old`. Check both `int4` bounds (`if new.id between -2147483648 and 2147483647 then new.id_old := new.id; end if;`) and end the legacy-reader/rollback window before either bound is crossed.
-- **Post-swap smoke check:** Flush pools/prepared statements, then test real parent and child `INSERT`/`UPDATE` writes, including values above `2147483647`.
+  Drop identity before `DROP NOT NULL`, match `BY DEFAULT`/`ALWAYS`, increment, cache, and direction, widen bounds to `bigint` (`NO MAXVALUE`/`NO MINVALUE`), and set `START WITH` to the next safe value.
+- **Child FK cutover:** Swap the child column, drop its trigger, drop `NOT NULL`/default on retired required `event_id_old` (avoids `23502`), keep nullability on nullable FKs, and run `ALTER TABLE child ALTER COLUMN event_id DROP DEFAULT;` on promoted required shadow FKs (otherwise omitted inserts write `0` and fail `23503`).
+- **Optional reverse sync (`id` -> `id_old`):** Only for legacy readers; guard `between -2147483648 and 2147483647` and retire before crossing bounds.
+- **Post-swap check:** Flush pools/prepared statements; test parent and child writes above `2147483647`.
 
 ### 6. Next-release cleanup
 
-After verifying traffic and comparing the post-swap object inventory, drop the old trigger function and `id_old` in a later release via `ALTER TABLE events DROP COLUMN id_old` without `CASCADE` ([drop-and-rename-columns.md](drop-and-rename-columns.md)).
+Compare post-swap objects, then drop the old trigger function and `id_old` in a later release via `ALTER TABLE events DROP COLUMN id_old` without `CASCADE` ([drop-and-rename-columns.md](drop-and-rename-columns.md)).
 
 ## General type changes
 
-Use the same shadow-column pattern for any heap-rewriting type change (e.g., `json` -> `jsonb`, narrowing numeric precision). Check heap rewrites and index rebuilds under actual session settings:
-- `varchar(N)` -> `varchar(M)` (`M > N`) or `text` is metadata-only; narrowing (`M < N`) rewrites the table.
-- `timestamp` -> `timestamptz` avoids a heap rewrite only when no timezone conversion occurs (e.g., session `TimeZone = UTC`), and may still rebuild indexes.
+Use the same shadow-column pattern for heap-rewriting type changes (`json` -> `jsonb`, narrowing numeric). Check actual session settings: `varchar(N)` -> `varchar(M)` (`M > N`) or `text` is metadata-only (narrowing rewrites); `timestamp` -> `timestamptz` avoids heap rewrite only with no timezone conversion (e.g., `TimeZone = UTC`), and may still rebuild indexes.

@@ -59,4 +59,4 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 
 - **New table/key/partition design:** `postgres-schema-design`, `references/partitioning-decisions.md`.
 - **Proving lock behavior or plan parity:** `postgres-testing`. **Other runtime incidents** (bloat, wraparound, lag, pools): `postgres-operations`.
-- **Verify before production:** Test migrations and affected plans on an isolated production-sized restore with `psql`; dev tables hide lock queues, backfill duration, and missing-stats scans. If PostgresAI DBLab is installed in your environment, you can also verify on a snapshot-pinned thin clone via the `pgai dblab` or `pgai joe` CLI.
+- **Verify before production:** Test migrations and affected plans on an isolated production-sized restore (`pg_basebackup`, `pgBackRest`, `WAL-G`) or a snapshot-pinned copy-on-write clone (ZFS/LVM, DBLab Engine, Neon, Aurora, Supabase) with `psql`; dev tables hide lock queues, backfill duration, and missing-stats scans.
