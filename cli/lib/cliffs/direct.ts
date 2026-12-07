@@ -105,7 +105,7 @@ async function safeQuery(
     try {
       await client.query("begin read only");
       await client.query(
-        opts.lockTimeout
+        (opts.lockTimeout ?? true)
           ? "set local search_path = pg_catalog; set local lock_timeout = '500ms'"
           : "set local search_path = pg_catalog",
       );
@@ -241,8 +241,8 @@ export async function collectDirectCliffsReport(
         client,
         `select
           count(*) filter (where backend_type = 'client backend')::int as total_conn,
-          count(*) filter (where state = 'active')::int as active_conn,
-          count(*) filter (where state = 'idle in transaction')::int as idle_in_tx,
+          count(*) filter (where backend_type = 'client backend' and state = 'active')::int as active_conn,
+          count(*) filter (where backend_type = 'client backend' and state = 'idle in transaction')::int as idle_in_tx,
           coalesce(max(extract(epoch from (now() - xact_start))) filter (where xact_start is not null and backend_type = 'client backend'), 0)::float8 as longest_tx_s,
           count(*) filter (where wait_event = 'LockManager')::int as w_lockmanager,
           count(*) filter (where wait_event in ('SubtransSLRU', 'SubtransControlLock', 'SubtransBuffer'))::int as w_subtrans,
