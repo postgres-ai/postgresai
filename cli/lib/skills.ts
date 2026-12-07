@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { randomUUID } from "node:crypto";
 import { Command, Option } from "commander";
-import { BUNDLED_SKILLS } from "./skills-embedded";
+import { BUNDLED_SKILL_FILES, BUNDLED_SKILLS } from "./skills-embedded";
 
 const AGENTS = {
   claude: { home: ".claude", global: ".claude/skills", project: ".claude/skills", bin: "claude" },
@@ -14,11 +14,33 @@ const AGENTS = {
   opencode: { home: ".config/opencode", global: ".config/opencode/skills", project: ".agents/skills", bin: "opencode" },
   universal: { home: ".agents", global: ".agents/skills", project: ".agents/skills", bin: "" },
 } as const;
+
+export const OPT_IN_SKILLS: readonly string[] = ["postgres-hacking"];
+const OPT_IN_SKILL_SET = new Set<string>(OPT_IN_SKILLS);
+export const ALL_SKILLS: readonly string[] = Object.keys(BUNDLED_SKILL_FILES);
+export const DEFAULT_SKILLS: readonly string[] = ALL_SKILLS.filter((name) => !OPT_IN_SKILL_SET.has(name));
+
 export type Agent = keyof typeof AGENTS;
 export type SkillsAction = "install" | "list" | "remove";
-export interface SkillsOptions { global?: boolean; project?: boolean; agent?: string; skill?: string; dryRun?: boolean; json?: boolean }
+export interface SkillsOptions {
+  global?: boolean;
+  project?: boolean;
+  agent?: string;
+  skill?: string;
+  all?: boolean;
+  includeHacking?: boolean;
+  dryRun?: boolean;
+  json?: boolean;
+}
 export interface SkillsEnvironment { home: string; cwd: string; path: string }
-interface Target { skill: string; agents: Agent[]; path: string; status: "installed" | "missing" | "different" | "symlink" | "linked" | "error"; error?: string }
+interface Target {
+  skill: string;
+  agents: Agent[];
+  path: string;
+  files: string[];
+  status: "installed" | "missing" | "different" | "symlink" | "linked" | "error";
+  error?: string;
+}
 
 function stat(file: string): fs.Stats | undefined {
   try { return fs.lstatSync(file); } catch (error) {
@@ -28,9 +50,33 @@ function stat(file: string): fs.Stats | undefined {
 }
 
 export function validateSkillName(name: string): void {
-  if (!/^[a-z0-9-]+$/.test(name) || !Object.hasOwn(BUNDLED_SKILLS, name)) {
+  if (!/^[a-z0-9-]+$/.test(name) || !Object.hasOwn(BUNDLED_SKILLS, name) || !Object.hasOwn(BUNDLED_SKILL_FILES, name)) {
     throw new Error(`Unknown bundled skill: ${name}`);
   }
+}
+
+export function selectSkills(options: SkillsOptions, action: SkillsAction = "install"): string[] {
+  const hasExplicitSkill = options.skill !== undefined;
+  const wantAll = Boolean(options.all);
+  const wantHacking = Boolean(options.includeHacking);
+  if (hasExplicitSkill && (wantAll || wantHacking)) {
+    throw new Error("Choose either specific skill(s) or --all/--include-hacking, not both.");
+  }
+  if (hasExplicitSkill) {
+    const parts = options.skill!.split(",");
+    const selected: string[] = [];
+    for (const part of parts) {
+      const name = part.trim();
+      validateSkillName(name);
+      if (!selected.includes(name)) selected.push(name);
+    }
+    return selected;
+  }
+  if (wantAll || action === "list" || action === "remove") return [...ALL_SKILLS];
+  if (wantHacking) {
+    return ALL_SKILLS.filter((name) => !OPT_IN_SKILL_SET.has(name) || name === "postgres-hacking");
+  }
+  return [...DEFAULT_SKILLS];
 }
 
 export function detectAgents(env: SkillsEnvironment): Agent[] {
@@ -94,18 +140,105 @@ function checkPath(file: string, directory = false): void {
   }
 }
 
-/** Only old, regular temp files bearing our exact generated name are safe to clean. */
-function removalTemps(directory: string): string[] {
-  if (!stat(directory)) return [];
-  return fs.readdirSync(directory).filter((name) => name !== "SKILL.md").map((name) => {
-    const file = path.join(directory, name);
-    const info = stat(file);
-    if (!/^\.SKILL\.md\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/.test(name)
-      || !info?.isFile() || info.isSymbolicLink() || Date.now() - info.mtimeMs < 86400000) {
-      throw new Error(`Refusing to remove non-bundled or active temporary files in ${directory}; move them out first.`);
+interface BundledFileEntry {
+  relPath: string;
+  fullPath: string;
+  content: string;
+}
+
+function getBundledEntries(skillDir: string, skill: string): BundledFileEntry[] {
+  const files = BUNDLED_SKILL_FILES[skill];
+  return Object.entries(files).map(([relPath, content]) => {
+    const parts = relPath.split("/");
+    if (!relPath || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0") || parts.some((p) => !p || p === "." || p === "..")) {
+      throw new Error(`Invalid bundled file path: ${relPath}`);
     }
-    return file;
+    const fullPath = path.resolve(skillDir, ...parts);
+    const relCheck = path.relative(skillDir, fullPath);
+    if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      throw new Error("Bundled file path escapes skill directory");
+    }
+    return { relPath, fullPath, content };
   });
+}
+
+function getBundledSubdirs(entries: BundledFileEntry[]): string[] {
+  const subdirs = new Set<string>([""]);
+  for (const { relPath } of entries) {
+    const parts = relPath.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      subdirs.add(parts.slice(0, i).join("/"));
+    }
+  }
+  return [...subdirs];
+}
+
+function checkSkillPaths(skillDir: string, entries: BundledFileEntry[]): void {
+  checkPath(skillDir, true);
+  for (const { fullPath } of entries) {
+    checkPath(fullPath);
+  }
+}
+
+/** Only old, regular temp files bearing our exact generated name are safe to clean. */
+function removalTemps(skillDir: string, entries: BundledFileEntry[]): string[] {
+  if (!stat(skillDir)) return [];
+  const expectedFilesByDir = new Map<string, Set<string>>();
+  const expectedSubdirsByDir = new Map<string, Set<string>>();
+  const ensureDir = (relDir: string) => {
+    if (!expectedFilesByDir.has(relDir)) expectedFilesByDir.set(relDir, new Set());
+    if (!expectedSubdirsByDir.has(relDir)) expectedSubdirsByDir.set(relDir, new Set());
+  };
+  ensureDir("");
+  for (const { relPath } of entries) {
+    const parts = relPath.split("/");
+    for (let i = 0; i < parts.length - 1; i++) {
+      const parent = parts.slice(0, i).join("/");
+      const child = parts[i];
+      ensureDir(parent);
+      expectedSubdirsByDir.get(parent)!.add(child);
+      ensureDir(parts.slice(0, i + 1).join("/"));
+    }
+    const parent = parts.slice(0, -1).join("/");
+    ensureDir(parent);
+    expectedFilesByDir.get(parent)!.add(parts[parts.length - 1]);
+  }
+
+  const temps: string[] = [];
+  for (const relDir of expectedFilesByDir.keys()) {
+    const absDir = relDir ? path.join(skillDir, ...relDir.split("/")) : skillDir;
+    const dirInfo = stat(absDir);
+    if (!dirInfo) continue;
+    if (dirInfo.isSymbolicLink()) {
+      throw new SymlinkError(`Refusing symlink: ${absDir}. Use --agent universal for the shared path, or remove the symlink explicitly.`);
+    }
+    if (!dirInfo.isDirectory()) {
+      throw new Error(`Expected directory: ${absDir}`);
+    }
+    const expectedFiles = expectedFilesByDir.get(relDir)!;
+    const expectedSubdirs = expectedSubdirsByDir.get(relDir)!;
+    for (const name of fs.readdirSync(absDir)) {
+      if (expectedFiles.has(name)) continue;
+      if (expectedSubdirs.has(name)) {
+        const subInfo = stat(path.join(absDir, name));
+        if (subInfo?.isSymbolicLink()) {
+          throw new SymlinkError(`Refusing symlink: ${path.join(absDir, name)}. Use --agent universal for the shared path, or remove the symlink explicitly.`);
+        }
+        if (!subInfo?.isDirectory()) {
+          throw new Error(`Expected directory: ${path.join(absDir, name)}`);
+        }
+        continue;
+      }
+      const file = path.join(absDir, name);
+      const info = stat(file);
+      const match = /^\.(.+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/.exec(name);
+      if (!match || !expectedFiles.has(match[1]) || !info?.isFile() || info.isSymbolicLink() || Date.now() - info.mtimeMs < 86400000) {
+        throw new Error(`Refusing to remove non-bundled or active temporary files in ${absDir}; move them out first.`);
+      }
+      temps.push(file);
+    }
+  }
+  return temps;
 }
 
 export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env: SkillsEnvironment = {
@@ -114,91 +247,151 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
   if (options.global && options.project) throw new Error("Choose either --global or --project, not both.");
   const scope = options.project ? "project" : "global";
   const agents = selectAgents(options.agent, env);
+  const skills = selectSkills(options, action);
   // Home/cwd is the trusted root. Resolve OS aliases (e.g. macOS /tmp) once;
   // destination components below it must never be symlinks.
   const root = fs.realpathSync(scope === "project" ? env.cwd : env.home);
   const byPath = new Map<string, Target>();
-  const skills = options.skill === undefined ? Object.keys(BUNDLED_SKILLS) : [options.skill];
   for (const skill of skills) {
     validateSkillName(skill);
+    const bundledFiles = Object.keys(BUNDLED_SKILL_FILES[skill]);
     for (const agent of agents) {
       const file = path.resolve(root, AGENTS[agent][scope], skill, "SKILL.md");
       const relative = path.relative(root, file);
       if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Skill path escapes its root");
       const existing = byPath.get(file);
       if (existing) { existing.agents.push(agent); continue; }
-      byPath.set(file, { skill, agents: [agent], path: file, status: "missing" });
+      byPath.set(file, { skill, agents: [agent], path: file, files: bundledFiles, status: "missing" });
     }
   }
   const targets = [...byPath.values()];
-  const result = { action, scope, agents, installed: [] as string[], updated: [] as string[], skipped: [] as string[], removed: [] as string[], errors: [] as { path: string; message: string }[], dry_run: !!options.dryRun, skills, targets };
-  // Only a skill-directory or SKILL.md link whose whole chain resolves to a
-  // selected managed destination with no symlink in its own path is eligible.
-  // Hops may be outside the root: pgai never writes through the link.
+  const result = {
+    action,
+    scope,
+    agents,
+    installed: [] as string[],
+    updated: [] as string[],
+    skipped: [] as string[],
+    removed: [] as string[],
+    errors: [] as { path: string; message: string }[],
+    dry_run: !!options.dryRun,
+    skills,
+    targets,
+  };
+  // Only a skill-directory link (or SKILL.md link for single-file skills) whose whole
+  // chain resolves to a selected managed destination with no symlink in its own path is
+  // eligible. Hops may be outside the root: pgai never writes through the link.
   // Never trust symlinked agent/base directories.
   const linked = new Map<Target, Target>();
   for (const target of targets) {
     try {
       const directory = path.dirname(target.path);
-      const link = stat(directory)?.isSymbolicLink() ? directory : stat(target.path)?.isSymbolicLink() ? target.path : undefined;
+      const isSingleFile = target.files.length === 1;
+      const link = stat(directory)?.isSymbolicLink()
+        ? directory
+        : isSingleFile && stat(target.path)?.isSymbolicLink()
+          ? target.path
+          : undefined;
       if (!link) continue;
       checkPath(path.dirname(link), true);
       const resolved = fs.realpathSync(link);
       const destination = link === directory ? path.join(resolved, "SKILL.md") : resolved;
       const managed = byPath.get(destination);
       if (!managed || managed === target || managed.skill !== target.skill) continue;
-      checkPath(destination);
+      checkSkillPaths(path.dirname(destination), getBundledEntries(path.dirname(destination), managed.skill));
       linked.set(target, managed);
     } catch { /* ordinary path validation reports unsafe/broken links */ }
   }
   for (const target of targets.filter((target) => !linked.has(target))) {
     const { path: file, skill } = target;
+    const skillDir = path.dirname(file);
     try {
-      checkPath(file);
-      target.status = !stat(file) ? "missing" : fs.readFileSync(file, "utf8") === BUNDLED_SKILLS[skill] ? "installed" : "different";
+      const entries = getBundledEntries(skillDir, skill);
+      checkSkillPaths(skillDir, entries);
+      let existingCount = 0;
+      let matchingCount = 0;
+      let firstModified: BundledFileEntry | undefined;
+      for (const entry of entries) {
+        if (!stat(entry.fullPath)) continue;
+        existingCount++;
+        if (fs.readFileSync(entry.fullPath, "utf8") === entry.content) {
+          matchingCount++;
+        } else if (!firstModified) {
+          firstModified = entry;
+        }
+      }
+      target.status = existingCount === 0
+        ? "missing"
+        : existingCount === entries.length && matchingCount === entries.length
+          ? "installed"
+          : "different";
       if (action === "list") continue;
-      if (action === "remove" && target.status === "different") {
-        throw new Error(`Preserving modified SKILL.md: ${file}. Remove it manually only if you intend to discard your changes.`);
+      if (action === "remove" && firstModified) {
+        throw new Error(`Preserving modified ${firstModified.relPath}: ${firstModified.fullPath}. Remove it manually only if you intend to discard your changes.`);
       }
       if (action === "remove" && target.status === "missing") {
-        // No managed file: preserve unrelated contents; optionally tidy an empty dir.
-        const directory = path.dirname(file);
-        if (!options.dryRun && stat(directory) && fs.readdirSync(directory).length === 0) {
-          checkPath(file);
-          fs.rmdirSync(directory);
+        // No managed files: preserve unrelated contents; optionally tidy empty bundled dirs.
+        if (!options.dryRun && stat(skillDir)) {
+          const subdirs = getBundledSubdirs(entries).sort((a, b) => b.length - a.length);
+          for (const relDir of subdirs) {
+            const absDir = relDir ? path.join(skillDir, ...relDir.split("/")) : skillDir;
+            const info = stat(absDir);
+            if (info && !info.isSymbolicLink() && info.isDirectory() && fs.readdirSync(absDir).length === 0) {
+              checkPath(absDir, true);
+              fs.rmdirSync(absDir);
+            }
+          }
         }
         result.skipped.push(file);
         continue;
       }
-      const staleTemps = action === "remove" ? removalTemps(path.dirname(file)) : [];
+      const staleTemps = action === "remove" ? removalTemps(skillDir, entries) : [];
       if (action === "install" && target.status === "installed") {
-        result.skipped.push(file); continue;
+        result.skipped.push(file);
+        continue;
       }
       if (options.dryRun) continue;
-      checkPath(file);
+      checkSkillPaths(skillDir, entries);
       if (action === "install") {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        checkPath(file);
-        const temp = path.join(path.dirname(file), `.SKILL.md.${randomUUID()}.tmp`);
-        try {
-          fs.writeFileSync(temp, BUNDLED_SKILLS[skill], { flag: "wx", mode: 0o644 });
-          checkPath(file);
-          fs.renameSync(temp, file);
-        } finally {
-          // Cleanup must never replace the original write/rename error.
-          try { fs.unlinkSync(temp); } catch { /* already renamed or inaccessible */ }
+        // Write references before SKILL.md so a partial failure never leaves a router pointing at missing refs.
+        const writeOrder = [
+          ...entries.filter((entry) => entry.relPath !== "SKILL.md"),
+          ...entries.filter((entry) => entry.relPath === "SKILL.md"),
+        ];
+        for (const entry of writeOrder) {
+          if (stat(entry.fullPath) && fs.readFileSync(entry.fullPath, "utf8") === entry.content) continue;
+          const entryDir = path.dirname(entry.fullPath);
+          fs.mkdirSync(entryDir, { recursive: true });
+          checkPath(entry.fullPath);
+          const temp = path.join(entryDir, `.${path.basename(entry.fullPath)}.${randomUUID()}.tmp`);
+          try {
+            fs.writeFileSync(temp, entry.content, { flag: "wx", mode: 0o644 });
+            checkPath(entry.fullPath);
+            fs.renameSync(temp, entry.fullPath);
+          } finally {
+            // Cleanup must never replace the original write/rename error.
+            try { fs.unlinkSync(temp); } catch { /* already renamed or inaccessible */ }
+          }
         }
         if (target.status === "different") result.updated.push(file);
         result.installed.push(file);
         target.status = "installed";
       } else {
         // Revalidate extras and paths immediately before deleting, never recurse.
-        const currentTemps = removalTemps(path.dirname(file));
-        if (currentTemps.some((temp) => !staleTemps.includes(temp))) throw new Error(`Directory changed during removal: ${path.dirname(file)}; retry.`);
-        checkPath(file);
+        const currentTemps = removalTemps(skillDir, entries);
+        if (currentTemps.some((temp) => !staleTemps.includes(temp))) {
+          throw new Error(`Directory changed during removal: ${skillDir}; retry.`);
+        }
+        checkSkillPaths(skillDir, entries);
         for (const temp of currentTemps) fs.unlinkSync(temp);
-        if (stat(file)) fs.unlinkSync(file);
-        fs.rmdirSync(path.dirname(file));
+        for (const entry of entries) {
+          if (stat(entry.fullPath)) fs.unlinkSync(entry.fullPath);
+        }
+        const subdirs = getBundledSubdirs(entries).sort((a, b) => b.length - a.length);
+        for (const relDir of subdirs) {
+          const absDir = relDir ? path.join(skillDir, ...relDir.split("/")) : skillDir;
+          if (stat(absDir)) fs.rmdirSync(absDir);
+        }
         result.removed.push(file);
         target.status = "missing";
       }
@@ -223,29 +416,45 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
 }
 
 export function registerSkillsCommand(program: Command): void {
-  const command = program.command("skills").alias("skill").description("install bundled PostgresAI agent skills (offline, no login)");
+  const command = program.command("skills").alias("skill").description("install bundled PostgreSQL and PostgresAI agent skills (offline, no login)");
   function configure(cmd: Command, action: SkillsAction) {
-    cmd.argument("[skill]", "bundled skill name (default: all)").addOption(new Option("-g, --global", "use home-directory agent paths (default)"))
+    cmd.argument("[skill]", "bundled skill name (comma-separated; default: core skills)")
+      .addOption(new Option("-g, --global", "use home-directory agent paths (default)"))
       .addOption(new Option("-p, --project", "use current-directory project paths"))
       .option("-a, --agent <agents>", "comma-separated claude, antigravity/agy, codex, cursor, opencode, universal, all (repeatable; default: auto-detect)", (value: string, previous?: string) => previous === undefined ? value : `${previous},${value}`)
+      .option("-s, --skill <skills>", "comma-separated bundled skill names, e.g. postgres-hacking (repeatable)", (value: string, previous?: string) => previous === undefined ? value : `${previous},${value}`)
+      .option("--all", "include opt-in skills (postgres-hacking)")
+      .option("--include-hacking", "include the opt-in postgres-hacking skill alongside core skills")
       .option("--json", "output machine-readable JSON")
-      .action((skill: string | undefined, _opts, cmd: Command) => {
+      .action((skillArg: string | undefined, _opts, cmd: Command) => {
+        const parentOpts = cmd === command ? {} : command.opts<SkillsOptions>();
+        const localOpts = cmd.opts<SkillsOptions>();
         const opts = cmd.optsWithGlobals<SkillsOptions>();
-        const agentValues = [cmd === command ? undefined : command.opts<SkillsOptions>().agent, cmd.opts<SkillsOptions>().agent].filter((value): value is string => value !== undefined);
+        const agentValues = [parentOpts.agent, localOpts.agent].filter((value): value is string => value !== undefined);
         opts.agent = agentValues.length ? agentValues.join(",") : undefined;
-        opts.skill = skill;
+        const skillValues = [parentOpts.skill, localOpts.skill, skillArg].filter((value): value is string => value !== undefined);
+        opts.skill = skillValues.length ? skillValues.join(",") : undefined;
+        opts.all = Boolean(parentOpts.all || localOpts.all);
+        opts.includeHacking = Boolean(parentOpts.includeHacking || localOpts.includeHacking);
         if (action === "list") opts.dryRun = false;
         try {
           const result = runSkills(action, opts);
           if (result.errors.length) process.exitCode = 1;
           if (opts.json) { console.log(JSON.stringify(result)); return; }
-          console.log(`PostgresAI skills — ${result.scope}${result.dry_run ? " (dry run)" : ""}`);
+          console.log(`PostgresAI skills -- ${result.scope}${result.dry_run ? " (dry run)" : ""}`);
           for (const target of result.targets) {
-            if (target.error) { console.log(`${target.status}: ${target.path} — ${target.error}`); continue; }
+            if (target.error) { console.log(`${target.status}: ${target.path} -- ${target.error}`); continue; }
             const status = target.status === "linked" ? "linked" : action === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${action === "install" && target.status === "different" ? "update" : action}` : action === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
-            console.log(`${status}: ${target.path} (${target.agents.join(", ")})`);
+            const fileNote = target.files.length > 1 ? `, ${target.files.length} files` : "";
+            console.log(`${status}: ${target.path} (${target.agents.join(", ")}${fileNote})`);
           }
-          if (action === "install" && !result.dry_run && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
+          const hasUninstalledOptIn = action === "list"
+            ? result.targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
+            : (action === "install" && !result.dry_run && result.errors.length === 0);
+          if (!opts.all && !opts.includeHacking && !opts.skill && OPT_IN_SKILLS.length > 0 && hasUninstalledOptIn) {
+            console.log(`Opt-in skills available: ${OPT_IN_SKILLS.join(", ")} (install with --skill ${OPT_IN_SKILLS[0]} or --all).`);
+          }
+          if (action === "install" && !result.dry_run && result.skills.includes("postgresai") && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (opts.json) console.log(JSON.stringify({ error: message }));

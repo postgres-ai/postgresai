@@ -3,8 +3,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { spawnSync } from "node:child_process";
-import { BUNDLED_SKILLS } from "../lib/skills-embedded";
-import { detectAgents, runSkills, validateSkillName, type SkillsEnvironment } from "../lib/skills";
+import { BUNDLED_SKILL_FILES, BUNDLED_SKILLS } from "../lib/skills-embedded";
+import {
+  ALL_SKILLS,
+  DEFAULT_SKILLS,
+  OPT_IN_SKILLS,
+  detectAgents,
+  runSkills,
+  selectSkills,
+  validateSkillName,
+  type SkillsEnvironment,
+} from "../lib/skills";
 
 const roots: string[] = [];
 function sandbox(): SkillsEnvironment {
@@ -14,45 +23,82 @@ function sandbox(): SkillsEnvironment {
   return { home: path.join(root, "home"), cwd: path.join(root, "project"), path: path.join(root, "bin") };
 }
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
-const canonical = fs.readFileSync(path.resolve(import.meta.dir, "../../.claude/skills/postgresai/SKILL.md"), "utf8");
+
+const skillsRoot = path.resolve(import.meta.dir, "../../.claude/skills");
+const canonical = fs.readFileSync(path.join(skillsRoot, "postgresai/SKILL.md"), "utf8");
+const expectedDefaultPaths = (base: string, relatives: string[], skills: readonly string[] = DEFAULT_SKILLS) =>
+  skills.flatMap((skill) => relatives.map((rel) => path.join(base, rel, skill, "SKILL.md")));
 
 describe("bundled skills and paths", () => {
-  test("embedding preserves canonical bytes", () => expect(BUNDLED_SKILLS.postgresai).toBe(canonical));
-  test("fallback global default and idempotence", () => {
+  test("embedding preserves canonical bytes for all skills and reference files", () => {
+    expect(BUNDLED_SKILLS.postgresai).toBe(canonical);
+    expect(DEFAULT_SKILLS).toEqual([
+      "postgresai",
+      "postgres-migrations",
+      "postgres-operations",
+      "postgres-query-tuning",
+      "postgres-schema-design",
+      "postgres-testing",
+    ]);
+    expect(OPT_IN_SKILLS).toEqual(["postgres-hacking"]);
+    expect(ALL_SKILLS).toContain("postgres-hacking");
+    expect(ALL_SKILLS).toHaveLength(DEFAULT_SKILLS.length + OPT_IN_SKILLS.length);
+    for (const [skill, files] of Object.entries(BUNDLED_SKILL_FILES)) {
+      expect(BUNDLED_SKILLS[skill]).toBe(files["SKILL.md"]);
+      for (const [relPath, content] of Object.entries(files)) {
+        const diskPath = path.join(skillsRoot, skill, ...relPath.split("/"));
+        expect(content).toBe(fs.readFileSync(diskPath, "utf8"));
+      }
+    }
+  });
+  test("fallback global default installs core bundle and is idempotent", () => {
     const env = sandbox();
     const result = runSkills("install", {}, env);
     expect(result.scope).toBe("global");
+    expect(result.skills).toEqual([...DEFAULT_SKILLS]);
+    expect(result.skills).not.toContain("postgres-hacking");
     expect(result.targets.every((t) => t.status === "installed")).toBe(true);
     expect(result.agents).toEqual(["claude", "universal"]);
-    expect(result.installed).toEqual([path.join(env.home, ".claude/skills/postgresai/SKILL.md"), path.join(env.home, ".agents/skills/postgresai/SKILL.md")]);
-    for (const file of result.installed) expect(fs.readFileSync(file, "utf8")).toBe(canonical);
-    const time = fs.statSync(result.installed[0]).mtimeMs;
+    expect(result.installed).toEqual(expectedDefaultPaths(env.home, [".claude/skills", ".agents/skills"]));
+    expect(fs.existsSync(path.join(env.home, ".claude/skills/postgres-hacking"))).toBe(false);
+    expect(fs.readFileSync(path.join(env.home, ".claude/skills/postgresai/SKILL.md"), "utf8")).toBe(canonical);
+    for (const skill of DEFAULT_SKILLS) {
+      for (const [relPath, content] of Object.entries(BUNDLED_SKILL_FILES[skill])) {
+        expect(fs.readFileSync(path.join(env.home, ".claude/skills", skill, ...relPath.split("/")), "utf8")).toBe(content);
+      }
+    }
+    const skillTime = fs.statSync(result.installed[0]).mtimeMs;
+    const refPath = path.join(env.home, ".claude/skills/postgres-migrations/references/batched-backfills.md");
+    const refTime = fs.statSync(refPath).mtimeMs;
     const second = runSkills("install", {}, env);
     expect(second.installed).toEqual([]);
     expect(second.skipped).toEqual(result.installed);
-    expect(fs.statSync(result.installed[0]).mtimeMs).toBe(time);
+    expect(fs.statSync(result.installed[0]).mtimeMs).toBe(skillTime);
+    expect(fs.statSync(refPath).mtimeMs).toBe(refTime);
   });
   for (const [agent, relative] of Object.entries({ claude: ".claude/skills", antigravity: ".gemini/config/skills", agy: ".gemini/config/skills", codex: ".codex/skills", cursor: ".cursor/skills", opencode: ".config/opencode/skills", universal: ".agents/skills" })) {
     test(`explicit ${agent} global path`, () => {
       const env = sandbox();
-      expect(runSkills("install", { agent, global: true }, env).installed).toEqual([path.join(env.home, relative, "postgresai/SKILL.md")]);
+      expect(runSkills("install", { agent, global: true }, env).installed).toEqual(expectedDefaultPaths(env.home, [relative]));
     });
   }
   test("OpenCode project install, list and remove use the shared path", () => {
     const env = sandbox();
     const options = { agent: "opencode", project: true };
-    const file = path.join(env.cwd, ".agents/skills/postgresai/SKILL.md");
-    expect(runSkills("install", options, env).installed).toEqual([file]);
-    expect(fs.readFileSync(file, "utf8")).toBe(canonical);
-    expect(runSkills("list", options, env).targets[0].status).toBe("installed");
-    expect(runSkills("remove", options, env).removed).toEqual([file]);
-    expect(fs.existsSync(file)).toBe(false);
+    const expected = expectedDefaultPaths(env.cwd, [".agents/skills"]);
+    expect(runSkills("install", options, env).installed).toEqual(expected);
+    expect(fs.readFileSync(path.join(env.cwd, ".agents/skills/postgresai/SKILL.md"), "utf8")).toBe(canonical);
+    const listed = runSkills("list", options, env);
+    expect(listed.targets.filter((t) => DEFAULT_SKILLS.includes(t.skill)).every((t) => t.status === "installed")).toBe(true);
+    expect(listed.targets.find((t) => t.skill === "postgres-hacking")?.status).toBe("missing");
+    expect(runSkills("remove", options, env).removed).toEqual(expected);
+    for (const file of expected) expect(fs.existsSync(file)).toBe(false);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
   test("project all deduplicates shared paths and leaves home untouched", () => {
     const env = sandbox();
     const result = runSkills("install", { agent: "all,agy,codex", project: true }, env);
-    expect(result.installed).toHaveLength(3);
+    expect(result.installed).toHaveLength(3 * DEFAULT_SKILLS.length);
     expect(result.targets.find((t) => t.path.includes(".agents"))?.agents).toEqual(["antigravity", "codex", "opencode", "universal"]);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
@@ -60,19 +106,19 @@ describe("bundled skills and paths", () => {
     const env = sandbox();
     const result = runSkills("install", { agent: "all", dryRun: true }, env);
     expect(result.dry_run).toBe(true);
-    expect(result.targets).toHaveLength(6);
+    expect(result.targets).toHaveLength(6 * DEFAULT_SKILLS.length);
     expect(result.installed).toEqual([]);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
   test("list missing/installed/different; update replaces atomically", () => {
     const env = sandbox();
     expect(runSkills("list", {}, env).targets.every((t) => t.status === "missing")).toBe(true);
-    const file = runSkills("install", { agent: "claude" }, env).installed[0];
-    expect(runSkills("list", {}, env).targets[0].status).toBe("installed");
+    const file = runSkills("install", { agent: "claude", skill: "postgresai" }, env).installed[0];
+    expect(runSkills("list", { skill: "postgresai" }, env).targets[0].status).toBe("installed");
     fs.writeFileSync(file, "old content");
     const inode = fs.statSync(file).ino;
-    expect(runSkills("list", {}, env).targets[0].status).toBe("different");
-    expect(runSkills("install", {}, env).updated).toEqual([file]);
+    expect(runSkills("list", { skill: "postgresai" }, env).targets[0].status).toBe("different");
+    expect(runSkills("install", { skill: "postgresai" }, env).updated).toEqual([file]);
     expect(fs.readFileSync(file, "utf8")).toBe(canonical);
     expect(fs.statSync(file).ino).not.toBe(inode);
     expect(fs.readdirSync(path.dirname(file))).toEqual(["SKILL.md"]);
@@ -84,11 +130,136 @@ describe("bundled skills and paths", () => {
     expect(runSkills("remove", { agent: "all", project: true, dryRun: true }, env).removed).toEqual([]);
     expect(project.installed.every(fs.existsSync)).toBe(true);
     const removed = runSkills("remove", { agent: "all", project: true }, env);
-    expect(removed.removed).toHaveLength(3);
+    expect(removed.removed).toHaveLength(3 * DEFAULT_SKILLS.length);
     expect(removed.targets.every((t) => t.status === "missing")).toBe(true);
     expect(project.installed.some(fs.existsSync)).toBe(false);
     expect(global.installed.every(fs.existsSync)).toBe(true);
-    expect(runSkills("remove", { agent: "all", project: true }, env).skipped).toHaveLength(3);
+    expect(runSkills("remove", { agent: "all", project: true }, env).skipped).toHaveLength(3 * ALL_SKILLS.length);
+  });
+});
+
+describe("multi-file extraction and opt-in selection", () => {
+  test("selectSkills handles default, --all, --include-hacking, comma-separated, and conflicts", () => {
+    expect(selectSkills({})).toEqual([...DEFAULT_SKILLS]);
+    expect(selectSkills({}, "list")).toEqual([...ALL_SKILLS]);
+    expect(selectSkills({}, "remove")).toEqual([...ALL_SKILLS]);
+    expect(selectSkills({ all: true })).toEqual([...ALL_SKILLS]);
+    expect(selectSkills({ includeHacking: true })).toEqual([...ALL_SKILLS]);
+    expect(selectSkills({ skill: " postgres-hacking " })).toEqual(["postgres-hacking"]);
+    expect(selectSkills({ skill: "postgres-migrations, postgres-testing, postgres-migrations" })).toEqual(["postgres-migrations", "postgres-testing"]);
+    expect(() => selectSkills({ skill: "postgresai", all: true })).toThrow("not both");
+    expect(() => selectSkills({ skill: "postgresai", includeHacking: true })).toThrow("not both");
+  });
+  test("opt-in postgres-hacking installs via --skill, --all, and --include-hacking", () => {
+    const env = sandbox();
+    const onlyHacking = runSkills("install", { agent: "claude", skill: "postgres-hacking" }, env);
+    expect(onlyHacking.skills).toEqual(["postgres-hacking"]);
+    expect(onlyHacking.installed).toEqual([path.join(env.home, ".claude/skills/postgres-hacking/SKILL.md")]);
+    for (const [relPath, content] of Object.entries(BUNDLED_SKILL_FILES["postgres-hacking"])) {
+      expect(fs.readFileSync(path.join(env.home, ".claude/skills/postgres-hacking", ...relPath.split("/")), "utf8")).toBe(content);
+    }
+    expect(fs.existsSync(path.join(env.home, ".claude/skills/postgres-migrations"))).toBe(false);
+
+    const envAll = sandbox();
+    const allResult = runSkills("install", { agent: "claude", all: true }, envAll);
+    expect(allResult.skills).toEqual([...ALL_SKILLS]);
+    expect(allResult.installed).toHaveLength(ALL_SKILLS.length);
+    expect(fs.existsSync(path.join(envAll.home, ".claude/skills/postgres-hacking/references/committer-ready-patches.md"))).toBe(true);
+
+    const envHacking = sandbox();
+    const incResult = runSkills("install", { agent: "claude", includeHacking: true }, envHacking);
+    expect(incResult.skills).toEqual([...ALL_SKILLS]);
+    expect(incResult.installed).toHaveLength(ALL_SKILLS.length);
+    // Plain remove (without --all) removes opt-in skills too, leaving nothing behind.
+    expect(runSkills("remove", { agent: "claude" }, envHacking).removed).toHaveLength(ALL_SKILLS.length);
+    expect(fs.existsSync(path.join(envHacking.home, ".claude/skills/postgres-hacking"))).toBe(false);
+  });
+  test("multi-file skill detects missing or modified reference file and repairs atomically", () => {
+    const env = sandbox();
+    const opts = { agent: "claude", skill: "postgres-migrations" };
+    const installed = runSkills("install", opts, env);
+    expect(installed.errors).toEqual([]);
+    const skillDir = path.join(env.home, ".claude/skills/postgres-migrations");
+    const refFile = path.join(skillDir, "references/batched-backfills.md");
+    const untouchedRef = path.join(skillDir, "references/foreign-keys-safe.md");
+    const untouchedMtime = fs.statSync(untouchedRef).mtimeMs;
+
+    // Modify one reference file -> list reports different, remove refuses, install repairs atomically.
+    fs.writeFileSync(refFile, "edited reference");
+    const oldInode = fs.statSync(refFile).ino;
+    expect(runSkills("list", opts, env).targets[0].status).toBe("different");
+    const refusedRemove = runSkills("remove", opts, env);
+    expect(refusedRemove.errors).toHaveLength(1);
+    expect(refusedRemove.errors[0].message).toContain("Preserving modified references/batched-backfills.md");
+    expect(fs.readFileSync(refFile, "utf8")).toBe("edited reference");
+
+    const repaired = runSkills("install", opts, env);
+    expect(repaired.errors).toEqual([]);
+    expect(repaired.updated).toEqual([path.join(skillDir, "SKILL.md")]);
+    expect(fs.readFileSync(refFile, "utf8")).toBe(BUNDLED_SKILL_FILES["postgres-migrations"]["references/batched-backfills.md"]);
+    expect(fs.statSync(refFile).ino).not.toBe(oldInode);
+    expect(fs.statSync(untouchedRef).mtimeMs).toBe(untouchedMtime);
+
+    // Delete one reference file -> list reports different, remove cleans up remaining unmodified files.
+    fs.unlinkSync(refFile);
+    expect(runSkills("list", opts, env).targets[0].status).toBe("different");
+    const removed = runSkills("remove", opts, env);
+    expect(removed.errors).toEqual([]);
+    expect(removed.removed).toEqual([path.join(skillDir, "SKILL.md")]);
+    expect(fs.existsSync(skillDir)).toBe(false);
+  });
+  test("multi-file skill protects references/ extras, temp files, and symlinks", () => {
+    const env = sandbox();
+    const opts = { agent: "claude", skill: "postgres-testing" };
+    runSkills("install", opts, env);
+    const skillDir = path.join(env.home, ".claude/skills/postgres-testing");
+    const refsDir = path.join(skillDir, "references");
+
+    // Extra file inside references/ blocks remove.
+    const extra = path.join(refsDir, "my-notes.md");
+    fs.writeFileSync(extra, "keep");
+    expect(runSkills("remove", opts, env).errors[0].message).toContain("non-bundled");
+    expect(fs.existsSync(path.join(skillDir, "SKILL.md"))).toBe(true);
+    fs.unlinkSync(extra);
+
+    // Fresh temp file inside references/ blocks remove; stale temp file is cleaned on remove.
+    const temp = path.join(refsDir, ".testing-ddl-locks.md.12345678-1234-1234-1234-123456789abc.tmp");
+    fs.writeFileSync(temp, "active");
+    expect(runSkills("remove", opts, env).errors).toHaveLength(1);
+    fs.utimesSync(temp, new Date(0), new Date(0));
+    expect(runSkills("remove", { ...opts, dryRun: true }, env).errors).toEqual([]);
+    expect(fs.existsSync(temp)).toBe(true);
+    expect(runSkills("remove", opts, env).removed).toEqual([path.join(skillDir, "SKILL.md")]);
+    expect(fs.existsSync(skillDir)).toBe(false);
+
+    // Symlinked references/ blocks install before writing SKILL.md.
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.symlinkSync(env.cwd, refsDir);
+    const badInstall = runSkills("install", opts, env);
+    expect(badInstall.targets[0].status).toBe("symlink");
+    expect(badInstall.errors).toHaveLength(1);
+    expect(fs.existsSync(path.join(skillDir, "SKILL.md"))).toBe(false);
+    expect(fs.readdirSync(env.cwd)).toEqual([]);
+  });
+  test("multi-file directory link works while bare SKILL.md link is refused", () => {
+    const env = sandbox();
+    const opts = { agent: "claude,universal", skill: "postgres-operations" };
+    const shared = runSkills("install", { agent: "universal", skill: "postgres-operations" }, env).installed[0];
+    const claudeDir = path.join(env.home, ".claude/skills/postgres-operations");
+    fs.mkdirSync(path.dirname(claudeDir), { recursive: true });
+    fs.symlinkSync(path.dirname(shared), claudeDir);
+    const linkedInstall = runSkills("install", opts, env);
+    expect(linkedInstall.errors).toEqual([]);
+    expect(linkedInstall.targets[0].status).toBe("linked");
+    expect(runSkills("list", opts, env).targets[0].status).toBe("linked");
+
+    // Replace directory link with a bare SKILL.md file symlink -> refused for multi-file skill.
+    fs.unlinkSync(claudeDir);
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.symlinkSync(shared, path.join(claudeDir, "SKILL.md"));
+    const refused = runSkills("install", opts, env);
+    expect(refused.targets[0].status).toBe("symlink");
+    expect(refused.errors).toHaveLength(1);
   });
 });
 
@@ -128,10 +299,7 @@ describe("detection", () => {
       expect(detectAgents(env)).toEqual(["claude", "universal"]);
       const result = runSkills("install", {}, env);
       expect(result.errors).toEqual([]);
-      expect(result.installed).toEqual([
-        path.join(env.home, ".claude/skills/postgresai/SKILL.md"),
-        path.join(env.home, ".agents/skills/postgresai/SKILL.md"),
-      ]);
+      expect(result.installed).toEqual(expectedDefaultPaths(env.home, [".claude/skills", ".agents/skills"]));
       expect(fs.readdirSync(destination)).toEqual(["opencode"]);
       expect(runSkills("install", { agent: "opencode" }, env).errors[0].message).toContain("Refusing symlink");
       fs.mkdirSync(path.join(env.home, ".codex"));
@@ -170,7 +338,7 @@ describe("filesystem safety", () => {
         const env = sandbox(); const destination = path.join(env.home, relative);
         fs.mkdirSync(path.dirname(destination), { recursive: true });
         fs.symlinkSync(path.join(env.cwd, "missing"), destination);
-        const result = runSkills(action, { agent: "claude" }, env);
+        const result = runSkills(action, { agent: "claude", skill: "postgresai" }, env);
         expect(result.targets[0].status).toBe("symlink");
         expect(result.errors).toHaveLength(action === "list" ? 0 : 1);
         expect(fs.readdirSync(env.cwd)).toEqual([]);
@@ -180,47 +348,47 @@ describe("filesystem safety", () => {
   test("unsafe second target is refused while healthy target proceeds", () => {
     const env = sandbox(); fs.symlinkSync(env.cwd, path.join(env.home, ".codex"));
     const result = runSkills("install", { agent: "claude,codex" }, env);
-    expect(result.errors).toHaveLength(1);
-    expect(result.installed).toHaveLength(1);
+    expect(result.errors).toHaveLength(DEFAULT_SKILLS.length);
+    expect(result.installed).toHaveLength(DEFAULT_SKILLS.length);
     expect(fs.readFileSync(path.join(env.home, ".claude/skills/postgresai/SKILL.md"), "utf8")).toBe(canonical);
   });
   test("remove refuses extras and preserves managed file", () => {
-    const env = sandbox(); const file = runSkills("install", { agent: "claude" }, env).installed[0];
+    const env = sandbox(); const file = runSkills("install", { agent: "claude", skill: "postgresai" }, env).installed[0];
     fs.writeFileSync(path.join(path.dirname(file), "notes.md"), "keep me");
-    expect(runSkills("remove", { agent: "claude" }, env).errors[0].message).toContain("non-bundled");
+    expect(runSkills("remove", { agent: "claude", skill: "postgresai" }, env).errors[0].message).toContain("non-bundled");
     expect(fs.readFileSync(file, "utf8")).toBe(canonical);
   });
   test("modified removal is refused while healthy targets are removed", () => {
-    const env = sandbox(); const files = runSkills("install", { agent: "claude,universal" }, env).installed;
+    const env = sandbox(); const files = runSkills("install", { agent: "claude,universal", skill: "postgresai" }, env).installed;
     fs.writeFileSync(files[0], "my edits");
-    const result = runSkills("remove", { agent: "claude,universal" }, env);
+    const result = runSkills("remove", { agent: "claude,universal", skill: "postgresai" }, env);
     expect(result.errors[0].message).toContain("Preserving modified");
     expect(result.removed).toEqual([files[1]]);
     expect(fs.readFileSync(files[0], "utf8")).toBe("my edits");
   });
   test("stale regular temp files cleaned on removal, not dry-run", () => {
-    const env = sandbox(); const file = runSkills("install", { agent: "claude" }, env).installed[0];
+    const env = sandbox(); const file = runSkills("install", { agent: "claude", skill: "postgresai" }, env).installed[0];
     const temp = path.join(path.dirname(file), ".SKILL.md.12345678-1234-1234-1234-123456789abc.tmp");
     fs.writeFileSync(temp, "orphan"); fs.utimesSync(temp, new Date(0), new Date(0));
-    expect(runSkills("remove", { agent: "claude", dryRun: true }, env).errors).toEqual([]);
+    expect(runSkills("remove", { agent: "claude", skill: "postgresai", dryRun: true }, env).errors).toEqual([]);
     expect(fs.existsSync(temp)).toBe(true);
-    expect(runSkills("remove", { agent: "claude" }, env).removed).toEqual([file]);
+    expect(runSkills("remove", { agent: "claude", skill: "postgresai" }, env).removed).toEqual([file]);
     expect(fs.existsSync(path.dirname(file))).toBe(false);
   });
   for (const kind of ["fresh", "symlink"] as const) {
     test(`preserve ${kind} temp files on removal`, () => {
-      const env = sandbox(); const file = runSkills("install", { agent: "claude" }, env).installed[0];
+      const env = sandbox(); const file = runSkills("install", { agent: "claude", skill: "postgresai" }, env).installed[0];
       const temp = path.join(path.dirname(file), ".SKILL.md.12345678-1234-1234-1234-123456789abc.tmp");
       if (kind === "fresh") fs.writeFileSync(temp, "active"); else fs.symlinkSync(file, temp);
-      expect(runSkills("remove", { agent: "claude" }, env).errors).toHaveLength(1);
+      expect(runSkills("remove", { agent: "claude", skill: "postgresai" }, env).errors).toHaveLength(1);
       expect(fs.readFileSync(file, "utf8")).toBe(canonical);
     });
   }
   test("SKILL.md directory and file ancestor are refused", () => {
     const env = sandbox(); fs.mkdirSync(path.join(env.home, ".claude/skills/postgresai/SKILL.md"), { recursive: true });
-    expect(runSkills("install", { agent: "claude" }, env).errors[0].message).toContain("regular file");
+    expect(runSkills("install", { agent: "claude", skill: "postgresai" }, env).errors[0].message).toContain("regular file");
     fs.writeFileSync(path.join(env.home, ".codex"), "keep");
-    expect(runSkills("install", { agent: "codex" }, env).errors[0].message).toContain("directory");
+    expect(runSkills("install", { agent: "codex", skill: "postgresai" }, env).errors[0].message).toContain("directory");
   });
 });
 
@@ -240,11 +408,43 @@ describe("CLI integration signed out with network forbidden", () => {
       const env = sandbox(); const result = cli(env, [...args, "--json", "--agent", "all"]);
       expect(result.status).toBe(0);
       const value = JSON.parse(result.stdout);
-      expect(value.installed).toHaveLength(args.includes("--project") ? 3 : 6);
-      expect(value.installed.every((file: string) => fs.readFileSync(file, "utf8") === canonical)).toBe(true);
+      expect(value.skills).toEqual([...DEFAULT_SKILLS]);
+      expect(value.installed).toHaveLength((args.includes("--project") ? 3 : 6) * DEFAULT_SKILLS.length);
+      expect(value.installed.filter((f: string) => f.includes("/postgresai/")).every((file: string) => fs.readFileSync(file, "utf8") === canonical)).toBe(true);
       expect(result.stderr).toBe("");
     });
   }
+  test("CLI supports --skill, --all, and --include-hacking across levels", () => {
+    const env = sandbox();
+    const hacking = cli(env, ["skills", "install", "--skill", "postgres-hacking", "--agent", "claude", "--json"]);
+    expect(hacking.status).toBe(0);
+    expect(JSON.parse(hacking.stdout).skills).toEqual(["postgres-hacking"]);
+    expect(fs.existsSync(path.join(env.home, ".claude/skills/postgres-hacking/references/minimal-reproducers.md"))).toBe(true);
+
+    const multi = cli(env, ["skills", "-s", "postgres-migrations", "install", "-s", "postgres-testing", "-a", "claude", "--json"]);
+    expect(multi.status).toBe(0);
+    expect(JSON.parse(multi.stdout).skills).toEqual(["postgres-migrations", "postgres-testing"]);
+
+    const allEnv = sandbox();
+    const allInstall = cli(allEnv, ["skills", "--all", "-a", "claude", "--json"]);
+    expect(allInstall.status).toBe(0);
+    expect(JSON.parse(allInstall.stdout).skills).toEqual([...ALL_SKILLS]);
+    const allList = cli(allEnv, ["skills", "list", "--all", "-a", "claude", "--json"]);
+    expect(allList.status).toBe(0);
+    expect(JSON.parse(allList.stdout).targets.every((t: { status: string }) => t.status === "installed")).toBe(true);
+    const allRemove = cli(allEnv, ["skills", "uninstall", "--all", "-a", "claude", "--json"]);
+    expect(allRemove.status).toBe(0);
+    expect(JSON.parse(allRemove.stdout).removed).toHaveLength(ALL_SKILLS.length);
+
+    const incEnv = sandbox();
+    const incInstall = cli(incEnv, ["skills", "install", "--include-hacking", "-a", "claude", "--json"]);
+    expect(incInstall.status).toBe(0);
+    expect(JSON.parse(incInstall.stdout).skills).toEqual([...ALL_SKILLS]);
+
+    const conflict = cli(sandbox(), ["skills", "install", "--all", "--skill", "postgresai", "--json"]);
+    expect(conflict.status).toBe(1);
+    expect(JSON.parse(conflict.stdout).error).toContain("not both");
+  });
   test("dry run, list and remove JSON lifecycle", () => {
     const env = sandbox();
     const dry = cli(env, ["skills", "--dry-run", "--json"]);
@@ -252,10 +452,12 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(fs.readdirSync(env.home)).toEqual([]);
     expect(cli(env, ["skills", "-p", "-a", "all", "--json"]).status).toBe(0);
     const list = cli(env, ["skills", "list", "-p", "-a", "all", "--json"]);
-    expect(JSON.parse(list.stdout).targets.every((t: { status: string }) => t.status === "installed")).toBe(true);
+    const listTargets = JSON.parse(list.stdout).targets as { skill: string; status: string }[];
+    expect(listTargets.filter((t) => DEFAULT_SKILLS.includes(t.skill)).every((t) => t.status === "installed")).toBe(true);
+    expect(listTargets.filter((t) => t.skill === "postgres-hacking").every((t) => t.status === "missing")).toBe(true);
     expect(JSON.parse(cli(env, ["skills", "--dry-run", "list", "-p", "-a", "all", "--json"]).stdout).dry_run).toBe(false);
     const remove = cli(env, ["skills", "--json", "remove", "-p", "-a", "all"]);
-    expect(remove.status).toBe(0); expect(JSON.parse(remove.stdout).removed).toHaveLength(3);
+    expect(remove.status).toBe(0); expect(JSON.parse(remove.stdout).removed).toHaveLength(3 * DEFAULT_SKILLS.length);
   });
   test("aliases and transparent updated output", () => {
     const env = sandbox();
@@ -271,22 +473,26 @@ describe("CLI integration signed out with network forbidden", () => {
     const env = sandbox();
     fs.mkdirSync(path.join(env.home, ".claude/skills"), { recursive: true });
     fs.symlinkSync("../../.agents/skills/postgresai", path.join(env.home, ".claude/skills/postgresai"));
-    const install = cli(env, ["skills", "--agent", "claude,universal", "--json"]);
+    const install = cli(env, ["skills", "postgresai", "--agent", "claude,universal", "--json"]);
     expect(install.status).toBe(1);
     expect(JSON.parse(install.stdout).installed).toHaveLength(1);
-    const listed = cli(env, ["skills", "ls", "--agent", "claude,universal", "--json"]);
+    const listed = cli(env, ["skills", "ls", "postgresai", "--agent", "claude,universal", "--json"]);
     expect(listed.status).toBe(0);
     expect(JSON.parse(listed.stdout).targets.map((t: {status: string}) => t.status)).toEqual(["linked", "installed"]);
     expect(JSON.parse(listed.stdout).skipped).toEqual([]);
-    const removed = cli(env, ["skills", "rm", "--agent", "claude,universal", "--json"]);
+    const removed = cli(env, ["skills", "rm", "postgresai", "--agent", "claude,universal", "--json"]);
     expect(removed.status).toBe(0);
     expect(JSON.parse(removed.stdout).removed).toHaveLength(1);
     expect(fs.lstatSync(path.join(env.home, ".claude/skills/postgresai")).isSymbolicLink()).toBe(true);
   });
-  test("text output supplies paths and next step", () => {
+  test("text output supplies paths, file counts, opt-in note, and next step", () => {
     const result = cli(sandbox(), ["skills", "--dry-run"]);
     expect(result.status).toBe(0); expect(result.stdout).toContain("would install:");
+    expect(result.stdout).toContain("files)");
     expect(result.stdout).not.toContain("Check my Postgres with PostgresAI");
+    const installed = cli(sandbox(), ["skills"]);
+    expect(installed.status).toBe(0);
+    expect(installed.stdout).toContain("Opt-in skills available: postgres-hacking");
   });
   test("repeated agents across levels, case folding and optional skill", () => {
     for (const args of [
@@ -319,7 +525,7 @@ describe("CLI integration signed out with network forbidden", () => {
   });
   test("existing shared skill migrates successfully without touching link", () => {
     const env = sandbox();
-    runSkills("install", { agent: "universal" }, env);
+    runSkills("install", { agent: "universal", skill: "postgresai" }, env);
     fs.mkdirSync(path.join(env.home, ".claude/skills"), { recursive: true });
     const link = path.join(env.home, ".claude/skills/postgresai");
     fs.symlinkSync("../../.agents/skills/postgresai", link);
@@ -327,7 +533,7 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).targets[0].status).toBe("linked");
     expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
-    expect(cli(env, ["skills", "-a", "claude", "--json"]).status).toBe(1);
+    expect(cli(env, ["skills", "postgresai", "-a", "claude", "--json"]).status).toBe(1);
   });
   test("invalid agent and cross-level scope conflict fail without writes", () => {
     const env = sandbox();
@@ -345,9 +551,9 @@ describe("polish filesystem cases", () => {
       const env = sandbox(); const dir = path.join(env.home, ".claude/skills/postgresai");
       fs.mkdirSync(dir, { recursive: true });
       if (unrelated) fs.writeFileSync(path.join(dir, "notes"), "keep");
-      runSkills("remove", { agent: "claude", dryRun: true }, env);
+      runSkills("remove", { agent: "claude", skill: "postgresai", dryRun: true }, env);
       expect(fs.existsSync(dir)).toBe(true);
-      const result = runSkills("remove", { agent: "claude" }, env);
+      const result = runSkills("remove", { agent: "claude", skill: "postgresai" }, env);
       expect(result.errors).toEqual([]); expect(result.removed).toEqual([]);
       expect(result.targets[0].status).toBe("missing");
       expect(fs.existsSync(dir)).toBe(unrelated);
@@ -355,32 +561,32 @@ describe("polish filesystem cases", () => {
   }
   test("linked destination failure propagates and scoped selection is enforced", () => {
     const env = sandbox();
-    const file = runSkills("install", { agent: "universal" }, env).installed[0];
+    const file = runSkills("install", { agent: "universal", skill: "postgresai" }, env).installed[0];
     fs.writeFileSync(file, "user edits");
     const link = path.join(env.home, ".claude/skills/postgresai");
     fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(path.dirname(file), link);
-    const result = runSkills("remove", { agent: "claude,universal" }, env);
+    const result = runSkills("remove", { agent: "claude,universal", skill: "postgresai" }, env);
     expect(result.errors).toHaveLength(2);
     expect(fs.readFileSync(file, "utf8")).toBe("user edits");
-    expect(runSkills("install", { agent: "claude" }, env).errors).toHaveLength(1);
+    expect(runSkills("install", { agent: "claude", skill: "postgresai" }, env).errors).toHaveLength(1);
   });
   test("file links to selected targets work; escaped targets and symlinked bases do not", () => {
     const env = sandbox();
-    const shared = runSkills("install", { agent: "universal" }, env).installed[0];
+    const shared = runSkills("install", { agent: "universal", skill: "postgresai" }, env).installed[0];
     const file = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
     fs.mkdirSync(path.dirname(file), { recursive: true }); fs.symlinkSync(shared, file);
-    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toEqual([]);
-    expect(runSkills("list", { agent: "claude,universal" }, env).targets[0].status).toBe("linked");
+    expect(runSkills("install", { agent: "claude,universal", skill: "postgresai" }, env).errors).toEqual([]);
+    expect(runSkills("list", { agent: "claude,universal", skill: "postgresai" }, env).targets[0].status).toBe("linked");
     fs.unlinkSync(file); fs.symlinkSync(env.cwd, file);
-    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toHaveLength(1);
+    expect(runSkills("install", { agent: "claude,universal", skill: "postgresai" }, env).errors).toHaveLength(1);
     fs.unlinkSync(file); fs.rmdirSync(path.dirname(file)); fs.rmdirSync(path.dirname(path.dirname(file)));
     fs.rmdirSync(path.join(env.home, ".claude"));
     fs.symlinkSync(path.join(env.home, ".agents"), path.join(env.home, ".claude"));
-    expect(runSkills("install", { agent: "claude,universal" }, env).errors).toHaveLength(1);
+    expect(runSkills("install", { agent: "claude,universal", skill: "postgresai" }, env).errors).toHaveLength(1);
     const outside = path.join(path.dirname(env.home), "outside");
     fs.unlinkSync(path.join(env.home, ".claude")); fs.mkdirSync(path.join(outside, "skills"), { recursive: true });
     fs.symlinkSync(outside, path.join(env.home, ".claude")); fs.symlinkSync(path.dirname(shared), path.join(outside, "skills/postgresai"));
-    const escaped = runSkills("install", { agent: "claude,universal" }, env);
+    const escaped = runSkills("install", { agent: "claude,universal", skill: "postgresai" }, env);
     expect(escaped.errors).toHaveLength(1); expect(escaped.targets[0].status).toBe("symlink");
   });
   test("case insensitive AGY and default detection", () => {

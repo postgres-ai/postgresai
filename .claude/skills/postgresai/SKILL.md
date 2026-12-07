@@ -1,10 +1,12 @@
 ---
 name: postgresai
 description: >-
-  Diagnose a PostgreSQL database with PostgresAI: deploy PostgresAI monitoring,
-  and report the database's problems, worst first, with exact fixes. Use when
-  the user asks to check, diagnose or monitor their Postgres database with
-  PostgresAI (postgres.ai), or asks why their Postgres is slow or unhealthy.
+  Set up and run the PostgresAI platform (postgres.ai): deploy PostgresAI
+  monitoring, and collect and report checkups and issues. Use when the user asks
+  to onboard, monitor, or check a database with PostgresAI or pgai. For
+  standalone PostgreSQL SQL, DDL, migration, schema, query-tuning, or ad-hoc
+  troubleshooting questions without PostgresAI monitoring, use the matching
+  postgres-* skill instead.
 license: Apache-2.0
 ---
 
@@ -13,6 +15,17 @@ license: Apache-2.0
 You deploy PostgresAI monitoring for the user's database with the PostgresAI
 CLI, report what it finds and how to fix it, and tell the user when the detailed
 reports and recommendations will be ready.
+
+**Scope boundary:** Use this skill only when the user asks to set up, deploy,
+or use PostgresAI (`postgres.ai` or `pgai`): monitoring onboarding, checkup
+reports, and prioritized issues. If the user asks a standalone
+PostgreSQL question without asking for PostgresAI monitoring, hand off to the
+matching `postgres-*` skill instead: `postgres-migrations` (live DDL and
+upgrades), `postgres-query-tuning` (slow queries, `EXPLAIN`, indexes),
+`postgres-schema-design` (new tables, keys, types, RLS), `postgres-operations`
+(ad-hoc diagnostics, vacuum, bloat, replication, pooling), `postgres-testing`
+(plan and lock verification), or `postgres-hacking` (PostgreSQL core C patches,
+opt-in via `npx pgai skills --include-hacking`).
 
 If your agent names sessions or goals, name this one "Set up PostgresAI for my
 database".
@@ -89,10 +102,13 @@ would show, and stop.
 
 ## Rules
 
-- **No research of your own.** Your job is to deploy monitoring and relay what
+- **No research of your own (during PostgresAI monitoring setup).** When running
+  this PostgresAI monitoring workflow, your job is to deploy monitoring and relay what
   PostgresAI produces: PostgresAI's reports and the issues it opens. Do not examine the database yourself: no `psql` or SQL, no
   `pgai checkup`, no `pgai mon sql`, and no analysis beyond what PostgresAI
   reported. Applying a fix the user approved is not research (see Read-only).
+  For standalone PostgreSQL debugging when the user is not setting up PostgresAI
+  monitoring, use the `postgres-*` skills instead.
 - **Read-only.** Never change the database yourself (DDL, settings, VACUUM,
   REINDEX, killing sessions, dropping indexes) without the user's explicit OK
   for that change.

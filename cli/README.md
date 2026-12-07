@@ -7,12 +7,13 @@ checkups, and an MCP server for humans and AI agents.
 
 ## Agent skills
 
-Run `npx pgai skills` to install the bundled PostgresAI skill offline, without login.
+Run `npx pgai skills` to install the bundled PostgresAI skills offline, without login.
+Default install includes 6 skills: `postgresai` plus the 5 core PostgreSQL 17–19 engineering skills (`postgres-migrations`, `postgres-query-tuning`, `postgres-schema-design`, `postgres-operations`, `postgres-testing`). Pass `--include-hacking` or `--all` to also install `postgres-hacking` (PostgreSQL core C development), or `--skill <names>` (comma-separated) for specific skills.
 Global installation is the default; installed agents are auto-detected (fallback: Claude + universal).
 Use `--project` for the current directory or `--agent claude,agy,codex,cursor,opencode,universal` (`all` selects all).
 OpenCode uses `~/.config/opencode/skills` globally and `.agents/skills` in projects; custom config paths are not resolved. Auto-detection skips symlinked OpenCode config directories.
-Repeat `-a` to select more agents; names are case-insensitive. An optional skill name (e.g. `skills install postgresai`) selects a bundled skill.
-Shared project paths are written once. `skills list` shows installation status; `skills remove` removes the skill.
+Repeat `-a` to select more agents; names are case-insensitive. An optional positional skill name (e.g. `skills install postgresai`) or `--skill name1,name2` selects bundled skills.
+Shared project paths are written once. `skills list` shows installation status; `skills remove` removes managed skill files (including `references/*.md`).
 Use `--dry-run --json` to inspect exact paths without writing. Links to another selected managed target inside the same scope are reported as `linked` and left untouched (including on remove). Other symlinked targets are refused;
 healthy targets continue, with a nonzero exit if any install/removal target fails. `list` shows symlinks without failing.
 Install reports `updated` when replacing an older or modified skill; remove preserves modified skills and unrelated files.
@@ -31,7 +32,7 @@ and the [agent documentation index](https://postgres.ai/llms.txt).
 The skill guides monitoring setup and diagnosis using wait events, Active Session
 History (ASH), daily checkups, and prioritized Issues with recommendations.
 
-Install the bundled skill with `npx pgai skills` (see [Agent skills](#agent-skills)).
+Install the bundled skills with `npx pgai skills` (see [Agent skills](#agent-skills)).
 
 ### MCP setup
 

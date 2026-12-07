@@ -53,7 +53,7 @@ Monitoring v4 combines collection, Parquet storage, and SQL querying in one Rust
 | **Footprint** | 10 containers (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; supporting services in Compose |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
 | **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`npx pgai mon sql`) |
-| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
+| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skills** (`npx pgai skills`: 5 core PG 17–19 skills + monitoring, +1 opt-in), **17-tool MCP server**, and SQL over metrics |
 
 ## Architecture
 
@@ -79,7 +79,7 @@ Choose the CLI release channel required by your environment. Check `npm view pga
 npx pgai skills
 ```
 
-Requires Node.js 18+ for `npx pgai skills`. Your agent loads [`.claude/skills/postgresai/SKILL.md`](.claude/skills/postgresai/SKILL.md) and guides authentication, read-only database setup (`postgres_ai_mon`), Cloud or self-hosted deployment, and root-cause analysis.
+Requires Node.js 18+ for `npx pgai skills`. By default it installs the 5 free standalone PostgreSQL 17–19 engineering skills (`postgres-migrations`, `postgres-query-tuning`, `postgres-schema-design`, `postgres-operations`, `postgres-testing`) plus the [`postgresai`](.claude/skills/postgresai/SKILL.md) platform skill (which guides authentication, read-only `postgres_ai_mon` setup, Cloud or self-hosted deployment, and root-cause analysis). Pass `--include-hacking` or `--all` to also install `postgres-hacking` for PostgreSQL C core development.
 
 Prefer starting in the browser? Open [PostgresAI Console](https://console.postgres.ai/addorg) and choose **Set up with your AI agent**.
 
@@ -183,7 +183,7 @@ The ASH example sums per-series averages over recorded samples. Missing wait-eve
 | [`mon/`](mon/) | `pgai-mon` Rust binary: Postgres collector (`mon/metrics.yml`), Parquet/S3 store, DuckDB SQL engine, and v4 Grafana dashboards |
 | [`cli/`](cli/) | `pgai` / `postgresai` CLI and 17-tool stdio MCP server ([CLI reference](cli/README.md)) |
 | [`reporter/`](reporter/) | Continuous Database Health insight generator reading from `pgai-mon` |
-| [`.claude/skills/postgresai/`](.claude/skills/postgresai/SKILL.md) | Official AI agent skill for setup and Postgres diagnostics |
+| [`.claude/skills/`](.claude/skills/) | 6 free PostgreSQL 17–19 engineering skills (`postgres-*`) + official [`postgresai`](.claude/skills/postgresai/SKILL.md) platform skill |
 | [`docs/COLOR_SCHEME.md`](docs/COLOR_SCHEME.md) | Wait-event visualization color standard |
 
 <details>
