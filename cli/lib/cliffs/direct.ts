@@ -62,7 +62,7 @@ function parseSettingMs(setting: string | undefined, unit: string | undefined): 
 function detectPlatform(connectionString: string, roles: string[]): CloudPlatform {
   const lower = connectionString.toLowerCase();
   if (lower.includes(".rds.amazonaws.com") || roles.includes("rdsadmin")) {
-    if (lower.includes("cluster-") || lower.includes(".cluster-ro-")) return "aws_aurora";
+    if (lower.includes(".cluster-") || lower.includes(".cluster-ro-")) return "aws_aurora";
     return "aws_rds";
   }
   if (lower.includes("supabase.co") || lower.includes("supabase.com") || roles.includes("supabase_admin")) {
@@ -75,13 +75,48 @@ function detectPlatform(connectionString: string, roles: string[]): CloudPlatfor
   return "self_hosted";
 }
 
-async function safeQuery(client: Client, sql: string): Promise<Record<string, unknown>[] | null> {
+const clientTxQueues = new WeakMap<Client, Promise<void>>();
+
+// Serialize transaction blocks per pg.Client so concurrent Promise.all callers
+// never interleave BEGIN / SET LOCAL / COMMIT on the same connection.
+async function withClientTxLock<T>(client: Client, fn: () => Promise<T>): Promise<T> {
+  const prev = clientTxQueues.get(client) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  clientTxQueues.set(client, prev.then(() => next));
+  await prev;
   try {
-    const res = await client.query(sql);
-    return (res.rows as Record<string, unknown>[]) ?? [];
-  } catch {
-    return null;
+    return await fn();
+  } finally {
+    release();
   }
+}
+
+// Execute each query inside a transaction-scoped read-only block with SET LOCAL
+// so session state never leaks across transaction-mode poolers (PgBouncer / Supabase / PgCat).
+async function safeQuery(
+  client: Client,
+  sql: string,
+  opts: { lockTimeout?: boolean } = { lockTimeout: true },
+): Promise<Record<string, unknown>[] | null> {
+  return withClientTxLock(client, async () => {
+    try {
+      await client.query("begin read only");
+      await client.query(
+        opts.lockTimeout
+          ? "set local search_path = pg_catalog; set local lock_timeout = '500ms'"
+          : "set local search_path = pg_catalog",
+      );
+      const res = await client.query(sql);
+      await client.query("commit");
+      return (res.rows as Record<string, unknown>[]) ?? [];
+    } catch {
+      await client.query("rollback").catch(() => {});
+      return null;
+    }
+  });
 }
 
 async function runEmbeddedMetric(
@@ -113,11 +148,11 @@ export async function collectDirectCliffsReport(
 
   await client.connect();
   try {
-    // Defense-in-depth: pin search_path and enforce read-only before reading pg_settings
-    await client.query("set search_path = pg_catalog; set default_transaction_read_only = on");
+    // Each query runs in its own BEGIN READ ONLY + SET LOCAL transaction (pooler-safe).
     const verRows = (await safeQuery(
       client,
       "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
+      { lockTimeout: false },
     )) ?? [];
     const pgVersion = String(verRows[0]?.server_version ?? "16.0");
     const pgMajor = parsePgMajor(verRows[0]?.server_version_num as number | string | undefined ?? pgVersion);
@@ -127,11 +162,12 @@ export async function collectDirectCliffsReport(
     const roleRows = (await safeQuery(
       client,
       "select rolname from pg_roles where rolname in ('rdsadmin', 'cloudsqladmin', 'supabase_admin', 'azure_pg_admin')",
+      { lockTimeout: false },
     )) ?? [];
     const roles = roleRows.map((r) => String(r.rolname));
     const platform = opts.platform ?? detectPlatform(opts.connectionString, roles);
 
-    // Read server settings BEFORE applying session lock_timeout so C11 sees the real server lock_timeout
+    // Read server settings without SET LOCAL lock_timeout so C11 sees the real server lock_timeout
     const settingRows = (await safeQuery(
       client,
       `select name, setting, unit from pg_settings where name in (
@@ -143,9 +179,8 @@ export async function collectDirectCliffsReport(
         'lock_timeout', 'deadlock_timeout', 'max_slot_wal_keep_size',
         'autovacuum_max_workers'
       )`,
+      { lockTimeout: false },
     )) ?? [];
-    // Bound relation lock waits for all subsequent catalog/size queries
-    await client.query("set lock_timeout = '500ms'");
     const settingMap = new Map<string, { setting: string; unit?: string }>();
     for (const r of settingRows) {
       settingMap.set(String(r.name), {
@@ -159,7 +194,7 @@ export async function collectDirectCliffsReport(
     const getSetMs = (name: string) =>
       parseSettingMs(settingMap.get(name)?.setting, settingMap.get(name)?.unit);
 
-    // Run embedded metrics in parallel (all read-only, fast)
+    // Run embedded metrics (serialized per-client inside BEGIN READ ONLY transactions)
     const [
       dbSizeRows,
       wrapRows,
@@ -184,7 +219,7 @@ export async function collectDirectCliffsReport(
       relSizeRows,
       topOffendersRows,
     ] = await Promise.all([
-      safeQuery(client, "select sum(pg_database_size(oid))::float8 as total_bytes from pg_database"),
+      safeQuery(client, "select sum(pg_database_size(oid))::float8 as total_bytes from pg_database where has_database_privilege(oid, 'CONNECT')"),
       runEmbeddedMetric(client, "pg_database_wraparound", pgMajor),
       runEmbeddedMetric(client, "multixact_size", pgMajor),
       runEmbeddedMetric(client, "pg_int4_headroom", pgMajor),
@@ -205,7 +240,7 @@ export async function collectDirectCliffsReport(
       safeQuery(
         client,
         `select
-          count(*)::int as total_conn,
+          count(*) filter (where backend_type = 'client backend')::int as total_conn,
           count(*) filter (where state = 'active')::int as active_conn,
           count(*) filter (where state = 'idle in transaction')::int as idle_in_tx,
           coalesce(max(extract(epoch from (now() - xact_start))) filter (where xact_start is not null and backend_type = 'client backend'), 0)::float8 as longest_tx_s,
