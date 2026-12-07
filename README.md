@@ -52,7 +52,7 @@ Monitoring v4 combines collection, Parquet storage, and SQL querying in one Rust
 |---|---|---|
 | **Footprint** | 10 containers (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; supporting services in Compose |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
-| **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`pgai mon sql`) |
+| **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`npx pgai mon sql`) |
 | **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
 
 ## Architecture
@@ -62,7 +62,7 @@ flowchart LR
   PG["PostgreSQL 14+<br/>Supabase · AWS RDS · ClickHouse · Self-Hosted"] -->|read-only least-privilege| MON["pgai-mon<br/>(single Rust binary)"]
   MON -->|Parquet| STORE["Local volume or S3"]
   STORE --> DUCK["Embedded DuckDB<br/>Read-only SQL engine"]
-  DUCK --> AGENT["AI Agents<br/>Skill · MCP · pgai mon sql"]
+  DUCK --> AGENT["AI Agents<br/>Skill · MCP · npx pgai mon sql"]
   DUCK --> CONSOLE["PostgresAI Console<br/>Database Health & Issues"]
   DUCK --> GRAF["Grafana (optional)<br/>ASH & Four Golden Signals"]
 ```
@@ -71,7 +71,7 @@ flowchart LR
 
 ### Installation versions
 
-The unversioned `npx pgai` commands, global MCP installation, agent-guided deployment, and `postgresai@latest` upgrade below require a Monitoring v4 release on npm's `latest` tag. Check `npm view pgai dist-tags` and `npm view postgresai dist-tags` before installing. For v4 release-candidate testing, substitute `npx pgai@rc` for `npx pgai` and install MCP with `npm install -g postgresai@rc`. For the upgrade path, also replace `postgresai@latest` with `postgresai@rc`. Installing the agent skill does not select a CLI channel: its deployment commands use `postgresai@latest`, so explicitly instruct the agent to use the v4 RC when testing a release candidate.
+Choose the CLI release channel required by your environment. Check `npm view pgai dist-tags` before installing; for release-candidate testing use `npx pgai@rc`. MCP registration launches unversioned `npx -y pgai mcp start`; to pin its runtime version or channel, edit the client's command arguments after registration. Installing an agent skill does not select a CLI release channel.
 
 ### 1. With your AI coding agent (fastest)
 
@@ -97,18 +97,20 @@ npx pgai auth login
 npx pgai mon deploy postgresql://admin@host:5432/dbname
 ```
 
-### 3. MCP server (Claude Code, Cursor, Codex)
+### 3. MCP server (Claude Code, Antigravity, Codex, Cursor, OpenCode)
 
-Install globally so your MCP client points to a stable binary rather than a temporary `npx` cache:
+No global npm installation is required. Each client launches `npx -y pgai mcp start`, not a resolved executable inside npm's temporary cache. Node.js 18+ and `npx` must be available in the client's PATH.
 
-```bash
-npm install -g postgresai
-postgresai auth login
-postgresai mcp install claude-code   # or: postgresai mcp install cursor
-# Codex: codex mcp add postgresai -- postgresai mcp start
-```
+- Claude Code: `npx pgai mcp install claude-code` (alias: `claude`)
+- Antigravity: `npx pgai mcp install antigravity` (alias: `agy`)
+- Codex: `npx pgai mcp install codex`
+- Cursor: `npx pgai mcp install cursor`
+- OpenCode: `npx pgai mcp install opencode`
 
-Manual stdio clients use `postgresai mcp start`. Both `postgresai` and the shorter `pgai` command alias are included.
+Run `npx pgai mcp install` for the interactive menu. Claude Code and Codex must have their own CLI installed; registration uses `claude mcp add -s user postgresai -- npx -y pgai mcp start` and `codex mcp add postgresai -- npx -y pgai mcp start` respectively.
+Antigravity writes `~/.gemini/config/mcp_config.json`, Cursor writes `~/.cursor/mcp.json`, and OpenCode writes `~/.config/opencode/opencode.json`. Existing unrelated keys and servers are preserved; malformed configs and symlinked config files or ancestors beneath the resolved home directory are refused without overwriting them. Restart your client after installation.
+
+Manual stdio configuration: command `npx`, arguments `["-y", "pgai", "mcp", "start"]`.
 
 ## Query monitoring in plain SQL
 
@@ -187,10 +189,9 @@ The ASH example sums per-series averages over recorded samples. Missing wait-eve
 <details>
 <summary><strong>Upgrading from Monitoring v3 (pgwatch + VictoriaMetrics) &amp; self-hosted configuration</strong></summary>
 
-- **Upgrading from v3 starts metric history fresh.** `postgresai mon update` switches an existing v3 compose stack to `pgai-mon`, keeps a backup of your old compose file, and leaves old volumes untouched so you can roll back if needed. Legacy v3 maintenance lives on [`GEN3_STABLE`](https://gitlab.com/postgres-ai/postgresai/-/tree/GEN3_STABLE).
+- **Upgrading from v3 starts metric history fresh.** `npx pgai mon update` switches an existing v3 compose stack to `pgai-mon`, keeps a backup of your old compose file, and leaves old volumes untouched so you can roll back if needed. Legacy v3 maintenance lives on [`GEN3_STABLE`](https://gitlab.com/postgres-ai/postgresai/-/tree/GEN3_STABLE).
   ```bash
-  npm install -g postgresai@latest
-  postgresai mon update
+  npx pgai@latest mon update
   ```
 - **Key `.env` knobs for self-hosted installs:** `PGAI_MON_STORE=s3://bucket/prefix` (S3 Parquet storage), `GRAFANA_PORT` / `PGAI_MON_PORT` (default bound to `127.0.0.1:3000` and `127.0.0.1:8765`), `GRAFANA_BIND_HOST=0.0.0.0:` (expose behind TLS), `PGAI_MON_TOKEN` (bearer token for the local API), `GRAFANA_SCALE=0` (headless mode, also set by `mon local-install --no-grafana`). See [`.env.example`](.env.example).
 - **Kubernetes:** The archived Helm chart targets v3, not `pgai-mon`; it is retained in [`old/postgres_ai_helm`](old/postgres_ai_helm) for reference.

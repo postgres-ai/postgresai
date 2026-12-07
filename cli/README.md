@@ -35,23 +35,22 @@ Install the bundled skill with `npx pgai skills` (see [Agent skills](#agent-skil
 
 ### MCP setup
 
-Install the CLI globally. The MCP client then runs a fixed executable, not a file
-in npm’s temporary npx cache:
+No global npm installation is required. Each client launches `npx -y pgai mcp start`, not a resolved executable inside npm's temporary cache. Node.js 18+ and `npx` must be available in the client's PATH.
 
-```bash
-npm install -g postgresai
-```
+- Claude Code: `npx pgai mcp install claude-code` (alias: `claude`)
+- Antigravity: `npx pgai mcp install antigravity` (alias: `agy`)
+- Codex: `npx pgai mcp install codex`
+- Cursor: `npx pgai mcp install cursor`
+- OpenCode: `npx pgai mcp install opencode`
 
-Then add the MCP server to your AI coding tool:
+Run `npx pgai mcp install` for the interactive menu. Claude Code and Codex must have their own CLI installed; registration uses `claude mcp add -s user postgresai -- npx -y pgai mcp start` and `codex mcp add postgresai -- npx -y pgai mcp start` respectively.
+Antigravity writes `~/.gemini/config/mcp_config.json`, Cursor writes `~/.cursor/mcp.json`, and OpenCode writes `~/.config/opencode/opencode.json`. Existing unrelated keys and servers are preserved; malformed configs and symlinked config files or ancestors beneath the resolved home directory are refused without overwriting them. Restart your client after installation.
 
-- Claude Code: `postgresai mcp install claude-code`
-- Cursor: `postgresai mcp install cursor`
-- Codex: `codex mcp add postgresai -- postgresai mcp start`
-- Other clients: add a stdio server with the command `postgresai mcp start`
+Manual stdio configuration: command `npx`, arguments `["-y", "pgai", "mcp", "start"]`.
 
-Use `npx postgresai auth login` to sign in. For organization-scoped tools, supply
+Use `npx pgai auth login` to sign in. For organization-scoped tools, supply
 `org_id` when using a global token; a per-organization token supplies its own
-organization. Discover organizations with `npx postgresai orgs`.
+organization. Discover organizations with `npx pgai orgs`.
 
 See the [getting-started guide](https://postgres.ai/docs/monitoring/getting-started)
 and [PostgresAI monitoring](https://postgres.ai/products/monitoring).
@@ -61,7 +60,7 @@ and [PostgresAI monitoring](https://postgres.ai/products/monitoring).
 ### From npm
 
 ```bash
-npm install -g postgresai
+npx pgai --help
 ```
 
 For reproducible installs, pin the package version approved for your environment.
@@ -80,21 +79,7 @@ brew install postgresai
 
 ## Usage
 
-The `postgresai` package provides two command aliases:
-```bash
-postgresai --help   # Canonical, discoverable
-pgai --help         # Short and convenient
-```
-
-You can also run it without installing via `npx`:
-
-```bash
-npx postgresai --help
-```
-
-### Optional shorthand: `pgai`
-
-If you want `npx pgai ...` as a shorthand for `npx postgresai ...`, install the separate `pgai` wrapper package:
+Run the CLI without a global installation:
 
 ```bash
 npx pgai --help
@@ -109,10 +94,10 @@ See the [prepare-db guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main
 
 ## Quick start
 
-### One command: `pgai mon deploy`
+### One command: `npx pgai mon deploy`
 
 ```bash
-pgai mon deploy 'postgresql://postgres:<password>@<host>:5432/postgres'
+npx pgai mon deploy 'postgresql://postgres:<password>@<host>:5432/postgres'
 ```
 
 It signs you in if needed, creates the `postgres_ai_mon` role (with an admin URL; otherwise it
@@ -122,13 +107,13 @@ with your PostgresAI account (`https://<box>/login/generic_oauth?redirectTo=%2F`
 re-run is checked, and a rejected one is `action_required`. For ClickHouse Managed Postgres add `--clickhouse-key <key-id>:<key-secret>`
 (a Basic Service API Reader key) for CPU, memory and disk. `--self-hosted` runs the stack on this
 machine instead. When stdout is not a terminal the result is JSON with `status`, `health_url`,
-`dashboard_url` and `next`. Then: `pgai mon instances list`, `pgai mon instances watch <id-or-name>`, `pgai mon instances delete <id-or-name>`,
-and `pgai mon instances set <id-or-name> --vcpus <n>` to add or change the database server's vCPUs later (an org admin; AAS starts within a minute).
+`dashboard_url` and `next`. Then: `npx pgai mon instances list`, `npx pgai mon instances watch <id-or-name>`, `npx pgai mon instances delete <id-or-name>`,
+and `npx pgai mon instances set <id-or-name> --vcpus <n>` to add or change the database server's vCPUs later (an org admin; AAS starts within a minute).
 
 To use a direct PostgreSQL connection, explicitly select `--provider generic`:
 
 ```bash
-pgai mon deploy "$DATABASE_URL" --provider generic --org <alias> --json --no-wait
+npx pgai mon deploy "$DATABASE_URL" --provider generic --org <alias> --json --no-wait
 ```
 
 This is the existing `--provider self-managed` path under a clearer name; both spellings work,
@@ -141,7 +126,7 @@ box connects from its own static IP. When PostgresAI can't reach the database th
 allowlist refuses (a timeout, a refused connection, no `pg_hba.conf` entry), deploy reserves the
 box's IP before the box exists and stops at it: at a terminal it shows the IP and waits (Enter
 continues, `s` stops); elsewhere it exits 3 with `"step":"allow_ip"` and `ip`, `cidr`, `host`,
-`port`, `reserved_until`. Allow the IP on the database, then run `pgai mon deploy <url> --yes
+`port`, `reserved_until`. Allow the IP on the database, then run `npx pgai mon deploy <url> --yes
 --ip-allowed` to create the box with it. `--ip-first` asks for the IP first even when PostgresAI
 can reach the database. A re-run never reserves a second IP; the IP is held 7 days and stays the
 box's for its life. If the box still can't connect, it waits for up to 90 minutes, then is removed
@@ -154,7 +139,7 @@ before the box exists; where it is not, it prints the SQL to run as the master u
 database, and the box checks it over PrivateLink:
 
 ```bash
-pgai mon deploy 'postgresql://postgres:<password>@<instance>.<id>.<region>.rds.amazonaws.com:5432/app'
+npx pgai mon deploy 'postgresql://postgres:<password>@<instance>.<id>.<region>.rds.amazonaws.com:5432/app'
 ```
 
 It reads the instance with the aws CLI when it can (read-only: `sts get-caller-identity`, `rds describe-db-instances`,
@@ -173,9 +158,9 @@ when AWS is not read here). When the URL's user can't create the role, the SQL c
 read-only role the stack creates. `--privatelink` / `--no-privatelink` decide public or private instead. Aurora and RDS
 Proxy endpoints are not supported over PrivateLink. A publicly accessible RDS is monitored directly.
 
-Supabase hostnames go to the Supabase consent flow (`pgai mon deploy` for Supabase).
+Supabase hostnames go to the Supabase consent flow (`npx pgai mon deploy` for Supabase).
 
-A Supabase project needs no URL at all: `pgai mon deploy --provider supabase` connects the Supabase organization
+A Supabase project needs no URL at all: `npx pgai mon deploy --provider supabase` connects the Supabase organization
 if needed and lists its projects. At a terminal you pick one; agents and scripts pass
 `--supabase-project <name or project ID>`. Without either, with `--yes`, or not at a terminal, it stops (exit 3) with the list
 in the JSON result (`projects`, each with `selectable` and `reason`). The vCPUs come from the project's compute size.
@@ -184,7 +169,7 @@ in the JSON result (`projects`, each with `selectable` and `reason`). The vCPUs 
 payment checks. A private endpoint needs a network path, or monitoring hosted in that network
 (`--self-hosted`).
 
-`pgai mon deploy` and `pgai dblab deploy` share their options and results: the database URL as the
+`npx pgai mon deploy` and `npx pgai dblab deploy` share their options and results: the database URL as the
 argument (or `--db-url`), `--name` (default: from the database), `--cloud` and `--location` (where the box
 runs; see the table), `--wait <minutes>` / `--no-wait`, `--yes` (never prompt), `--json`, the
 `status` words and exit codes below, and `instances list | watch | delete`, which take an id or a name
@@ -197,11 +182,11 @@ argument or a bad option; an unknown option is named without its value), a warni
 with `Warning:`, also after a `[F001] ` prefix), the `--debug` request log (`debug`), and with
 `--self-hosted` each line of `mon local-install`
 (`"source":"mon local-install"`; `info` from its stdout, `error` from its stderr; the logins it
-prints at its end are masked: `pgai mon show-grafana-credentials` shows them).
+prints at its end are masked: `npx pgai mon show-grafana-credentials` shows them).
 
-`pgai init` is the same for a person at a terminal: it signs in, asks for the database URL (and,
-for ClickHouse, the API key; neither is shown as typed), then runs `pgai mon deploy`. Without a
-terminal, or with `--json`, it only points to `pgai mon deploy`.
+`npx pgai init` is the same for a person at a terminal: it signs in, asks for the database URL (and,
+for ClickHouse, the API key; neither is shown as typed), then runs `npx pgai mon deploy`. Without a
+terminal, or with `--json`, it only points to `npx pgai mon deploy`.
 
 | Option | |
 |---|---|
@@ -240,7 +225,7 @@ and asks you to re-run with `--yes` to accept it.
 
 The monitoring role (`postgres_ai_mon`, or `--monitoring-user`) is one role for the whole server, so
 `mon deploy` never changes the password of an existing one. If the role exists and you do not have its password (a deployment after
-`pgai mon instances delete`, say), `pgai mon deploy <admin-url> --reset-password` sets a new one
+`npx pgai mon instances delete`, say), `npx pgai mon deploy <admin-url> --reset-password` sets a new one
 (`PGAI_MON_PASSWORD`, else generated). It is refused while another database on the same server (the same host name, in this
 organization) is monitored with the role, while a box's server is not known (it was created before
 the platform kept it, under a name that does not say it), with `--self-hosted`, and for a database
@@ -296,25 +281,25 @@ timeout, the role stays: a monitoring box may be starting with it.)
 An admin URL without a database connects to `PGDATABASE`, or else to the database named like the
 user; the name of the connected database (`<host>[:<port>]/<database>`) uses that database.
 
-`pgai mon deploy`, `pgai mon instances watch` and `pgai mon instances list` use the same words, and so
-do `pgai dblab deploy` and `pgai dblab instances`:
+`npx pgai mon deploy`, `npx pgai mon instances watch` and `npx pgai mon instances list` use the same words, and so
+do `npx pgai dblab deploy` and `npx pgai dblab instances`:
 
 | `status` | Meaning | Exit code |
 |---|---|---|
 | `ready` | monitoring works; `health_url` (when the project is found) and `dashboard_url` are set | 0 |
-| `in_progress` | the monitoring box is being set up (`pgai mon deploy --no-wait`; also when the `--wait` of `pgai mon instances watch` or `pgai dblab deploy` ran out); follow it with the `next` command (`pgai mon instances watch <id>`; for DBLab, `pgai dblab instances watch <id>`) | 0 |
-| `deleting` | a delete is in progress, also the result of `pgai mon instances delete` | 0 |
+| `in_progress` | the monitoring box is being set up (`npx pgai mon deploy --no-wait`; also when the `--wait` of `npx pgai mon instances watch` or `npx pgai dblab deploy` ran out); follow it with the `next` command (`npx pgai mon instances watch <id>`; for DBLab, `npx pgai dblab instances watch <id>`) | 0 |
+| `deleting` | a delete is in progress, also the result of `npx pgai mon instances delete` | 0 |
 | `deleted` | it is gone | 0 |
 | `inactive` | deactivated (billing) | 1 |
-| `action_required` | do what `next` says, then re-run; also when the `--wait` of `pgai mon deploy` ran out with the box still starting (`next`: "Still in progress ... resume with pgai mon instances watch <id>") | 3 |
+| `action_required` | do what `next` says, then re-run; also when the `--wait` of `npx pgai mon deploy` ran out with the box still starting (`next`: "Still in progress ... resume with npx pgai mon instances watch <id>") | 3 |
 | `failed` | `next` has the reason | 1 |
 
-When PostgresAI is slow to answer the box request for a database URL, `pgai mon deploy` says it is still
+When PostgresAI is slow to answer the box request for a database URL, `npx pgai mon deploy` says it is still
 creating the monitoring box and looks for the box for up to 5 minutes (30 seconds from the MCP tool)
 before `--wait` starts, also with `--no-wait`; then it follows the box as usual. If no box appears, it
-stops with `action_required` and says to check `pgai mon instances list` before running deploy again.
+stops with `action_required` and says to check `npx pgai mon instances list` before running deploy again.
 
-`pgai init` exits with 130 when cancelled at a prompt (Ctrl-C, Ctrl-D).
+`npx pgai init` exits with 130 when cancelled at a prompt (Ctrl-C, Ctrl-D).
 
 `--self-hosted` starts `mon local-install` with the monitoring URL, the API key and the ClickHouse
 key in its environment (`PGAI_DB_URL`, `PGAI_API_KEY`, `CLICKHOUSE_*`), not in its arguments.
@@ -335,7 +320,7 @@ of mode 0600 inside the root shell instead.
 
 Authenticate via browser to obtain API key:
 ```bash
-postgresai auth
+npx pgai auth
 ```
 
 This will:
@@ -366,12 +351,12 @@ switch. The trade-off is that it cannot guess which organization a command
 means, so it makes you say:
 
 ```bash
-pgai issues list --org acme          # by alias
-pgai reports list --org-id 5225      # by numeric id — same on every org-scoped command
-PGAI_ORG=acme pgai checkup ...       # for scripts and agents
+npx pgai issues list --org acme          # by alias
+npx pgai reports list --org-id 5225      # by numeric id — same on every org-scoped command
+PGAI_ORG=acme npx pgai checkup ...       # for scripts and agents
 
-pgai orgs                            # which organizations can this token reach?
-pgai orgs create --name "My team" --alias my-team --json  # global user token required
+npx pgai orgs                            # which organizations can this token reach?
+npx pgai orgs create --name "My team" --alias my-team --json  # global user token required
 ```
 
 `--org` always means an alias and `--org-id` always means a numeric id.
@@ -386,47 +371,47 @@ unaffected and need no flag.
 The MCP server follows the same rule — under a global token, `org_id` becomes a
 required tool argument instead of falling back to a stored default.
 
-### DBLab in PostgresAI cloud: `pgai dblab deploy`
+### DBLab in PostgresAI cloud: `npx pgai dblab deploy`
 
 ```bash
-PGPASSWORD=<password> pgai dblab deploy 'postgresql://<user>@<host>:5432/<db>'
+PGPASSWORD=<password> npx pgai dblab deploy 'postgresql://<user>@<host>:5432/<db>'
 ```
 
-The same options as `pgai mon deploy` (`--db-url`, `--name`, `--location`, `--wait`, `--no-wait`, `--yes`, `--json`),
+The same options as `npx pgai mon deploy` (`--db-url`, `--name`, `--location`, `--wait`, `--no-wait`, `--yes`, `--json`),
 plus `--size S|M|L` (default `S`), `--disk <GiB>` (default 50), `--cloud hetzner|aws|gcp` and
 `--provider generic|rds|supabase` (default: detected; `self-managed` remains an alias of `generic`). `--name` defaults to
 the database's name; `--wait` to 120 minutes.
 It shows the estimated monthly cost before asking; with no payment method it stops with the billing page (exit 3).
-`pgai dblab instances list | watch (status) | delete` take an id or a name.
+`npx pgai dblab instances list | watch (status) | delete` take an id or a name.
 
 The server gets no SSH keys of yours: clones are reached through an SSH tunnel as `dblab-tunnel`, a user that can only
 forward to the clone ports. Allow your key after the deploy (organization admins; it applies within a minute):
 
 ```bash
-pgai dblab access add <id or name> --public-key-file ~/.ssh/id_ed25519.pub   # or --ssh-key <org key name or id>
-pgai dblab access list <id or name>      # the allowed keys, and the tunnel command
-pgai dblab access remove <id or name> --ssh-key <org key name or id>
+npx pgai dblab access add <id or name> --public-key-file ~/.ssh/id_ed25519.pub   # or --ssh-key <org key name or id>
+npx pgai dblab access list <id or name>      # the allowed keys, and the tunnel command
+npx pgai dblab access remove <id or name> --ssh-key <org key name or id>
 ssh -N -L 6000:127.0.0.1:6000 dblab-tunnel@<server ip>   # then: psql "host=127.0.0.1 port=6000 ..."
 ```
 
-`--ssh-key` on `pgai dblab deploy` puts organization keys on the server itself, only in an environment that allows
+`--ssh-key` on `npx pgai dblab deploy` puts organization keys on the server itself, only in an environment that allows
 that.
 
 ### Start monitoring
 
 Start monitoring with demo database:
 ```bash
-postgresai mon local-install --demo
+npx pgai mon local-install --demo
 ```
 
 Start monitoring with your own database:
 ```bash
-postgresai mon local-install --db-url postgresql://user:pass@host:5432/db
+npx pgai mon local-install --db-url postgresql://user:pass@host:5432/db
 ```
 
 Complete automated setup with API key and database:
 ```bash
-postgresai mon local-install --api-key your_key --db-url postgresql://user:pass@host:5432/db -y
+npx pgai mon local-install --api-key your_key --db-url postgresql://user:pass@host:5432/db -y
 ```
 
 This will:
@@ -443,19 +428,19 @@ This will:
 #### Service lifecycle
 ```bash
 # Complete setup with various options
-postgresai mon local-install                                  # Interactive setup for production
-postgresai mon local-install --demo                           # Demo mode with sample database
-postgresai mon local-install --api-key <key>                  # Setup with API key
-postgresai mon local-install --db-url <url>                   # Setup with database URL
-postgresai mon local-install --api-key <key> --db-url <url>   # Complete automated setup
-postgresai mon local-install -y                               # Auto-accept all defaults
+npx pgai mon local-install                                  # Interactive setup for production
+npx pgai mon local-install --demo                           # Demo mode with sample database
+npx pgai mon local-install --api-key <key>                  # Setup with API key
+npx pgai mon local-install --db-url <url>                   # Setup with database URL
+npx pgai mon local-install --api-key <key> --db-url <url>   # Complete automated setup
+npx pgai mon local-install -y                               # Auto-accept all defaults
 
 # Service management
-postgresai mon start                  # Start monitoring services
-postgresai mon stop                   # Stop monitoring services
-postgresai mon restart [service]      # Restart all services, or re-create one (applies new settings)
-postgresai mon status                 # Show monitoring services status
-postgresai mon health [--wait <sec>]  # Check monitoring services health
+npx pgai mon start                  # Start monitoring services
+npx pgai mon stop                   # Stop monitoring services
+npx pgai mon restart [service]      # Restart all services, or re-create one (applies new settings)
+npx pgai mon status                 # Show monitoring services status
+npx pgai mon health [--wait <sec>]  # Check monitoring services health
 ```
 
 ##### local-install options
@@ -467,7 +452,7 @@ postgresai mon health [--wait <sec>]  # Check monitoring services health
 
 When `--instance-id <uuid>` (or `PGAI_INSTANCE_ID`) is set, `local-install` forwards the id to the platform, which **adopts** the already-provisioned monitoring instance instead of self-registering a duplicate under an auto-created `postgres-ai-monitoring` project. The CLI then persists the adopted instance's real project to `.pgwatch-config`, so checkup reports upload alongside the rest of that instance's health data. Adoption is awaited (with one automatic retry); if it fails, the CLI warns and reports fall back to the default project until you re-run `local-install`. Without the flag, the legacy self-registration path is byte-for-byte unchanged.
 
-`local-install` writes `.env` in the monitoring directory. It preserves existing `REPLICATOR_PASSWORD`, `PGAI_MON_TOKEN` (the bearer token pgai-mon requires) and `PGAI_MON_READ_TOKEN` (the read-only token Grafana, the reporter and instance-jobs send) or generates new random ones when missing, and drops the old stack's `VM_AUTH_*` and `VM_*_AUTH_KEY` keys, which nothing reads any more (`mon update` leaves them in place). The replication password is used by the demo PostgreSQL standby replication user. If you run `docker compose` directly or maintain `.env` yourself, run `postgresai mon update-config` once to add `PGAI_MON_TOKEN`.
+`local-install` writes `.env` in the monitoring directory. It preserves existing `REPLICATOR_PASSWORD`, `PGAI_MON_TOKEN` (the bearer token pgai-mon requires) and `PGAI_MON_READ_TOKEN` (the read-only token Grafana, the reporter and instance-jobs send) or generates new random ones when missing, and drops the old stack's `VM_AUTH_*` and `VM_*_AUTH_KEY` keys, which nothing reads any more (`mon update` leaves them in place). The replication password is used by the demo PostgreSQL standby replication user. If you run `docker compose` directly or maintain `.env` yourself, run `npx pgai mon update-config` once to add `PGAI_MON_TOKEN`.
 
 ##### Project name and ports
 
@@ -519,16 +504,18 @@ the previous stack keeps its `VM_RETENTION_PERIOD` and `QUERYID_RETENTION_HOURS`
 
 #### Monitoring target databases (`mon targets` subgroup)
 ```bash
-postgresai mon targets list                       # List databases to monitor
-postgresai mon targets add <conn-string> <name> [--cluster <name>] # Default cluster: default
+npx pgai mon targets list                       # List databases to monitor
+npx pgai mon targets add <conn-string> <name> [--cluster <name>] # Default cluster: default
 # Same, URL kept out of argv and out of the sudo log (read from stdin, not exported),
 # unless sudoers enables I/O logging (log_input), which records stdin:
-printf '%s\n' "$URL" | sudo sh -c 'IFS= read -r PGAI_DB_URL; export PGAI_DB_URL; exec postgresai mon targets add <name>'
+printf '%s\n' "$URL" | sudo -H sh -c 'IFS= read -r PGAI_DB_URL; export PGAI_DB_URL; exec npx -y pgai mon targets add <name>'
 # With log_input, read it from a file of mode 0600 inside the root shell:
-sudo sh -c 'IFS= read -r PGAI_DB_URL < /path/to/db-url; export PGAI_DB_URL; exec postgresai mon targets add <name>'
-postgresai mon targets remove <name>              # Remove monitoring target
-postgresai mon targets test <name>                # Test target connectivity
+sudo -H sh -c 'IFS= read -r PGAI_DB_URL < /path/to/db-url; export PGAI_DB_URL; exec npx -y pgai mon targets add <name>'
+npx pgai mon targets remove <name>              # Remove monitoring target
+npx pgai mon targets test <name>                # Test target connectivity
 ```
+
+The sudo examples require Node.js and `npx` in root's PATH. `sudo -H` keeps npm's cache in root's home, separate from your user cache; `-y` avoids an npm install prompt on redirected stdin. Pin `pgai@<approved-version>` when the root invocation must use a specific release.
 
 The first report after startup ends its window at run time; later reports end at the previous full hour.
 Failed attempts keep the current-time window until a report succeeds.
@@ -555,13 +542,13 @@ For ClickHouse Cloud host metrics, see the [setup and credential storage guide](
 
 #### Configuration and maintenance
 ```bash
-postgresai mon config                         # Show monitoring configuration
-postgresai mon update-config                  # Apply configuration changes
-postgresai mon update                         # Update monitoring stack
-postgresai mon reset [service]                # Remove all data, or re-create one service (its named volumes are kept)
-postgresai mon clean                          # Remove this install's containers and data
-postgresai mon check                          # System readiness check
-postgresai mon shell <service>                # Open shell to monitoring service
+npx pgai mon config                         # Show monitoring configuration
+npx pgai mon update-config                  # Apply configuration changes
+npx pgai mon update                         # Update monitoring stack
+npx pgai mon reset [service]                # Remove all data, or re-create one service (its named volumes are kept)
+npx pgai mon clean                          # Remove this install's containers and data
+npx pgai mon check                          # System readiness check
+npx pgai mon shell <service>                # Open shell to monitoring service
 ```
 
 `mon clean` removes this project's containers, volumes and unused networks. Use
@@ -580,20 +567,20 @@ queues the query as a job, the instance picks it up on its next poll, runs it
 against its own store, and posts the answer back.
 
 ```bash
-pgai mon sql "select metric, count(*) from series group by 1 order by 2 desc limit 10" \
+npx pgai mon sql "select metric, count(*) from series group by 1 order by 2 desc limit 10" \
   --instance <instance-uuid>
 
 # by project id, alias or name instead of the instance id; one metric's last hour
-pgai mon sql "select ts, labels['dbname'] as dbname, value
+npx pgai mon sql "select ts, labels['dbname'] as dbname, value
   from pgai_samples('pgwatch_db_size_size_b', [], epoch_ms(now() - interval 1 hour), epoch_ms(now()))
   order by ts desc limit 20" --project my-db
 
 # on the box itself, --instance is read from .pgwatch-config
-pgai mon sql "select 1"
+npx pgai mon sql "select 1"
 
 # on the box itself, straight to pgai-mon (127.0.0.1:8765 or PGAI_MON_PORT, token from .env):
 # no API key, no platform, no instance-jobs needed
-pgai mon sql --local "select metric, count(*) from series group by 1 order by 2 desc limit 10"
+npx pgai mon sql --local "select metric, count(*) from series group by 1 order by 2 desc limit 10"
 ```
 
 The views (`series`, `query_texts`, ...) are defined in
@@ -655,12 +642,12 @@ With `--local` a refused query is printed as `Query refused (HTTP 403)` with the
 
 Query monitoring metrics with the `prom_*` SQL functions.
 See the [PromQL-to-SQL reference](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/promql-to-sql.md) for conventions and examples.
-`pgai promql` was removed with VictoriaMetrics; use `pgai mon sql` instead.
+`npx pgai promql` was removed with VictoriaMetrics; use `npx pgai mon sql` instead.
 
 ### MCP server (`mcp` group)
 
 ```bash
-postgresai mcp start                 # Start MCP stdio server exposing tools
+npx pgai mcp start                 # Start MCP stdio server exposing tools
 ```
 
 Cursor configuration example (Settings → MCP):
@@ -668,9 +655,9 @@ Cursor configuration example (Settings → MCP):
 ```json
 {
   "mcpServers": {
-    "PostgresAI": {
-      "command": "postgresai",
-      "args": ["mcp", "start"],
+    "postgresai": {
+      "command": "npx",
+      "args": ["-y", "pgai", "mcp", "start"],
       "env": {
         "PGAI_API_BASE_URL": "https://postgres.ai/api/general/"
       }
@@ -682,11 +669,11 @@ Cursor configuration example (Settings → MCP):
 Every org-scoped tool takes an `org_id` argument. Under a per-organization
 token it is optional (the token supplies the org); under a **global token it is
 required** — the server will not assume an organization. Call `orgs_list` (or
-run `pgai orgs`) to discover the available ids.
+run `npx pgai orgs`) to discover the available ids.
 
 Tools exposed:
-- `mon_sql`: query the Monitoring v4 telemetry store with one read-only DuckDB SQL statement (args: `{ query, project?, instance_id?, org_id?, limit?, timeout_seconds? }`). Pass exactly one `project` (ID, alias, or name) or `instance_id`; the MCP server does not infer a monitoring box from its working directory. Returns lossless JSON (`columns`, `rows`, `truncated`, and optional row count/timing). `limit` caps returned rows and sets `truncated`; use SQL `LIMIT` or aggregation to reduce remote work within the 1 MB result budget. The default wait matches `pgai mon sql` poll pacing, with an 11-minute fallback (explicit `timeout_seconds`: 1–1800); configure the MCP client's request timeout accordingly. A client timeout does not cancel an already queued query; retrying queues another read-only job. An `unknown_kind` error points to a v3 VictoriaMetrics box that needs upgrading to v4.
-- `list_issues`: returns the same JSON as `postgresai issues list` (args: `{ org_id, status?, hidden_only?, limit?, offset?, debug? }`; 50 issues by default, at most 500), plus a second text block with the total and how to get the next page (`Showing 1–50 of 120 open issues. Use offset=50 for the next page, or limit=120 for all.`). Unlike the CLI, omitting `status` returns open and closed issues; pass `status: "open"` to match the CLI default.
+- `mon_sql`: query the Monitoring v4 telemetry store with one read-only DuckDB SQL statement (args: `{ query, project?, instance_id?, org_id?, limit?, timeout_seconds? }`). Pass exactly one `project` (ID, alias, or name) or `instance_id`; the MCP server does not infer a monitoring box from its working directory. Returns lossless JSON (`columns`, `rows`, `truncated`, and optional row count/timing). `limit` caps returned rows and sets `truncated`; use SQL `LIMIT` or aggregation to reduce remote work within the 1 MB result budget. The default wait matches `npx pgai mon sql` poll pacing, with an 11-minute fallback (explicit `timeout_seconds`: 1–1800); configure the MCP client's request timeout accordingly. A client timeout does not cancel an already queued query; retrying queues another read-only job. An `unknown_kind` error points to a v3 VictoriaMetrics box that needs upgrading to v4.
+- `list_issues`: returns the same JSON as `npx pgai issues list` (args: `{ org_id, status?, hidden_only?, limit?, offset?, debug? }`; 50 issues by default, at most 500), plus a second text block with the total and how to get the next page (`Showing 1–50 of 120 open issues. Use offset=50 for the next page, or limit=120 for all.`). Unlike the CLI, omitting `status` returns open and closed issues; pass `status: "open"` to match the CLI default.
 - `view_issue`: view a single issue with its comments (args: `{ issue_id, org_id, debug? }`).
 - `create_issue`: create a new issue (args: `{ title, description?, org_id, project_id?, labels?, attachments?, is_hidden?, debug? }`).
 - `update_issue`: update title/description/status/labels/is_hidden (args: `{ issue_id, org_id, title?, description?, status?, labels?, attachments?, is_hidden?, notify?, debug? }`). `notify: true` with `is_hidden: false` asks for the new-issue email and Slack post (see `--notify` below); a second text item says whether they were requested.
@@ -694,7 +681,7 @@ Tools exposed:
 - `update_issue_comment`: update an existing comment (args: `{ comment_id, org_id, content?, attachments?, debug? }`).
 - `upload_file`: upload a local file and return the storage URL plus a ready-to-paste markdown link (args: `{ path, org_id, debug? }`).
 - `download_file`: download a file from storage (args: `{ url, org_id, output_path?, debug? }`).
-- `deploy_monitoring`: `pgai mon deploy` as a tool (args: `{ database_url, org_id, provider?, clickhouse_key?, yes?, coupon?, monitoring_user?, debug? }`). Returns the same JSON (`status`: `ready`, `in_progress`, `deleting`, `deleted`, `inactive`, `action_required` or `failed`; `health_url`; `dashboard_url`; `next`). For a billed box, the tool first returns the price with `action_required`; an explicit call with `yes: true` accepts it. `coupon` supplies a promotion code. It does not wait for the monitoring box: call it again to see the status. Supabase needs no password (PostgresAI prepares the database through the Supabase Management API): the first time, the result is `action_required` with a consent link in `next`; the user opens and approves it, then the tool is called again. Elsewhere `database_url` must carry its password, and only the query parameters `sslmode`, `channel_binding`, `application_name` (and `password`); `PGAI_MON_PASSWORD`, `PGPASSWORD` and `CLICKHOUSE_KEY_ID` + `CLICKHOUSE_KEY_SECRET` of the server process are not used, a TLS failure is not retried in plaintext, and `--self-hosted` is CLI-only. For another database on a server PostgresAI already monitors for the organization, an admin `database_url` with `sslmode=require` (or `verify-*`) is enough: PostgresAI fills in the password of `postgres_ai_mon` it keeps.
+- `deploy_monitoring`: `npx pgai mon deploy` as a tool (args: `{ database_url, org_id, provider?, clickhouse_key?, yes?, coupon?, monitoring_user?, debug? }`). Returns the same JSON (`status`: `ready`, `in_progress`, `deleting`, `deleted`, `inactive`, `action_required` or `failed`; `health_url`; `dashboard_url`; `next`). For a billed box, the tool first returns the price with `action_required`; an explicit call with `yes: true` accepts it. `coupon` supplies a promotion code. It does not wait for the monitoring box: call it again to see the status. Supabase needs no password (PostgresAI prepares the database through the Supabase Management API): the first time, the result is `action_required` with a consent link in `next`; the user opens and approves it, then the tool is called again. Elsewhere `database_url` must carry its password, and only the query parameters `sslmode`, `channel_binding`, `application_name` (and `password`); `PGAI_MON_PASSWORD`, `PGPASSWORD` and `CLICKHOUSE_KEY_ID` + `CLICKHOUSE_KEY_SECRET` of the server process are not used, a TLS failure is not retried in plaintext, and `--self-hosted` is CLI-only. For another database on a server PostgresAI already monitors for the organization, an admin `database_url` with `sslmode=require` (or `verify-*`) is enough: PostgresAI fills in the password of `postgres_ai_mon` it keeps.
 
 #### `attachments` parameter (issue/comment tools)
 
@@ -739,20 +726,20 @@ sensitive.
 ### Issues management (`issues` group)
 
 ```bash
-postgresai issues list                                       # List OPEN issues (shows: id, title, status, created_at; is_hidden only when set)
-postgresai issues list --status closed                       # Only closed issues (--status all for both)
-postgresai issues list --hidden-only                         # Only hidden issues (PostgresAI staff)
-postgresai issues list --offset 50                           # Next page (50 per page by default, --limit up to 500)
-postgresai issues view <issueId>                             # View issue details and comments
-postgresai issues create --org-id <id> <title>               # Create a new issue
-postgresai issues create --org-id <id> <title> --hidden      # Create a hidden issue (PostgresAI staff)
-postgresai issues update <issueId> [--title ... --status ...]# Update an existing issue
-postgresai issues update <issueId> --hidden|--no-hidden      # Hide / unhide an issue (PostgresAI staff)
-postgresai issues update <issueId> --no-hidden --notify      # Unhide and send the new-issue email + Slack post (first time only)
-postgresai issues post-comment <issueId> <content>           # Post a comment to an issue
-postgresai issues update-comment <commentId> <content>       # Update an existing comment
-postgresai issues files upload <path>                        # Upload a file, print URL + markdown
-postgresai issues files download <url> [-o <path>]           # Download a file
+npx pgai issues list                                       # List OPEN issues (shows: id, title, status, created_at; is_hidden only when set)
+npx pgai issues list --status closed                       # Only closed issues (--status all for both)
+npx pgai issues list --hidden-only                         # Only hidden issues (PostgresAI staff)
+npx pgai issues list --offset 50                           # Next page (50 per page by default, --limit up to 500)
+npx pgai issues view <issueId>                             # View issue details and comments
+npx pgai issues create --org-id <id> <title>               # Create a new issue
+npx pgai issues create --org-id <id> <title> --hidden      # Create a hidden issue (PostgresAI staff)
+npx pgai issues update <issueId> [--title ... --status ...]# Update an existing issue
+npx pgai issues update <issueId> --hidden|--no-hidden      # Hide / unhide an issue (PostgresAI staff)
+npx pgai issues update <issueId> --no-hidden --notify      # Unhide and send the new-issue email + Slack post (first time only)
+npx pgai issues post-comment <issueId> <content>           # Post a comment to an issue
+npx pgai issues update-comment <commentId> <content>       # Update an existing comment
+npx pgai issues files upload <path>                        # Upload a file, print URL + markdown
+npx pgai issues files download <url> [-o <path>]           # Download a file
 # Common options:
 #   --parent <uuid>  Parent comment ID (for replies on post-comment)
 #   --debug          Enable debug output
@@ -803,15 +790,15 @@ order; each link goes on its own line.
 
 ```bash
 # Attach a screenshot to a new comment
-postgresai issues post-comment <issueId> "Saw this in prod" --attach screenshot.png
+npx pgai issues post-comment <issueId> "Saw this in prod" --attach screenshot.png
 
 # Attach multiple files to a new issue
-postgresai issues create --org-id 4 --title "Slow query" \
+npx pgai issues create --org-id 4 --title "Slow query" \
   --description "Plan attached" --attach plan.txt --attach flame.svg
 
 # Attach a file to an existing issue without changing the description.
 # The current description is fetched and the link is appended to it.
-postgresai issues update <issueId> --attach trace.log
+npx pgai issues update <issueId> --attach trace.log
 ```
 
 #### Output format for issues commands
@@ -821,40 +808,40 @@ By default, issues commands print human-friendly YAML when writing to a terminal
 - Use `--json` to force JSON output:
 
 ```bash
-postgresai issues list --json | jq '.[] | {id, title}'
+npx pgai issues list --json | jq '.[] | {id, title}'
 ```
 
 - Rely on auto-detection: when stdout is not a TTY (e.g., piped or redirected), output is JSON automatically:
 
 ```bash
-postgresai issues view <issueId> > issue.json
+npx pgai issues view <issueId> > issue.json
 ```
 
 #### Grafana management
 ```bash
-postgresai mon generate-grafana-password      # New Grafana password; a running Grafana gets it at once
-postgresai mon show-grafana-credentials       # Show Grafana credentials
+npx pgai mon generate-grafana-password      # New Grafana password; a running Grafana gets it at once
+npx pgai mon show-grafana-credentials       # Show Grafana credentials
 ```
 
 ### Authentication and API key management
 ```bash
-postgresai auth                    # Authenticate via browser (OAuth)
-postgresai auth --set-key <key>    # Store API key directly
-postgresai show-key                # Show stored key (masked)
-postgresai remove-key              # Remove stored key
+npx pgai auth                    # Authenticate via browser (OAuth)
+npx pgai auth --set-key <key>    # Store API key directly
+npx pgai show-key                # Show stored key (masked)
+npx pgai remove-key              # Remove stored key
 ```
 
 ### Create an organization
 
 ```bash
-pgai auth login                                   # choose "All my organizations (global token)"
-pgai orgs create --name "My team" --alias my-team --json
+npx pgai auth login                                   # choose "All my organizations (global token)"
+npx pgai orgs create --name "My team" --alias my-team --json
 ```
 
 - Choose the name explicitly. An agent should ask the user to approve its proposed name first.
 - At login, choose "All my organizations (global token)". A token for one organization cannot create organizations.
 - This works before you belong to any organization. The consent page then offers only the global token.
-- Alternatively, create a global token at https://console.postgres.ai/profile/global-tokens, then run `pgai auth --set-key <token>` or set `PGAI_API_KEY`.
+- Alternatively, create a global token at https://console.postgres.ai/profile/global-tokens, then run `npx pgai auth --set-key <token>` or set `PGAI_API_KEY`.
 - Organization and instance tokens cannot create organizations. The CLI refuses them before sending anything.
 - The alias is normalized like the Console does it: lowercase, and spaces and reserved characters become `-`. Omit `--alias` to derive it from the name. It must be ASCII because `--org` sends it as a header.
 - You become the owner and an Admin member. No organization selection is sent, and your saved configuration does not change. Use the returned alias with `--org` afterwards.
@@ -863,12 +850,12 @@ pgai orgs create --name "My team" --alias my-team --json
 ### Check for a payment method on file
 
 ```bash
-pgai billing status --org my-team          # Payment method on file for my-team.
-pgai billing status --org my-team --json   # {"org", "has_payment_method", "billing_url"}
+npx pgai billing status --org my-team          # Payment method on file for my-team.
+npx pgai billing status --org my-team --json   # {"org", "has_payment_method", "billing_url"}
 ```
 
 - Exit 0: a payment method is on file. Exit 3: none; add one at `billing_url`. Exit 1: an error, or it could not be checked just now.
-- It is the check `pgai mon deploy` and `pgai dblab deploy` make before they create anything. Any member of the organization can run it.
+- It is the check `npx pgai mon deploy` and `npx pgai dblab deploy` make before they create anything. Any member of the organization can run it.
 - Read-only and safe to repeat, so a script or an agent can wait for the card while you add it. It checks no promo code: a coupon is checked only by the deploy.
 
 ## Configuration
@@ -914,8 +901,8 @@ precedence win.
 
 ### Per-command options
 
-Placed **after** the subcommand (`pgai projects --org acme`), not before it —
-they are registered on each org-scoped command, so `pgai --org acme projects`
+Placed **after** the subcommand (`npx pgai projects --org acme`), not before it —
+they are registered on each org-scoped command, so `npx pgai --org acme projects`
 is an error.
 
 - `--org <alias>` - organization alias; overrides `PGAI_ORG`
@@ -932,7 +919,7 @@ For production (uses default URLs):
 
 ```bash
 # Production auth - uses console.postgres.ai by default
-postgresai auth --debug
+npx pgai auth --debug
 ```
 
 For staging/development environments:
@@ -941,20 +928,20 @@ For staging/development environments:
 # Linux/macOS (bash/zsh)
 export PGAI_API_BASE_URL=https://v2.postgres.ai/api/general/
 export PGAI_UI_BASE_URL=https://console-dev.postgres.ai
-postgresai auth --debug
+npx pgai auth --debug
 ```
 
 ```powershell
 # Windows PowerShell
 $env:PGAI_API_BASE_URL = "https://v2.postgres.ai/api/general/"
 $env:PGAI_UI_BASE_URL = "https://console-dev.postgres.ai"
-postgresai auth --debug
+npx pgai auth --debug
 ```
 
 Via CLI options (overrides env):
 
 ```bash
-postgresai auth --debug \
+npx pgai auth --debug \
   --api-base-url https://v2.postgres.ai/api/general/ \
   --ui-base-url https://console-dev.postgres.ai
 ```
@@ -1034,7 +1021,7 @@ Coverage configuration is in `bunfig.toml`. Reports are generated in `coverage/`
 
 ## Feedback
 
-Have an idea or found a rough edge? Run `pgai feedback` (or `pgai feedback --open`) or share it directly at https://gitlab.com/postgres-ai/postgresai/-/work_items/300. Set `PGAI_NO_FEEDBACK_TIP=1` to silence the occasional in-CLI reminder.
+Have an idea or found a rough edge? Run `npx pgai feedback` (or `npx pgai feedback --open`) or share it directly at https://gitlab.com/postgres-ai/postgresai/-/work_items/300. Set `PGAI_NO_FEEDBACK_TIP=1` to silence the occasional in-CLI reminder.
 
 ## Learn more
 
