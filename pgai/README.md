@@ -26,23 +26,22 @@ npx pgai skills
 
 ### MCP setup
 
-Install the CLI globally. The MCP client then runs a fixed executable, not a file
-in npm’s temporary npx cache:
+No global npm installation is required. Each client launches `npx -y pgai mcp start`, not a resolved executable inside npm's temporary cache. Node.js 18+ and `npx` must be available in the client's PATH.
 
-```bash
-npm install -g postgresai
-```
+- Claude Code: `npx pgai mcp install claude-code` (alias: `claude`)
+- Antigravity: `npx pgai mcp install antigravity` (alias: `agy`)
+- Codex: `npx pgai mcp install codex`
+- Cursor: `npx pgai mcp install cursor`
+- OpenCode: `npx pgai mcp install opencode`
 
-Then add the MCP server to your AI coding tool:
+Run `npx pgai mcp install` for the interactive menu. Claude Code and Codex must have their own CLI installed; registration uses `claude mcp add -s user postgresai -- npx -y pgai mcp start` and `codex mcp add postgresai -- npx -y pgai mcp start` respectively.
+Antigravity writes `~/.gemini/config/mcp_config.json`, Cursor writes `~/.cursor/mcp.json`, and OpenCode writes `~/.config/opencode/opencode.json`. Existing unrelated keys and servers are preserved; malformed configs and symlinked config files or ancestors beneath the resolved home directory are refused without overwriting them. Restart your client after installation.
 
-- Claude Code: `postgresai mcp install claude-code`
-- Cursor: `postgresai mcp install cursor`
-- Codex: `codex mcp add postgresai -- postgresai mcp start`
-- Other clients: add a stdio server with the command `postgresai mcp start`
+Manual stdio configuration: command `npx`, arguments `["-y", "pgai", "mcp", "start"]`.
 
-Use `npx postgresai auth login` to sign in. For organization-scoped tools, supply
+Use `npx pgai auth login` to sign in. For organization-scoped tools, supply
 `org_id` when using a global token; a per-organization token supplies its own
-organization. Discover organizations with `npx postgresai orgs`.
+organization. Discover organizations with `npx pgai orgs`.
 
 See the [getting-started guide](https://postgres.ai/docs/monitoring/getting-started)
 and [PostgresAI monitoring](https://postgres.ai/products/monitoring).
@@ -53,15 +52,6 @@ Requires Node.js 18 or higher. Run without a global installation:
 
 ```bash
 npx pgai --help
-```
-
-This is equivalent to `npx postgresai --help`. For MCP installation, use the
-global setup above. For a global installation, install the canonical
-package, which provides both the `postgresai` and `pgai` command aliases:
-
-```bash
-npm install -g postgresai
-pgai --help
 ```
 
 For reproducible installs, pin the package version approved for your environment.
