@@ -7,6 +7,8 @@ import { addInstanceToFile, buildInstance, loadInstances } from "../lib/instance
 
 const hostname = "retry.pg.clickhouse.cloud";
 const conn = `postgresql://monitor:password@${hostname}:5432/postgres`;
+// The default verifyTls below accepts the certificate, so a new target is saved with verify-full.
+const savedConn = `${conn}?sslmode=verify-full`;
 const orgId = "ca04a310-730d-4ce0-93dd-39f2cd2d5e6f";
 const serviceId = "0c330583-6396-86d0-82cd-ed0f23b0d38c";
 let dir: string, server: ReturnType<typeof Bun.serve>, requests: string[];
@@ -47,7 +49,9 @@ async function run(env: NodeJS.ProcessEnv, connection = conn, verifyTls: ((url: 
 }
 
 function expectConfigured() {
-  expect(loadInstances(`${dir}/instances.yml`).map(({ name, conn_str }) => ({ name, conn_str }))).toEqual([{ name: "retry", conn_str: conn }]);
+  const saved = loadInstances(`${dir}/instances.yml`);
+  expect(saved.map(({ name }) => name)).toEqual(["retry"]);
+  expect(saved[0].conn_str === savedConn).toBe(true);
   expect(existsSync(`${dir}/host-metrics/clickhouse-retry.yml`)).toBe(true);
   expect(readFileSync(`${dir}/host-metrics/clickhouse-retry.secret`, "utf8")).toBe("good-secret");
 }
@@ -93,7 +97,7 @@ test("targets add rejects a conflicting connection before calling host metrics",
   expect(result.code).toBe(1);
   expect(result.stderr).toBe("Monitoring target 'retry' already exists");
   expect(requests).toEqual([]);
-  expect(loadInstances(`${dir}/instances.yml`)[0].conn_str).toBe(conn);
+  expect(loadInstances(`${dir}/instances.yml`)[0].conn_str === savedConn).toBe(true);
   expect(existsSync(`${dir}/host-metrics`)).toBe(false);
 });
 

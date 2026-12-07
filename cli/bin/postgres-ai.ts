@@ -91,6 +91,9 @@ import {
   buildInstance,
   splitChannelBinding,
   collectorConnection,
+  newTargetUrl,
+  testConnectionUrl,
+  withVerifyFull,
   extractSslmode,
   addInstanceToFile,
   removeInstanceFromFile,
@@ -5827,7 +5830,8 @@ mon
         // Same path as `mon targets add`, so ClickHouse host metrics are set up too;
         // the stack is started below, so nothing is applied here.
         const connStr = opts.dbUrl;
-        if (!(await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false }))) {
+        const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false });
+        if (!saved) {
           console.error("✗ The monitoring target was not saved");
           process.exitCode = 1;
           return;
@@ -5839,9 +5843,10 @@ mon
         {
           let testClient: InstanceType<typeof Client> | null = null;
           try {
-            warnIfLaxSslmode(connStr);
-            warnIfTransactionPoolerPort(connStr);
-            testClient = new Client(buildClientConfig(connStr, { connectionTimeoutMillis: 10000 }));
+            const testUrl = testConnectionUrl(connStr, saved);
+            warnIfLaxSslmode(testUrl);
+            warnIfTransactionPoolerPort(testUrl);
+            testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
             await testClient.connect();
             const result = await testClient.query("select version();");
             console.log("✓ Connection successful");
@@ -5871,7 +5876,8 @@ mon
           const connStr = await question("Enter connection string (or press Enter to skip): ");
 
           if (connStr.trim()) {
-            if (!(await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false }))) {
+            const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false });
+            if (!saved) {
               console.error("✗ The monitoring target was not saved");
               process.exitCode = 1;
               return;
@@ -5883,9 +5889,10 @@ mon
             {
               let testClient: InstanceType<typeof Client> | null = null;
               try {
-                warnIfLaxSslmode(connStr);
-                warnIfTransactionPoolerPort(connStr);
-                testClient = new Client(buildClientConfig(connStr, { connectionTimeoutMillis: 10000 }));
+                const testUrl = testConnectionUrl(connStr, saved);
+                warnIfLaxSslmode(testUrl);
+                warnIfTransactionPoolerPort(testUrl);
+                testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
                 await testClient.connect();
                 const result = await testClient.query("select version();");
                 console.log("✓ Connection successful");
@@ -7037,11 +7044,14 @@ const looksLikeConnStr = (value: string): boolean => /^postgres(ql)?:\/\//i.test
 // other string may be a mistyped connection string, and would print its password.
 const isPlainTargetName = (value: string): boolean => /^[A-Za-z0-9._=-]+$/.test(value) && !/(password|pwd)\s*=/i.test(value);
 
-/** Returns whether the Postgres target is saved in `file` (host metrics may still have failed). */
+/**
+ * Returns the connection string saved in `file`, or false if the Postgres target is not saved (host metrics may still have failed).
+ * `verifyTls` replaces both TLS checks: the full login check for channel_binding=require, and the handshake-only probe of a new URL without TLS parameters.
+ */
 export async function addTarget(
   file: string, projectDir: string, connStr: string | undefined, name: string | undefined,
   env: NodeJS.ProcessEnv, { apply = true, verifyTls, cluster }: { apply?: boolean; verifyTls?: (url: string) => Promise<void>; cluster?: string } = {},
-): Promise<boolean> {
+): Promise<string | false> {
   if (!connStr) {
     console.error("Connection string required: postgresql://user:pass@host:port/db");
     process.exitCode = 1;
@@ -7081,6 +7091,15 @@ export async function addTarget(
     if (existing && cluster !== undefined && existing.custom_tags?.cluster !== cluster) {
       throw new Error("Target already exists with a different cluster; edit custom_tags.cluster in instances.yml");
     }
+    // A retry with the URL a new target was saved from keeps that target.
+    const verified = withVerifyFull(connStr);
+    if (existing && verified !== undefined && existing.conn_str === verified) {
+      connStr = verified;
+    } else if (!existing) {
+      const target = await newTargetUrl(connStr, verifyTls);
+      connStr = target.url;
+      if (target.warning) console.error(`Warning: ${target.warning}`);
+    }
     const instance = existing?.conn_str === connStr ? existing : buildInstance(instanceName, connStr);
     if (cluster !== undefined) instance.custom_tags = { ...instance.custom_tags, cluster };
     if (existing && existing.conn_str === connStr) {
@@ -7100,11 +7119,11 @@ export async function addTarget(
     if (!(await setUpHostMetrics(projectDir, instance, connStr, env))) {
       process.exitCode = 1;
       console.error("The Postgres target was added; host metrics were not. Fix the error above and re-run this command.");
-      return true;
+      return connStr;
     }
 
     if (apply) await applyMonitoringTargetsConfig(projectDir, true);
-    return true;
+    return connStr;
   } catch (err) {
     // Surface InstancesParseError as-is so we don't silently overwrite a
     // corrupted file (which could discard several targets, including the

@@ -39,7 +39,7 @@ exit 0
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 function run(args: string[], extra: Record<string, string> = {}) {
-  const result = Bun.spawnSync([process.execPath, cli, "mon", "targets", ...args], { cwd: dir, env: { ...env, ...extra }, timeout: 20000 });
+  const result = Bun.spawnSync([process.execPath, "--preload", resolve(import.meta.dir, "cli-offline-preload.ts"), cli, "mon", "targets", ...args], { cwd: dir, env: { ...env, ...extra }, timeout: 20000 });
   return { exitCode: result.exitCode, out: result.stdout.toString() + result.stderr.toString() };
 }
 const relayOff = "Host metrics: the relay runs in instance-jobs, which is not enabled. Enable it with 'postgresai mon local-install --instance-jobs'.";

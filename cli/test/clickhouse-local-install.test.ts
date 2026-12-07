@@ -85,13 +85,15 @@ test("local-install stops when the target is not saved", () => {
   expect(result.stdout).not.toContain("Step 3");
 });
 
-test("interactive local-install stops when the target is not saved", async () => {
-  // Answer each prompt only once it is shown: piped stdin at EOF closes the prompt reader.
-  const proc = Bun.spawn([process.execPath, cli, "mon", "local-install"], { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+/** `mon local-install` without -y: answers each prompt once it is shown (piped stdin at EOF closes the prompt reader). */
+async function promptLocalInstall(connStr: string, extra: Record<string, string> = {}) {
+  const proc = Bun.spawn([process.execPath, "--preload", resolve(import.meta.dir, "cli-offline-preload.ts"), cli, "mon", "local-install"], {
+    cwd: dir, env: { ...env, ...extra }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
   const answers: [string, string][] = [
     ["API key? (Y/n)", "n\n"],
     ["add a PostgreSQL instance now? (Y/n)", "y\n"],
-    ["Enter connection string", "postgresql://monitor:password@[bad/postgres\n"],
+    ["Enter connection string", `${connStr}\n`],
   ];
   let stdout = "";
   const decoder = new TextDecoder();
@@ -107,9 +109,12 @@ test("interactive local-install stops when the target is not saved", async () =>
     }
   }
   clearTimeout(timer);
-  const exitCode = await proc.exited;
-  const stderr = await new Response(proc.stderr).text();
-  expect(answers).toEqual([]);
+  return { exitCode: await proc.exited, stdout, stderr: await new Response(proc.stderr).text(), unanswered: answers };
+}
+
+test("interactive local-install stops when the target is not saved", async () => {
+  const { exitCode, stdout, stderr, unanswered } = await promptLocalInstall("postgresql://monitor:password@[bad/postgres");
+  expect(unanswered).toEqual([]);
   expect(stderr).toContain("Invalid connection string format");
   expect(stdout).not.toContain("Step 3");
   expect(exitCode).toBe(1);
@@ -139,4 +144,43 @@ test("local-install refuses an unverified channel_binding=require URL before sav
   expect(loadInstances(`${projectDir}/instances.yml`)).toEqual([]);
   expect(existsSync(`${projectDir}/host-metrics/clickhouse-${name}.yml`)).toBe(false);
   expect(result.stdout).not.toContain("Step 3");
+});
+
+test("local-install tests the connection with the URL as typed, channel_binding included", () => {
+  const log = `${dir}/pg-config.log`;
+  const result = localInstall(`postgres://monitor:password@${hostname}:5432/postgres?sslmode=require&channel_binding=require`, { PGAI_TEST_PG_CONFIG_LOG: log });
+  expect(result.stdout.includes(`Monitoring target '${name}' added`)).toBe(true);
+  // The first connection checks TLS for the collector; the last one is the test connection.
+  const configs = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(configs.at(-1)).toEqual({ ssl: { rejectUnauthorized: false }, enableChannelBinding: true });
+});
+
+// The offline preload makes the TLS probe trust the fixture CA. The "other-name"
+// certificate is for another host name, so the check fails.
+test.each([
+  ["verifies", "localhost", "?sslmode=verify-full", { rejectUnauthorized: true }],
+  ["fails", "other-name", "", { rejectUnauthorized: false }],
+])("local-install --db-url: when the TLS check %s, the test connection uses the saved sslmode", async (_case, cert, appended, ssl) => {
+  const server = Bun.spawn(["node", resolve(import.meta.dir, "fixtures/pg-tls-server.cjs"), cert], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  try {
+    const { value } = await server.stdout.getReader().read();
+    const url = `postgresql://monitor:password@localhost:${parseInt(new TextDecoder().decode(value))}/postgres`;
+    const log = `${dir}/pg-config.log`;
+    const result = localInstall(url, { PGAI_TEST_PG_CONFIG_LOG: log });
+    expect(loadInstances(`${projectDir}/instances.yml`)[0]?.conn_str).toBe(url + appended);
+    expect(JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!)).toEqual({ ssl, enableChannelBinding: false });
+    expect(result.stdout).toContain("Testing connection to the added instance");
+  } finally {
+    server.stdin.end();
+    await server.exited;
+  }
+});
+
+test("interactive local-install tests the connection with verify-full and channel_binding when the target got verify-full", async () => {
+  const log = `${dir}/pg-config.log`;
+  const url = "postgresql://monitor:password@db.example:5432/postgres?channel_binding=require";
+  const { stdout } = await promptLocalInstall(url, { PGAI_TEST_PG_CONFIG_LOG: log });
+  expect(stdout).toContain("Testing connection to the added instance");
+  expect(loadInstances(`${projectDir}/instances.yml`)[0]?.conn_str).toBe("postgresql://monitor:password@db.example:5432/postgres?sslmode=verify-full");
+  expect(JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!)).toEqual({ ssl: { rejectUnauthorized: true }, enableChannelBinding: true });
 });
