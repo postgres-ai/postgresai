@@ -712,11 +712,12 @@ cli:npm:publish:
 
       # Determine npm dist-tags. Standard npm convention: @latest is reserved
       # for the most recent stable (GA) release; pre-releases require explicit
-      # opt-in via @rc / @beta / @dev so that `npm install postgresai` (no tag)
+      # opt-in via @rc / @pre / @beta / @dev so that `npm install postgresai` (no tag)
       # never returns an unstable version.
       #   - X.Y.Z (final release) → @latest
       #   - X.Y.Z-beta.N → @beta only
       #   - X.Y.Z-rc.N → @rc only
+      #   - X.Y.Z-preN or X.Y.Z-pre.N → @pre only
       #   - X.Y.Z-dev.N → @dev only
       DIST_TAG=""
       EXTRA_TAG=""  # No longer used; kept for compat with downstream `[ -n "$EXTRA_TAG" ]` checks under `set -u`.
@@ -726,12 +727,14 @@ cli:npm:publish:
         DIST_TAG="beta"
       elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$'; then
         DIST_TAG="rc"
+      elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-pre\.?[0-9]+$'; then
+        DIST_TAG="pre"
       elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$'; then
         DIST_TAG="dev"
       fi
 
       if [ -z "$DIST_TAG" ]; then
-        echo "Unsupported version: $NPM_VERSION (expected X.Y.Z, X.Y.Z-beta.N, X.Y.Z-rc.N, or X.Y.Z-dev.N)"
+        echo "Unsupported version: $NPM_VERSION (expected X.Y.Z, X.Y.Z-beta.N, X.Y.Z-rc.N, X.Y.Z-preN, X.Y.Z-pre.N, or X.Y.Z-dev.N)"
         exit 1
       fi
 
@@ -835,7 +838,7 @@ cli:npm:publish:
       when: never
     - if: '$CI_COMMIT_TAG'
 
-# Opt-in RC promotion only; automatic publication continues to use @rc.
+# Opt-in pre-release (rc / pre) promotion only; automatic publication continues to use @rc / @pre.
 cli:npm:promote-latest:
   stage: release
   image: node:22-slim
@@ -849,8 +852,8 @@ cli:npm:promote-latest:
       : "${NPM_TOKEN:?NPM_TOKEN is required to promote}"
       : "${CI_COMMIT_TAG:?CI_COMMIT_TAG is required to promote}"
       NPM_VERSION="${CI_COMMIT_TAG#v}"
-      if ! printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$'; then
-        echo "Invalid RC version derived from git tag: $CI_COMMIT_TAG"
+      if ! printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-(rc\.[0-9]+|pre\.?[0-9]+)$'; then
+        echo "Invalid promotable pre-release version derived from git tag: $CI_COMMIT_TAG"
         exit 1
       fi
       printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
@@ -863,7 +866,7 @@ cli:npm:promote-latest:
   rules:
     - if: '$CI_COMMIT_TAG =~ /^helm-v/'
       when: never
-    - if: '$CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$/'
+    - if: '$CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+-(rc\.[0-9]+|pre\.?[0-9]+)$/'
       when: manual
       allow_failure: true
 

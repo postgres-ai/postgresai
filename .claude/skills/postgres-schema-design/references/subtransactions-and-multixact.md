@@ -95,6 +95,8 @@ where name ilike '%subtrans%'
 order by name;
 ```
 
+Note: PG 17 renamed `pg_stat_slru.name` values from TitleCase (`'Subtrans'`, `'MultiXactMember'`, `'MultiXactOffset'`) to lowercase (`'subtransaction'`, `'multixact_member'`, `'multixact_offset'`), so keep `ILIKE '%subtrans%'` / `'%multixact%'` to avoid silently returning 0 rows on PG 17–19.
+
 Use interval SLRU deltas together with wait events (`LWLock:SubtransSLRU`, `LWLock:MultiXactOffsetSLRU`, `LWLock:MultiXactMemberSLRU`) and overlapping row-lock inspection to distinguish subtransaction overflow from genuine MultiXact lock sharing: rising `subtransaction` SLRU hits/reads point to `subxid` overflow (on primaries or standbys), while rising `multixact` SLRU activity points to overlapping row lockers.
 
 Version improvements to know:

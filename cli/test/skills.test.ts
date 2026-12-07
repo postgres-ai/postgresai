@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { spawnSync } from "node:child_process";
+import { Command } from "commander";
 import { BUNDLED_SKILL_FILES, BUNDLED_SKILLS } from "../lib/skills-embedded";
 import {
   ALL_SKILLS,
   DEFAULT_SKILLS,
   OPT_IN_SKILLS,
   detectAgents,
+  registerSkillsCommand,
   runSkills,
   selectSkills,
   validateSkillName,
@@ -594,5 +596,161 @@ describe("polish filesystem cases", () => {
     expect(runSkills("list", { agent: " AGY " }, env).agents).toEqual(["antigravity"]);
     fs.mkdirSync(path.join(env.home, ".codex"));
     expect(runSkills("install", {}, env).agents).toEqual(["codex"]);
+  });
+});
+
+describe("registerSkillsCommand in-process CLI behavior", () => {
+  function runCmd(env: SkillsEnvironment, args: string[]) {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const origLog = console.log;
+    const origError = console.error;
+    const origCwd = process.cwd();
+    const origHome = process.env.HOME;
+    const origUserProfile = process.env.USERPROFILE;
+    const origPath = process.env.PATH;
+    const origExitCode = process.exitCode;
+    const homedirSpy = spyOn(os, "homedir").mockReturnValue(env.home);
+    try {
+      process.env.HOME = env.home;
+      process.env.USERPROFILE = env.home;
+      process.env.PATH = env.path;
+      process.chdir(env.cwd);
+      expect(fs.realpathSync(os.homedir())).toBe(env.home);
+      process.exitCode = 0;
+      console.log = (...values: unknown[]) => { stdout.push(values.map(String).join(" ")); };
+      console.error = (...values: unknown[]) => { stderr.push(values.map(String).join(" ")); };
+      const program = new Command();
+      program.exitOverride();
+      registerSkillsCommand(program);
+      program.parse(["node", "pgai", ...args]);
+      return {
+        exitCode: process.exitCode ?? 0,
+        stdout: stdout.join("\n"),
+        stderr: stderr.join("\n"),
+      };
+    } finally {
+      homedirSpy.mockRestore();
+      console.log = origLog;
+      console.error = origError;
+      process.chdir(origCwd);
+      if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = origUserProfile;
+      if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+      process.exitCode = origExitCode;
+    }
+  }
+
+  test("text output covers install, unchanged, dry-run update, real update, list, linked, and remove", () => {
+    const env = sandbox();
+
+    // Dry-run install on empty home: shows would install, multi-file note, no opt-in/next-step hints.
+    const dryInstall = runCmd(env, ["skills", "--dry-run", "-a", "claude"]);
+    expect(dryInstall.exitCode).toBe(0);
+    expect(dryInstall.stdout).toContain("PostgresAI skills -- global (dry run)");
+    expect(dryInstall.stdout).toContain("would install:");
+    expect(dryInstall.stdout).toContain("files)");
+    expect(dryInstall.stdout).not.toContain("Opt-in skills available:");
+    expect(dryInstall.stdout).not.toContain("Ask your agent:");
+
+    // Real install: shows installed, opt-in hint, and PostgresAI next-step prompt.
+    const install = runCmd(env, ["skills", "-a", "claude"]);
+    expect(install.exitCode).toBe(0);
+    expect(install.stdout).toContain("PostgresAI skills -- global");
+    expect(install.stdout).toContain("installed:");
+    expect(install.stdout).toContain("Opt-in skills available: postgres-hacking");
+    expect(install.stdout).toContain('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
+
+    // Second install: reports unchanged and still shows next-step prompt.
+    const second = runCmd(env, ["skills", "install", "-a", "claude"]);
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).toContain("unchanged:");
+    expect(second.stdout).toContain("Ask your agent:");
+
+    // List with --dry-run (forced false) shows opt-in hint because postgres-hacking is missing.
+    const listed = runCmd(env, ["skills", "--dry-run", "list", "-a", "claude"]);
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stdout).not.toContain("(dry run)");
+    expect(listed.stdout).toContain("installed:");
+    expect(listed.stdout).toContain("missing:");
+    expect(listed.stdout).toContain("Opt-in skills available: postgres-hacking");
+
+    // Modify one skill -> dry-run reports "would update:", real install reports "updated:".
+    const pgaiFile = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
+    fs.writeFileSync(pgaiFile, "stale content");
+    const dryUpdate = runCmd(env, ["skills", "install", "postgresai", "-a", "claude", "--dry-run"]);
+    expect(dryUpdate.exitCode).toBe(0);
+    expect(dryUpdate.stdout).toContain("would update:");
+    const updated = runCmd(env, ["skills", "add", "postgresai", "-a", "claude"]);
+    expect(updated.exitCode).toBe(0);
+    expect(updated.stdout).toContain("updated:");
+
+    // Linked skill renders "linked:" in text mode.
+    runSkills("install", { agent: "universal", skill: "postgresai" }, env);
+    fs.rmSync(path.dirname(pgaiFile), { recursive: true, force: true });
+    fs.symlinkSync("../../.agents/skills/postgresai", path.dirname(pgaiFile));
+    const linked = runCmd(env, ["skills", "ls", "postgresai", "-a", "claude", "-a", "universal"]);
+    expect(linked.exitCode).toBe(0);
+    expect(linked.stdout).toContain("linked:");
+
+    // Dry-run remove reports "would remove:"; real remove reports "removed:".
+    const dryRemove = runCmd(env, ["skills", "remove", "postgres-migrations", "-a", "claude", "--dry-run"]);
+    expect(dryRemove.exitCode).toBe(0);
+    expect(dryRemove.stdout).toContain("would remove:");
+    const removed = runCmd(env, ["skills", "rm", "postgres-migrations", "-a", "claude"]);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.stdout).toContain("removed:");
+  });
+
+  test("suppresses PostgresAI prompt when --skill excludes postgresai and omits opt-in hint when all installed", () => {
+    const env = sandbox();
+    const onlyMigrations = runCmd(env, ["skills", "-s", "postgres-migrations", "install", "-s", "postgres-testing", "-p", "-a", "claude"]);
+    expect(onlyMigrations.exitCode).toBe(0);
+    expect(onlyMigrations.stdout).toContain("PostgresAI skills -- project");
+    expect(onlyMigrations.stdout).toContain("installed:");
+    expect(onlyMigrations.stdout).not.toContain("Ask your agent:");
+    expect(onlyMigrations.stdout).not.toContain("Opt-in skills available:");
+
+    // Installing with --all suppresses opt-in hint; subsequent list also sees no missing opt-in skills.
+    const allInstall = runCmd(env, ["skills", "--all", "-p", "-a", "claude"]);
+    expect(allInstall.exitCode).toBe(0);
+    expect(allInstall.stdout).not.toContain("Opt-in skills available:");
+    expect(allInstall.stdout).toContain("Ask your agent:");
+    const allList = runCmd(env, ["skills", "list", "-p", "-a", "claude"]);
+    expect(allList.exitCode).toBe(0);
+    expect(allList.stdout).not.toContain("Opt-in skills available:");
+
+    // --include-hacking also suppresses opt-in hint and supports JSON output.
+    const incJson = runCmd(env, ["skills", "--include-hacking", "-p", "-a", "claude", "--json"]);
+    expect(incJson.exitCode).toBe(0);
+    expect(JSON.parse(incJson.stdout).skills).toEqual([...ALL_SKILLS]);
+  });
+
+  test("reports target errors and thrown errors in both text and JSON modes", () => {
+    const env = sandbox();
+    fs.symlinkSync(env.cwd, path.join(env.home, ".cursor"));
+
+    // Per-target symlink error in text mode sets exitCode=1 and prints status/path/error without hints.
+    const targetErrText = runCmd(env, ["skills", "postgresai", "-a", "cursor"]);
+    expect(targetErrText.exitCode).toBe(1);
+    expect(targetErrText.stdout).toContain("symlink:");
+    expect(targetErrText.stdout).toContain("Refusing symlink");
+    expect(targetErrText.stdout).not.toContain("Opt-in skills available:");
+    expect(targetErrText.stdout).not.toContain("Ask your agent:");
+
+    // Per-target symlink error in JSON mode sets exitCode=1 and returns structured errors.
+    const targetErrJson = runCmd(env, ["skills", "postgresai", "-a", "cursor", "--json"]);
+    expect(targetErrJson.exitCode).toBe(1);
+    expect(JSON.parse(targetErrJson.stdout).errors).toHaveLength(1);
+
+    // Thrown validation error in text mode logs to stderr and sets exitCode=1.
+    const badAgentText = runCmd(env, ["skills", "-a", "invalid-agent"]);
+    expect(badAgentText.exitCode).toBe(1);
+    expect(badAgentText.stderr).toContain("Error: Unknown agent 'invalid-agent'");
+
+    // Thrown validation error in JSON mode prints JSON { error } to stdout and sets exitCode=1.
+    const conflictJson = runCmd(env, ["skills", "-g", "install", "-p", "--json"]);
+    expect(conflictJson.exitCode).toBe(1);
+    expect(JSON.parse(conflictJson.stdout).error).toContain("either --global or --project");
   });
 });
