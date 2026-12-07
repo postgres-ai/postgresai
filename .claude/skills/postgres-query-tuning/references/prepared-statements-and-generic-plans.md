@@ -1,8 +1,8 @@
-# Prepared Statements, Generic Plans, and Partition Lock Storms
+# Prepared statements, generic plans, and partition lock storms
 
 Prepared statements save planning CPU on high-QPS queries, but their transition from custom to generic plans can trigger `LWLock:LockManager` storms on partitioned tables and poor plans on skewed data.
 
-## Exact `plancache.c` Transition (Calls 1-5 vs Call 6 vs Reuse)
+## Exact `plancache.c` transition (calls 1-5 vs call 6 vs reuse)
 
 Under the default `plan_cache_mode = auto`, PostgreSQL manages each prepared statement per backend inside `GetCachedPlan()` (`src/backend/utils/cache/plancache.c`):
 
@@ -10,7 +10,7 @@ Under the default `plan_cache_mode = auto`, PostgreSQL manages each prepared sta
 2. **Call 6:** `generic_cost` is still `-1` (uninitialized), so PostgreSQL builds and caches `plansource->gplan` with unbound parameters (`boundParams = NULL`) **before** deciding whether to execute it. It then compares the cached generic cost against average custom cost (factoring in planning cost) to choose either `gplan` or a custom plan for that call.
 3. **Subsequent calls (call 7+):** even if call 6 chooses a custom plan, `plansource->gplan` remains cached. PostgreSQL reuses `gplan` when average custom cost exceeds cached generic cost, and keeps building custom plans while custom plans stay cheaper, switching to the cached `gplan` later if custom cost rises above it. The generic-plan build does **not** repeat every 6th execution unless the cached plan is invalidated by DDL or stats changes, or a new backend prepares the statement.
 
-## Partitioned Table Lock Behavior Across Plan Phases
+## Partitioned table lock behavior across plan phases
 
 Consider a partitioned table queried with `WHERE event_time = $1`:
 
@@ -20,7 +20,7 @@ Consider a partitioned table queried with `WHERE event_time = $1`:
 
 Even a modest table with 20 partitions and 4 indexes per partition requires 100+ relation locks on call 6 (parent + 4 parent indexes + 20 partitions + 80 partition indexes = 105 locks), overflowing both PG 17's 16 fast-path slots and PG 18's default 64 (at 100 partitions, that exceeds 500 locks). Frequent reconnects or connection-pool recycling repeatedly re-trigger call 6 across backends, spilling into the main lock table and stalling on `LWLock:LockManager`.
 
-## Fast-Path Lock Limits Across PG 17, 18, and 19
+## Fast-path lock limits across PG 17, 18, and 19
 
 Weak relation locks (`AccessShareLock`, `RowShareLock`, `RowExclusiveLock`) avoid shared lock-table contention while they fit in a backend's fast-path slots:
 
@@ -109,7 +109,7 @@ from pg_stat_lock
 where fastpath_exceeded > 0;
 ```
 
-## Controlling `plan_cache_mode` and Mitigations
+## Controlling `plan_cache_mode` and mitigations
 
 1. **Primary immediate mitigation: set `plan_cache_mode = force_custom_plan` selectively:**
    - Immediately avoids both the call-6 full-tree lock build and poor generic plans on skewed columns (such as `WHERE tenant_id = $1` where one tenant owns 90% of rows) without requiring a server restart.

@@ -12,11 +12,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Zero-Downtime Migrations
+# PostgreSQL zero-downtime migrations
 
 Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). Load only the reference file matching the DDL decision or incident.
 
-## Never Generate
+## Never generate
 
 - Bare `ALTER TABLE` or `DROP` on live tables without a short `lock_timeout` and a client-side retry loop.
 - `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables, or inside a transaction block.
@@ -25,7 +25,7 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 - `DROP COLUMN ... CASCADE` or `DROP TABLE ... CASCADE`.
 - DDL retries inside an outer transaction or PL/pgSQL `EXCEPTION` block, or unscoped `statement_timeout = 0`.
 
-## Core Rules
+## Core rules
 
 1. **Wrap `ALTER TABLE` and `DROP` in a short `lock_timeout` and client-side retry loop.** Even metadata DDL queues behind long queries and stalls reads and writes.
 2. **Use `CONCURRENTLY` for `CREATE INDEX` and `DROP INDEX` on live tables.** Run outside any transaction block, on a direct or session-pooled connection, with an explicit index name.
@@ -38,7 +38,7 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 9. **Never retry DDL inside an outer transaction or PL/pgSQL `EXCEPTION` block.** Subtransaction retries hold prior locks and can trigger `SubtransSLRU` contention.
 10. **Do not leave `statement_timeout = 0` set on a session.** Scope it strictly to non-blocking DDL (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`, `ANALYZE`) and reset right after.
 
-## Reference Routing
+## Reference routing
 
 | Decision or Symptom | Reference |
 |---|---|
@@ -55,7 +55,7 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 | Live blocking DDL triage (`pg_blocking_pids()`), 2PC locks, `idle in transaction` | [references/blocking-ddl-triage.md](references/blocking-ddl-triage.md) |
 | Zero-downtime major upgrades (physical-to-logical, fenced sequence sync, `pg_upgrade`) | [references/zero-downtime-upgrades.md](references/zero-downtime-upgrades.md) |
 
-## Adjacent Skills and Verification
+## Adjacent skills and verification
 
 - **New table/key/partition design:** `postgres-schema-design`, `references/partitioning-decisions.md`.
 - **Proving lock behavior or plan parity:** `postgres-testing`. **Other runtime incidents** (bloat, wraparound, lag, pools): `postgres-operations`.

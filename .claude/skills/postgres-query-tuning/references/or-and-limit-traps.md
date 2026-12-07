@@ -1,8 +1,8 @@
-# OR and LIMIT Query Plan Traps
+# OR and LIMIT query plan traps
 
 Combining `OR` across different columns with `LIMIT` is a common cause of sudden full-table `Seq Scan`s in PostgreSQL, even when every filtered column has a healthy B-tree index.
 
-## Why `WHERE a = $1 OR b = $2 LIMIT N` Picks a `Seq Scan`
+## Why `WHERE a = $1 OR b = $2 LIMIT N` picks a `Seq Scan`
 
 PostgreSQL compares two plans for cross-column `OR` + `LIMIT`:
 
@@ -11,7 +11,7 @@ PostgreSQL compares two plans for cross-column `OR` + `LIMIT`:
 
 When the planner **overestimates** matching rows (for example, actual matches are 0 rows or clustered at the end of the table), the zero-startup `Seq Scan` wins on estimated cost and then reads the entire table at runtime.
 
-### The Missing-Statistics `ADD COLUMN` Trap
+### The missing-statistics `ADD COLUMN` trap
 
 Right after `ALTER TABLE events ADD COLUMN new_col text;` and `CREATE INDEX CONCURRENTLY ...`, `pg_statistic` has no entry for `new_col`. PostgreSQL falls back to a default selectivity estimate, which can flip `WHERE new_col = $1 OR old_col = $2 LIMIT 1` to a full `Seq Scan` until `ANALYZE` runs:
 
@@ -22,7 +22,7 @@ analyze events (new_col);
 
 See the `postgres-migrations` skill (reference `add-column-and-analyze-trap.md`) for the full missing-statistics mechanism, `StoreAttrMissingVal()` behavior, and migration checklist.
 
-## Fix: Rewrite Cross-Column `OR` + `LIMIT` to `UNION ALL` Top-N
+## Fix: rewrite cross-column `OR` + `LIMIT` to `UNION ALL` top-N
 
 Even with fresh statistics, skewed or rare values can still push the planner into a `Seq Scan` or a large `BitmapOr`. Rewrite the query into per-branch top-N index scans combined with `UNION ALL`, using a deterministic unique tie-breaker (`id DESC`) in **all three** `ORDER BY` clauses when stable top-N ordering matters:
 
@@ -75,7 +75,7 @@ Operational details for this rewrite:
 - `AND sender_id IS DISTINCT FROM $1` prevents duplicate rows when `$1` matches both columns, without requiring `UNION` deduplication over large inputs.
 - **Check `Rows Removed by Filter` on the second branch:** the recipient branch can still scan many newer self-addressed messages (`sender_id = $1 AND recipient_id = $1`) before 20 non-duplicate rows survive its filter. Measure that branch in `EXPLAIN (ANALYZE, BUFFERS)` if self-addressed rows are common.
 
-## PG 18 `OR` to `= ANY(array)`: Eligible Same-Column Predicates
+## PG 18 `OR` to `= ANY(array)`: eligible same-column predicates
 
 PostgreSQL 18 added a planner optimization that can fold eligible **same-column** `OR` equality chains into `= ANY(array)`:
 
@@ -92,7 +92,7 @@ Combined with PG 17 B-tree SAOP primitive scans, eligible same-column `OR` lists
 
 **Cross-column boundary:** PG 18 does **not** fold cross-column `OR` predicates (`WHERE a = $1 OR b = $2`) into `= ANY(array)`. PostgreSQL still handles cross-column `OR` via `BitmapOr` (or `Seq Scan`), so cross-column `OR` + `LIMIT` still needs fresh `ANALYZE` statistics and often the `UNION ALL` top-N rewrite on PG 18 and PG 19.
 
-## Secondary Trap: `ORDER BY ... LIMIT 1` Scanning the Wrong Index
+## Secondary trap: `ORDER BY ... LIMIT 1` scanning the wrong index
 
 A related early-termination trap happens without `OR`:
 

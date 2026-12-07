@@ -1,8 +1,8 @@
-# Foreign Keys and Constraints
+# Foreign keys and constraints
 
 Constraints belong in the database so broken data cannot enter from background jobs, scripts, or secondary services. Pair every constraint with the right index and locking pattern.
 
-## Index Referencing Foreign Keys
+## Index referencing foreign keys
 
 PostgreSQL requires a `UNIQUE` or `PRIMARY KEY` index on the **referenced** (parent) columns, but it does **not** automatically index the **referencing** (child) columns.
 
@@ -23,7 +23,7 @@ create index invoices_customer_id_idx on invoices (customer_id);
 
 If queries filter by `(customer_id, created_at)`, a composite index starting with `customer_id` covers both the foreign key check and the query. Do not rely on a partial index (`WHERE ...`) to back a foreign key unless its predicate covers every non-null referencing row (for example, `WHERE customer_id IS NOT NULL` on a nullable FK column).
 
-### Find Structural Candidates for Unindexed Foreign Keys
+### Find structural candidates for unindexed foreign keys
 
 Run this read-only catalog query to find foreign keys lacking a valid, non-partial B-tree index whose leading columns cover the referencing columns. Treat the output as **structural candidates**, not an automatic index-creation list:
 
@@ -96,7 +96,7 @@ create unique index memberships_tenant_external_uidx
   nulls not distinct;
 ```
 
-## Temporal Constraints (PG 18+)
+## Temporal constraints (PG 18+)
 
 PostgreSQL 18 adds native temporal primary keys, unique constraints, and foreign keys using range types (`tstzrange`, `daterange`) with `WITHOUT OVERLAPS` and `PERIOD`:
 
@@ -135,7 +135,7 @@ values (101, '[2026-06-03, 2026-06-08)');
 
 If there were any uncovered gap (for example, `2026-06-05` missing between the two parent rows), PostgreSQL rejects the booking insert.
 
-## Exclusive / Polymorphic Ownership with `num_nonnulls()`
+## Exclusive / polymorphic ownership with `num_nonnulls()`
 
 When a row must belong to exactly one parent (for example, either a `user_id` or an `org_id`, never both and never neither), enforce it with `num_nonnulls()`:
 
@@ -147,7 +147,7 @@ alter table api_tokens
 
 `num_nonnulls()` scales cleanly to 3+ parent columns without verbose `CASE` or boolean algebra. On live tables, add the constraint with `NOT VALID` and then run `VALIDATE CONSTRAINT`.
 
-## `CHECK` Constraints vs `ENUM` Types
+## `CHECK` constraints vs `ENUM` types
 
 - **Prefer `text` + `CHECK (status IN (...))` or a small lookup table** for statuses that evolve over time. Changing a `CHECK` constraint online uses `NOT VALID` -> `VALIDATE CONSTRAINT` -> `DROP CONSTRAINT` with brief metadata locks.
 - **Treat `ENUM` types carefully.** PostgreSQL lets you append new labels with `ALTER TYPE ... ADD VALUE`, and PG 17 allows using an enum value in the same transaction when the enum type was created in that same transaction. However, you still cannot drop or rename-merge enum values cleanly without recreating the type and rewriting dependent columns.

@@ -1,8 +1,8 @@
-# Row-Level Security (RLS) and Security Patterns
+# Row-level security (RLS) and security patterns
 
 Row-Level Security enforces tenant and user isolation inside PostgreSQL when an application query misses a `WHERE` clause. Poorly written policies cause per-row function calls, sequential scans, or silent bypasses.
 
-## Wrap Session Lookups in `(SELECT ...)`
+## Wrap session lookups in `(SELECT ...)`
 
 Do not call `current_setting(...)` or a helper like `auth.uid()` bare inside an RLS policy expression. Calling it directly can force per-row evaluation and block index usage.
 
@@ -27,7 +27,7 @@ Key details in this pattern:
 - Use `nullif(..., '')` because once a custom GUC has been set in a session, `SET LOCAL` reverts it to `''` (empty string) at transaction end rather than `NULL`, which would fail the `::bigint` cast.
 - Set the tenant context inside each transaction with `SET LOCAL app.tenant_id = '...'` so values do not leak across pooled connections.
 
-## Trust Boundary for `app.*` Custom Settings
+## Trust boundary for `app.*` custom settings
 
 `app.tenant_id` and `app.user_id` are caller-settable custom GUCs. `SET LOCAL` limits their lifetime to the current transaction, not their authenticity.
 
@@ -35,14 +35,14 @@ Key details in this pattern:
 - **Untrusted SQL clients:** Any client that can run arbitrary SQL as `app_user` can run `SET LOCAL app.tenant_id = ...` and choose any identity for both the RLS policy and helper functions that read those GUCs.
 - **Database-enforced isolation:** When SQL callers are not fully trusted, derive identity from the authenticated database role (`session_user`, or `current_user` outside `SECURITY DEFINER`) plus a protected membership mapping table, or verify a cryptographically signed token inside trusted database code before deriving the tenant ID.
 
-## Index Every RLS Filter Column
+## Index every RLS filter column
 
 RLS adds the policy predicate to every query against the table. Without an index on the policy column, tenant lookups fall back to sequential scans:
 - Put `tenant_id` as the **leading column** of composite indexes (`(tenant_id, created_at)`, `(tenant_id, status)`).
 - Include `WHERE tenant_id = ...` in application queries too, so planner estimates and partition pruning stay sharp even when testing with privileged roles.
 - Verify plans as the actual `app_user` role because superusers bypass RLS and see different plans. `SET LOCAL ROLE app_user; EXPLAIN (ANALYZE, BUFFERS) ...` works for `current_user`-based and GUC-based policies, **not** for `session_user`-based policies (`session_user` ignores `SET ROLE` and returns 0 rows). When testing `session_user`-based helpers, connect directly as `app_user` or run `SET SESSION AUTHORIZATION app_user`.
 
-## `FORCE ROW LEVEL SECURITY` and Bypass Traps
+## `FORCE ROW LEVEL SECURITY` and bypass traps
 
 Enabling RLS alone (`ENABLE ROW LEVEL SECURITY`) does **not** apply policies to:
 1. **The table owner**, unless you also run `ALTER TABLE t FORCE ROW LEVEL SECURITY;`.
@@ -55,7 +55,7 @@ Follow this role separation pattern:
 - Enable `FORCE ROW LEVEL SECURITY` on multi-tenant tables as defense-in-depth so an accidental connection as the table owner still cannot leak cross-tenant rows.
 - Revoke `CREATE` on schema `public` from `PUBLIC` (the default since PG 15).
 
-## Safe `SECURITY DEFINER` Functions
+## Safe `SECURITY DEFINER` functions
 
 A `SECURITY DEFINER` function runs with the privileges of its owner, which can be abused via `search_path` hijacking if a caller creates shadowing objects in `pg_temp` or another writable schema.
 
@@ -106,7 +106,7 @@ Inside a `SECURITY DEFINER` function, `current_user` resolves to the function ow
 
 If a `SECURITY DEFINER` helper reads `app.tenant_id` or `app.user_id` instead of `session_user`, it inherits the same caller-settable GUC trust boundary described above.
 
-## Audit RLS Coverage and Privileged Roles
+## Audit RLS coverage and privileged roles
 
 Run this read-only catalog query to inspect RLS flags, policy counts on user tables, and roles that bypass RLS:
 

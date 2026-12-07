@@ -1,8 +1,8 @@
-# Workload Diffs with `pg_stat_statements`
+# Workload diffs with `pg_stat_statements`
 
 Optimizing one `SELECT` in isolation can regress the rest of the workload. Adding an index can cut one read from 200 ms to 1 ms while doubling WAL volume and breaking Heap-Only Tuple (HOT) updates on every `UPDATE`. Capture before and after workload diffs on schema or index changes.
 
-## Check Server and Extension Version First
+## Check server and extension version first
 
 A PG 17, 18, or 19 cluster upgraded via `pg_upgrade` can still run an older `pg_stat_statements` schema until `ALTER EXTENSION pg_stat_statements UPDATE` runs. Check both versions and `track_planning` first:
 
@@ -20,7 +20,7 @@ where e.extname = 'pg_stat_statements';
 - **PG 18+ (extversion 1.12+):** `parallel_workers_to_launch`, `parallel_workers_launched`, `wal_buffers_full`.
 - **PG 19+ (extversion 1.13+):** `generic_plan_calls`, `custom_plan_calls`.
 
-## Two-Snapshot Before/After Diff (No Reset Required)
+## Two-snapshot before/after diff (no reset required)
 
 Diff two timestamped snapshots keyed by `(dbid, userid, queryid, toplevel)` without calling `pg_stat_statements_reset()` on shared instances. `LEFT JOIN` from the **ending** snapshot (`s2 left join s1`) so brand-new statements (`new_entry = true`) are included rather than dropped. Compare `s2.stats_since` vs `s1.stats_since` (PG 17+) so per-entry resets or evictions (`entry_reset = true`) count full `s2` values instead of subtracting across resets, and check `reset_occurred` (`pg_stat_statements_info.stats_reset` changed -> diff invalid) and `dealloc_delta` (evictions may skew totals). Filter `toplevel = true` for workload share; `d_plan_ms / nullif(d_plans, 0)` is mean planning-event duration (`track_planning = on`), while `d_plan_ms / nullif(d_calls, 0)` is amortized planning cost per call:
 
@@ -119,7 +119,7 @@ order by total_exec_time desc
 limit 25;
 ```
 
-## Measure Write and HOT Update Overhead
+## Measure write and HOT update overhead
 
 PostgreSQL 17-19 allow HOT updates when the new tuple fits on the same page and changed columns are not referenced by non-summarizing indexes:
 
@@ -141,7 +141,7 @@ limit 25;
 
 If `hot_upd_pct` drops sharply on a write-heavy table, weigh the read gain against write/bloat cost, keep frequently updated columns out of index keys and predicates, evaluate BRIN where range summaries fit, or lower `fillfactor` (for example `80-90`) when HOT fails from full pages.
 
-## Bridge `queryid` to Concrete Query Examples
+## Bridge `queryid` to concrete query examples
 
 One normalized `pg_stat_statements` row (`SELECT * FROM t1 WHERE c1 = $1`) can run with completely different plans depending on bind selectivity. Pull real examples tied to `queryid` (`compute_query_id = auto` or `on`):
 

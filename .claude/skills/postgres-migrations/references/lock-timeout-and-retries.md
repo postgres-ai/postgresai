@@ -1,8 +1,8 @@
-# Lock Timeouts, Retries, and Logging Blockers
+# Lock timeouts, retries, and logging blockers
 
 Every DDL statement that takes `ACCESS EXCLUSIVE` or `SHARE ROW EXCLUSIVE` on a busy table needs a short `lock_timeout` and a client-side retry loop. If the lock is not granted within `lock_timeout`, PostgreSQL aborts the statement with SQLSTATE `55P03` (`lock_not_available`), clears the waiter so application traffic flows again, and lets the migration retry after a pause.
 
-## Logging DDL Lock Blockers (`log_lock_waits` and `deadlock_timeout`)
+## Logging DDL lock blockers (`log_lock_waits` and `deadlock_timeout`)
 
 When a migration times out on `lock_timeout`, default logs often give zero information about which query blocked it. PostgreSQL logs lock waits via `log_lock_waits` only after `deadlock_timeout` (default `1s`) has elapsed. If `lock_timeout` is `100ms`, the statement cancels 900ms before the lock wait logger fires.
 
@@ -21,7 +21,7 @@ With `deadlock_timeout = '50ms'` and `lock_timeout = '100ms'`, any wait longer t
 
 If the migration role lacks that grant, omit `SET LOCAL deadlock_timeout` (so it does not fail with `permission denied to set parameter`). Do not wait until SQLSTATE `55P03` fires to sample `pg_blocking_pids()`, because the aborted wait edge has already vanished; instead, sample `pg_blocking_pids()` / `pg_locks` from a separate observer session **while the DDL is actively waiting**, or rely on the `deadlock_timeout < lock_timeout` server log when the grant is available (see [blocking-ddl-triage.md](blocking-ddl-triage.md)).
 
-## Client-Side Retry Loop (Progressive Backoff)
+## Client-side retry loop (progressive backoff)
 
 Run retries in application or migration-runner code, outside any database transaction. The schedule below implements 50 attempts over ~35 minutes, starting with `lock_timeout = '100ms'` and escalating jittered sleeps up to 60s:
 
@@ -68,7 +68,7 @@ Key properties of this loop:
 - Keep `lock_timeout` at `100ms`-`500ms` on high-TPS tables. Escalate to `1000ms` in later attempts only if brief stalls are acceptable; otherwise cap `lock_timeout` at `500ms` and extend the retry window.
 - **Autovacuum and `deadlock_timeout`:** PostgreSQL cancels regular autovacuum only from `ProcSleep()` after `deadlock_timeout` (default `1s`) fires (`CheckDeadLock()` returns `DS_BLOCKED_BY_AUTOVACUUM`), and anti-wraparound autovacuum never yields. If `lock_timeout` is `100ms`-`500ms` while `deadlock_timeout` stays at `1s`, every retry times out before PostgreSQL cancels autovacuum. Check `pg_stat_progress_vacuum` before retrying, or set `set_deadlock_timeout=True` when the role has `GRANT SET ON PARAMETER deadlock_timeout`.
 
-## Do Not Retry Inside an Outer Transaction or PL/pgSQL `EXCEPTION` Block
+## Do not retry inside an outer transaction or PL/pgSQL `EXCEPTION` block
 
 Do **not** wrap retries in an outer `BEGIN ... COMMIT` block (in Rails, call `disable_ddl_transaction!`) and do **not** implement retries with a PL/pgSQL `BEGIN ... EXCEPTION WHEN lock_not_available THEN ... END` loop:
 
@@ -76,7 +76,7 @@ Do **not** wrap retries in an outer `BEGIN ... COMMIT` block (in Rails, call `di
 - Retrying inside an outer transaction retains every lock acquired by earlier statements while sleeping, which turns a retry into a prolonged outage or AB-BA deadlock.
 - `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` cannot run inside any transaction block at all.
 
-## Scoping `statement_timeout` and Pooling Safety
+## Scoping `statement_timeout` and pooling safety
 
 Long non-blocking operations (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`, `ANALYZE`) often exceed the default `statement_timeout` (for example, `15s` or `30s`). Disable `statement_timeout` only for those statements, and restore it right away:
 
@@ -100,7 +100,7 @@ reset statement_timeout;
 
 For concurrent index DDL, connect directly to PostgreSQL or through session pooling (not PgBouncer `pool_mode = transaction`), because separate `SET`, DDL, and `RESET` statements can route to different server connections under transaction pooling. Run `RESET statement_timeout` inside a `try ... finally` block so a failed command does not leave `statement_timeout = 0` on a reused session. If a concurrent index build fails or cancels, clean up any leftover `INVALID` index using the active-progress check in [indexes-concurrently.md](indexes-concurrently.md) before retrying (do not rely on `IF NOT EXISTS` alone).
 
-## Inspecting Current Timeout Settings
+## Inspecting current timeout settings
 
 Verify session defaults before running a migration batch:
 

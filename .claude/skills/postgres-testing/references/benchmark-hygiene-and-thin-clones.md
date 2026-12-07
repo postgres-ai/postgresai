@@ -1,13 +1,13 @@
-# Benchmark Hygiene and Thin Clones
+# Benchmark hygiene and thin clones
 
 Choose the testing method that matches the change. Full isolated benchmarks verify system-level deltas, while production-sized restores or thin clones verify schema changes, DDL locks, and SQL rewrites quickly.
 
-## Benchmark vs Clone-Based `EXPLAIN`
+## Benchmark vs clone-based `EXPLAIN`
 
 - **Run a dedicated benchmark** when the delta is system-wide: PostgreSQL major/minor upgrades, GUCs (`work_mem`, `io_method`, `wal_compression`), OS or filesystem changes, hardware sizing, or concurrency scaling.
 - **Use a production-sized clone or restore + `EXPLAIN (ANALYZE, BUFFERS)`** when the delta is a migration, index, or SQL rewrite. Compare buffer visits (`hit + read`), execution time, temp I/O, and worker counts across arms.
 
-## Reproducible Benchmark Checklist
+## Reproducible benchmark checklist
 
 Every reliable benchmark splits into **Input** (fixed environment + single delta) and **Output** (artifacts + error check):
 
@@ -54,17 +54,17 @@ where source <> 'default'
 order by name;
 ```
 
-## Production-Sized Testing: Standalone Restore vs DBLab Thin Clones
+## Production-sized testing: standalone restore vs DBLab thin clones
 
 When restored statistics alone are not enough (because you need real heap bloat, physical `relpages` and index sizes, exact visibility-map coverage, and full `EXPLAIN (ANALYZE, BUFFERS)` execution), pick whichever workflow is available in your environment.
 
-### Option A: Standalone isolated restore + `psql` (no DBLab required)
+### Option A: standalone isolated restore + `psql` (no DBLab required)
 
 1. **Restore one pinned physical backup point** (`pgBackRest`, `WAL-G`, or `pg_basebackup`) onto an isolated test instance with production planner GUCs copied.
 2. **Pin the starting state across arms** using a local filesystem snapshot (ZFS, LVM, or cloud volume snapshot) or by restoring the same backup point between baseline and candidate runs.
 3. **Run repeatable `psql` scripts** capturing `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL)`, DDL lock checks, and `pg_stat_statements` two-snapshot diffs.
 
-### Option B: Thin clones via PostgresAI DBLab (when installed)
+### Option B: thin clones via PostgresAI DBLab (when installed)
 
 Where the optional PostgresAI `pgai dblab` CLI is installed, use copy-on-write clones to test against production-sized data without copying terabytes (use Option A above if DBLab is not configured).
 

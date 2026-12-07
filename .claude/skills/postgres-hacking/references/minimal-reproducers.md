@@ -1,8 +1,8 @@
-# Minimal Reproducers
+# Minimal reproducers
 
 Turn every suspected defect into a small, falsifiable, deterministic reproducer that any PostgreSQL developer can run on a fresh cluster.
 
-## Design Falsifiable Tests
+## Design falsifiable tests
 
 Define four elements before running a test:
 
@@ -13,7 +13,7 @@ Define four elements before running a test:
 
 Check query outputs, catalog state, and post-error invariants rather than relying only on process survival or zero exit status. A query that finishes without crashing can still return wrong rows or leave broken catalog metadata behind.
 
-## Isolate Baseline vs Patched Behavior
+## Isolate baseline vs patched behavior
 
 Pick a comparison that isolates your specific claim:
 
@@ -23,7 +23,7 @@ Pick a comparison that isolates your specific claim:
 
 Explain why your comparison holds. Two paths returning the same answer can still both be wrong when they share an upstream planner bug or catalog state error.
 
-## Self-Contained SQL Reproducers
+## Self-contained SQL reproducers
 
 Write the smallest runnable SQL script that reproduces the failure on a clean cluster via `psql -X` (ignoring user `~/.psqlrc` settings):
 
@@ -66,7 +66,7 @@ select * from target_table;
 
 - For random or generated workloads, record the RNG seed and shrink the failing sequence into a deterministic standalone script before reporting.
 
-## Avoid Sleep-Based Concurrency Races
+## Avoid sleep-based concurrency races
 
 Never rely on `pg_sleep()` to hit a race window in a test or reproducer. Sleep-based tests flake across hardware and fail review.
 
@@ -77,7 +77,7 @@ Never rely on `pg_sleep()` to hit a race window in a test or reproducer. Sleep-b
   - Load it in the test database with `CREATE EXTENSION injection_points;` before attaching points.
 - Keep bounded timeouts on wait loops and capture diagnostic logs (`pg_stat_activity`, `pg_locks`, server log) on failure.
 
-## Warmed vs Fresh Session Cache Checks
+## Warmed vs fresh session cache checks
 
 Catalog, relation, plan, and type-cache bugs often hide when tested in a single fresh session. When testing invalidation or cache lifetime, compare three states:
 
@@ -87,7 +87,7 @@ Catalog, relation, plan, and type-cache bugs often hide when tested in a single 
 
 Confirm that your setup reaches the claimed code path on every branch you test (`EXPLAIN`, debug logs, or debugger breakpoint). Keep custom operator, cast, and index definitions internally consistent (and `REINDEX` when required) so broken test metadata does not produce a false positive.
 
-## Independent Clean-Cluster Verification
+## Independent clean-cluster verification
 
 Before calling a bug confirmed, validate the exact final reproducer from scratch:
 
@@ -96,7 +96,7 @@ Before calling a bug confirmed, validate the exact final reproducer from scratch
 3. Capture exact expected-versus-actual output, server log excerpts (including any `TRAP:` assertion message and backtrace), and exact Git commit SHA.
 4. Try to disprove the finding: challenge your reading of the docs, check whether the test oracle itself is flawed, and verify whether a newer commit already fixed it.
 
-## Regressions vs Pre-Existing Bugs
+## Regressions vs pre-existing bugs
 
 Run the final reproducer on the relevant baseline before classifying scope:
 

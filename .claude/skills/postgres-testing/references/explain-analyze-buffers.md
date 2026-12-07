@@ -1,8 +1,8 @@
-# EXPLAIN (ANALYZE, BUFFERS) and Plan Flags
+# EXPLAIN (ANALYZE, BUFFERS) and plan flags
 
 Inspect buffer visits alongside latency, temp I/O, and parallel worker counts when evaluating query plans. Wall-clock latency shifts with CPU speed, SSD throughput, and cache state, while buffer counts show how much page work PostgreSQL performed.
 
-## Compare Buffer Visits Alongside Latency
+## Compare buffer visits alongside latency
 
 In `EXPLAIN (ANALYZE, BUFFERS)`, each `shared hit` or `shared read` counts one 8 KiB buffer pool visit (at standard `block_size = 8192`). Keep two limits in mind when reading buffer counts:
 
@@ -11,7 +11,7 @@ In `EXPLAIN (ANALYZE, BUFFERS)`, each `shared hit` or `shared read` counts one 8
 
 Optimize queries to lower total shared buffer visits (`hit + read`), and report **execution time, temp I/O, and parallel worker counts** alongside buffers so you catch CPU, spill, and scheduling regressions as well.
 
-## Execution Safety Warning for `EXPLAIN ANALYZE`
+## Execution safety warning for `EXPLAIN ANALYZE`
 
 **`EXPLAIN ANALYZE` actually executes the statement.** Default to plain `EXPLAIN` (without `ANALYZE`) on production:
 
@@ -19,7 +19,7 @@ Optimize queries to lower total shared buffer visits (`hit + read`), and report 
 - Wrapping writes in `BEGIN; EXPLAIN (ANALYZE, BUFFERS) ...; ROLLBACK;` prevents row changes from committing, **but `ROLLBACK` cannot undo** sequence advances (`nextval()`), generated WAL, locks held during execution (and queued app queries), or external side effects in triggers or volatile functions.
 - A `SELECT` calling a volatile function (or writing via CTEs/triggers) carries the same risk. Run `EXPLAIN ANALYZE` on writes or volatile queries **only on an isolated copy** with external side effects contained.
 
-## Standard `EXPLAIN` Flags Across PG 16, 17, 18, and 19
+## Standard `EXPLAIN` flags across PG 16, 17, 18, and 19
 
 ### Baseline command (PG 17+)
 
@@ -70,7 +70,7 @@ explain (analyze, buffers, io, wal)
 select count(*) from pg_class where relkind = 'r';
 ```
 
-## Five Red Flags to Check in Every Plan
+## Five red flags to check in every plan
 
 1. **High `Rows Removed by Filter` (or `Rows Removed by Index Recheck`):** Postgres read far more rows than it returned. Add the filtered column to the index, put equality columns before range columns, or test a partial index.
 2. **Estimated vs actual rows off by >10x:** Compare estimated `rows=...` per invocation against actual `rows=...` **per loop** (`actual rows` is already per-loop; multiply `actual rows * loops` only to calculate total emitted rows across all loops). Large gaps point to missing `ANALYZE`, stale stats, unindexable expressions, or correlated columns needing `CREATE STATISTICS`.

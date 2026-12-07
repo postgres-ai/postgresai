@@ -1,8 +1,8 @@
-# Composite B-Tree Index Column Order
+# Composite B-tree index column order
 
 B-tree indexes sort entries lexicographically by the leading column, then the second column, and so on. Column order decides whether PostgreSQL reads one tight range of leaf pages or scans millions of entries.
 
-## Rule 1: Equality Columns First, Range or Sort Columns Last
+## Rule 1: equality columns first, range or sort columns last
 
 Place columns tested with `=` ahead of columns tested with `<`, `<=`, `>`, `>=`, `BETWEEN`, or used in `ORDER BY`:
 
@@ -29,7 +29,7 @@ Why this works:
 
 Among multiple equality columns, place the column reused by the widest set of queries first so one index covers both `(account_id)` lookups and `(account_id, status, created_at)` queries. Selectivity order between two equality columns matters mainly when one column is omitted by other queries or when relying on skip scans.
 
-## Rule 2: Match `ORDER BY` Direction and `NULLS` Order
+## Rule 2: match `ORDER BY` direction and `NULLS` order
 
 PostgreSQL can walk a single-column B-tree backward as easily as forward, and it can walk a multi-column B-tree backward if **all** columns reverse together. It cannot use an index to avoid a `Sort` when directions disagree.
 
@@ -48,7 +48,7 @@ create index concurrently jobs_queue_prio_created_idx
 
 Default B-tree ordering is `ASC NULLS LAST`; `DESC` defaults to `NULLS FIRST`. If a query specifies `ORDER BY created_at DESC NULLS LAST`, define the index column with `created_at DESC NULLS LAST` as well.
 
-## PG 17: B-Tree SAOP (`IN` / `ANY`) Primitive Scan Optimization
+## PG 17: B-tree SAOP (`IN` / `ANY`) primitive scan optimization
 
 Before PG 17, `WHERE status IN ('open', 'pending') ORDER BY created_at DESC` on `(status, created_at)` triggered repeated independent index descents and often required an extra sort or heavy leaf-page re-pinning.
 
@@ -57,7 +57,7 @@ In PG 17+, B-tree `ScalarArrayOpExpr` (SAOP) execution navigates across matching
 - Keep `IN` / `= ANY(...)` columns after strict `=` columns when the array list is large.
 - Verify with `EXPLAIN (ANALYZE, BUFFERS)` that PostgreSQL avoids an explicit `Sort` when `LIMIT` is present; if `IN` spans multiple values and you need strict global ordering by `created_at`, an `ORDER BY` sort (or `UNION ALL` top-N rewrite) is still needed because rows are grouped per `IN` value first.
 
-## PG 18: B-Tree Skip Scan (`Index Searches`)
+## PG 18: B-tree skip scan (`Index Searches`)
 
 PostgreSQL 18 adds B-tree Skip Scan: a composite index on `(a, b)` can satisfy `WHERE b = $1` without a predicate on `a` by stepping through distinct values of `a` and probing `(a_i, b)` for each one.
 
@@ -73,7 +73,7 @@ Check `Index Searches: N` in the PG 18 `EXPLAIN ANALYZE` output:
 - **Skip Scan works well** when the skipped leading column has very low cardinality (for example, `boolean`, 3-10 status values, or 5 tiers). `Index Searches` stays small (4-10) and buffers remain low.
 - **Create a dedicated index anyway** when the leading column has high cardinality (thousands of `account_id` or `created_at` values). Skip Scan either degrades into thousands of `Index Searches` or the planner rejects it and falls back to a `Seq Scan`.
 
-## Build Safely and Verify
+## Build safely and verify
 
 Build production indexes online outside transaction blocks and confirm usage with `EXPLAIN (ANALYZE, BUFFERS)`:
 

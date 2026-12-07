@@ -1,8 +1,8 @@
-# pg_stat_statements Macro Triage
+# pg_stat_statements macro triage
 
 Macro optimization ranks the whole workload first to choose the query groups with the highest impact before running `EXPLAIN` on individual statements.
 
-## The Three Derived Metrics (`dM/dt`, `dM/dc`, `%M`)
+## The three derived metrics (`dM/dt`, `dM/dc`, `%M`)
 
 Most `pg_stat_statements` counters (`calls`, `plans`, `total_plan_time`, `total_exec_time`, `rows`, `shared_blks_hit`, `shared_blks_read`, `shared_blks_dirtied`, `wal_bytes`) are cumulative. Take two snapshots over an interval `dt` and compute three derivatives for each metric `M`:
 
@@ -15,14 +15,14 @@ Most `pg_stat_statements` counters (`calls`, `plans`, `total_plan_time`, `total_
    - `rows / nullif(calls, 0)`: mean rows returned (high values on OLTP often expose missing `LIMIT`).
 3. **`%M` (workload share) to prioritize:** filter `toplevel = true` so nested statements are not double-counted; target groups holding >20% of total time, buffers, dirtied blocks, or WAL.
 
-## Critical Caveats
+## Critical caveats
 
 - **Failed/timed-out queries are invisible:** statements aborted by `statement_timeout`, `lock_timeout`, or errors do **not** increment `calls`, `total_exec_time`, or `rows` (with `track_planning = on`, a query that plans then fails can still show `plans > 0, calls = 0`). Check logs and `pg_stat_activity`.
 - **`shared_blks_read` is not pure disk I/O:** many `shared_buffers` misses hit the OS page cache. Pair with `shared_blk_read_time` (`track_io_timing = on`), `pg_stat_io`, or `pg_stat_kcache`.
 - **Buffer counts are visits, not distinct pages:** hitting one page 100 times adds 100 to `shared_blks_hit`.
 - **In-flight queries and evictions:** check `pg_stat_activity` (join `query_id`) for active queries; raise `pg_stat_statements.max` if `pg_stat_statements_info.dealloc` climbs.
 
-## Server vs Extension Version Differences (PG 17, 18, 19)
+## Server vs extension version differences (PG 17, 18, 19)
 
 New columns require both the server major version and `ALTER EXTENSION pg_stat_statements UPDATE;`. Check versions, `track_planning`, and eviction health first:
 
@@ -41,7 +41,7 @@ where e.extname = 'pg_stat_statements';
 - **PG 18 (ext 1.12):** added `parallel_workers_to_launch`, `parallel_workers_launched`, `wal_buffers_full`, plus inline literal-list squashing (`IN (1, 2, 3)` and `IN (1, 2, 3, 4)` fold into one `queryid`).
 - **PG 19 (ext 1.13):** added `generic_plan_calls`, `custom_plan_calls`, plus `PARAM_EXTERN` parameter-list squashing (`IN ($1, $2)` and `IN ($1, $2, $3, $4)` fold into one `queryid`). PG 19 also sets `jit = off` by default (a server GUC change affecting baseline timings).
 
-## Two-Snapshot Workload Diff Pattern
+## Two-snapshot workload diff pattern
 
 If `pgai mon sql` (`postgresai`) is available, query historical deltas directly. Otherwise, capture two `clock_timestamp()` snapshots in `psql` keyed on `(dbid, userid, queryid, toplevel)` while guarding against `stats_reset` and `dealloc`:
 
@@ -140,7 +140,7 @@ order by generic_plan_calls desc
 limit 20;
 ```
 
-## Choosing the Next Action
+## Choosing the next action
 
 - High `calls/sec` with low `mean_ms` (<1 ms): fix application chatty loops (N+1, caching, batching) rather than tuning SQL.
 - High `mean_per_plan_ms` or `plan_ms_per_call` relative to `mean_ms`: inspect over-indexing, partition count, and prepared statements.

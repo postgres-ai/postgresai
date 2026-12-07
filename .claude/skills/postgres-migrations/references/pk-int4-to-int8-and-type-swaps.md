@@ -1,10 +1,10 @@
-# Zero-Downtime `int4` to `int8` PK/FK Swaps and Type Changes
+# Zero-downtime `int4` to `int8` PK/FK swaps and type changes
 
 Running `ALTER TABLE t ALTER COLUMN id TYPE bigint` rewrites the table and every index on `id` under `ACCESS EXCLUSIVE`. On large production tables, replace it with an expand-contract shadow column swap.
 
-## Step-by-Step `int4` to `int8` Primary Key Swap
+## Step-by-step `int4` to `int8` primary key swap
 
-### 1. Add Shadow Column
+### 1. Add shadow column
 
 For a non-null primary key, add the shadow column with `NOT NULL DEFAULT 0`. On PG 11+, this is metadata-only and sets `pg_attribute.attnotnull = true` right away, so later `ADD PRIMARY KEY USING INDEX` skips the `SET NOT NULL` full-table verification scan (promoting a nullable column instead triggers an `ACCESS EXCLUSIVE` table scan):
 
@@ -15,7 +15,7 @@ alter table events add column id_bigint bigint not null default 0;
 
 For **nullable child FKs**, omit `NOT NULL DEFAULT 0` (`event_id_bigint bigint`) so `NULL` rows stay `NULL` and never turn into `0`.
 
-### 2. Install Unconditional Sync Trigger and Backfill in Batches
+### 2. Install unconditional sync trigger and backfill in batches
 
 Install an unconditional trigger copying `NEW.id` into `NEW.id_bigint` on every `INSERT` and `UPDATE` before backfilling. Do **not** guard with `if new.id_bigint = 0`, because that skips nonzero supplied values and cannot distinguish a legitimate `id = 0`:
 
@@ -37,7 +37,7 @@ create trigger trg_sync_events_id_bigint
 
 Backfill `WHERE id_bigint IS DISTINCT FROM id` in PK-range batches of 200-1,000 rows (~100ms per transaction) with a ~100ms throttle pause between commits ([batched-backfills.md](batched-backfills.md)), using the same unconditional trigger and `IS DISTINCT FROM` filter on child FK tables. Confirm zero mismatched rows in parent and child tables before advancing.
 
-### 3. Build Indexes and Replacement Foreign Keys Concurrently
+### 3. Build indexes and replacement foreign keys concurrently
 
 Outside any transaction on a direct or session-pooled connection, build the new unique PK index and secondary indexes referencing `id`:
 
@@ -49,7 +49,7 @@ reset statement_timeout;
 
 On child tables referencing `events(id)`, widen the FK column (`event_id_bigint`, preserving nullability), build supporting indexes `CONCURRENTLY`, and add + validate FKs pointing to `events(id_bigint)` (`NOT VALID` -> `VALIDATE CONSTRAINT` in workload lock order).
 
-### 4. Audit `attnum` Bindings and All Column Dependencies Before Swapping
+### 4. Audit `attnum` bindings and all column dependencies before swapping
 
 PostgreSQL binds column-specific triggers (`UPDATE OF`, `WHEN`), `CHECK` constraints, views, RLS policies, generated columns, publication column lists, and `REPLICA IDENTITY` indexes to `pg_attribute.attnum` or relation/index OIDs. Renaming `id` -> `id_old` and `id_bigint` -> `id` leaves them bound to `id_old`.
 
@@ -71,7 +71,7 @@ order by c.relname, t.tgname;
 
 Also inventory `CHECK` constraints (`pg_constraint`), views/matviews (`pg_depend`/`pg_rewrite`), RLS policies (`pg_policy`), generated expressions (`pg_attrdef`), publication column lists (`pg_publication_rel.prattrs`), and `REPLICA IDENTITY` (`relreplident`/`indisreplident`). Record `tgenabled` (`O`, `D`, `R`, `A`) and definitions to recreate on the new `id` and compare before dropping `id_old`.
 
-### 5. Atomic Swap Transaction
+### 5. Atomic swap transaction
 
 Preconditions: app and ORM types for `id` must already be 64-bit, and pools must reconnect/flush right after cutover because cached prepared statements returning `id` fail with `"cached plan must not change result type"`.
 
@@ -119,11 +119,11 @@ Swap notes:
 - **Optional reverse sync (`id` -> `id_old`):** Install only if legacy readers still read `id_old`. Check both `int4` bounds (`if new.id between -2147483648 and 2147483647 then new.id_old := new.id; end if;`) and end the legacy-reader/rollback window before either bound is crossed.
 - **Post-swap smoke check:** Flush pools/prepared statements, then test real parent and child `INSERT`/`UPDATE` writes, including values above `2147483647`.
 
-### 6. Next-Release Cleanup
+### 6. Next-release cleanup
 
 After verifying traffic and comparing the post-swap object inventory, drop the old trigger function and `id_old` in a later release via `ALTER TABLE events DROP COLUMN id_old` without `CASCADE` ([drop-and-rename-columns.md](drop-and-rename-columns.md)).
 
-## General Type Changes
+## General type changes
 
 Use the same shadow-column pattern for any heap-rewriting type change (e.g., `json` -> `jsonb`, narrowing numeric precision). Check heap rewrites and index rebuilds under actual session settings:
 - `varchar(N)` -> `varchar(M)` (`M > N`) or `text` is metadata-only; narrowing (`M < N`) rewrites the table.

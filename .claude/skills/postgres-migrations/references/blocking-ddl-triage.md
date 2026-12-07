@@ -1,8 +1,8 @@
-# Live Blocking DDL Triage
+# Live blocking DDL triage
 
 When a migration stalls on a lock, application requests pile up behind the waiting DDL in seconds. Diagnose the lock chain and cancel the waiting DDL **first** before touching production queries.
 
-## Find Blocking Chains (`pg_blocking_pids`)
+## Find blocking chains (`pg_blocking_pids`)
 
 Run this query right away to inspect every blocked session and its immediate blockers. Using `LEFT JOIN` preserves PID `0` (a prepared 2PC transaction in `pg_prepared_xacts` that has no backend PID in `pg_stat_activity`). Check `is_root_blocker` before assuming an immediate blocker is the root of a multi-hop chain:
 
@@ -68,7 +68,7 @@ where coalesce(l.pid, 0) != pg_backend_pid()
 order by l.granted, l.waitstart nulls last, a.query_start;
 ```
 
-## Safe Triage Order
+## Safe triage order
 
 1. **Cancel the waiting DDL first.** Run `SELECT pg_cancel_backend(ddl_pid);`. Dropping the waiting `ACCESS EXCLUSIVE` or `SHARE ROW EXCLUSIVE` request clears every queued `SELECT`, `INSERT`, and `UPDATE` behind it without disrupting live application traffic.
 2. **Inspect the root blocker (`is_root_blocker = true`):**
@@ -78,6 +78,6 @@ order by l.granted, l.waitstart nulls last, a.query_start;
    - **Anti-wraparound autovacuum (`(to prevent wraparound)`):** Do **not** terminate it unless you understand XID wraparound headroom; PostgreSQL restarts it right away. Reschedule the DDL after the vacuum finishes.
 3. **Never use `kill -9` on a PostgreSQL backend.** `SIGKILL` crashes the PostgreSQL instance and triggers crash recovery. Try `pg_cancel_backend()` first on active queries, then `pg_terminate_backend()` if needed.
 
-## Prevent Silent Lock Timeouts Next Time
+## Prevent silent lock timeouts next time
 
 To capture DDL `lock_timeout` blockers in PostgreSQL logs, enable `log_lock_waits = on` and set `deadlock_timeout` below `lock_timeout` in the migration session (or observe `pg_blocking_pids()` from a separate session **while the DDL is actively waiting**, not after `55P03` fires). See [lock-timeout-and-retries.md](lock-timeout-and-retries.md) for the full setup, `PGC_SUSET` parameter grants, and why PG 18/19 `log_lock_failures` does not log DDL timeouts.

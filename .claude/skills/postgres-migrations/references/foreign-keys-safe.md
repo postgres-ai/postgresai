@@ -1,8 +1,8 @@
-# Foreign Keys Without Deadlocks or Downtime
+# Foreign keys without deadlocks or downtime
 
 Foreign keys lock **two tables at once**: the referencing (child) table and the referenced (parent) table. Adding or dropping a foreign key without `NOT VALID` and aligned lock ordering causes table-scan stalls or AB-BA deadlocks with normal application traffic.
 
-## Foreign Key Lock Modes (Child and Parent)
+## Foreign key lock modes (child and parent)
 
 Exact locks on both tables: `ADD CONSTRAINT ... FOREIGN KEY (...) NOT VALID` acquires `SHARE ROW EXCLUSIVE` on **both** the referencing child and referenced parent; `VALIDATE CONSTRAINT` takes `SHARE UPDATE EXCLUSIVE` on the child and `ROW SHARE` on the parent; `DROP CONSTRAINT` takes `ACCESS EXCLUSIVE` on **both** child and parent.
 
@@ -15,7 +15,7 @@ Exact locks on both tables: `ADD CONSTRAINT ... FOREIGN KEY (...) NOT VALID` acq
 
 Watch out for `DROP CONSTRAINT`: dropping a foreign key acquires `ACCESS EXCLUSIVE` on **both** child and parent, blocking even `SELECT` queries on the parent table if it queues.
 
-## Reducing AB-BA Deadlocks (`reverse_lock_order`)
+## Reducing AB-BA deadlocks (`reverse_lock_order`)
 
 Many application transactions lock the parent row first and then modify the child row. When you run `ALTER TABLE child ADD CONSTRAINT ...` or `ALTER TABLE child DROP CONSTRAINT ...`, PostgreSQL locks the **child** table first and the **parent** table second. Opposite lock acquisition order triggers AB-BA deadlocks under concurrent load.
 
@@ -62,17 +62,17 @@ commit;
 
 For `deadlock_timeout` / `log_lock_waits` privilege grants (`PGC_SUSET`), why `log_lock_failures` does not log DDL timeouts, and how to observe blockers while a DDL attempt is actively waiting, see [lock-timeout-and-retries.md](lock-timeout-and-retries.md).
 
-## Index Ordering and Table Drops
+## Index ordering and table drops
 
 - **Index before FK (workload check):** Run `CREATE INDEX CONCURRENTLY` on the child referencing column(s) **before** adding the foreign key when parent rows are deleted or have key updates, or when queries filter or join the child by the FK. Match the FK's column order, operator class, and collation so PostgreSQL uses the index instead of scanning the child table.
 - **Drop FK before index:** Do not drop a foreign key's supporting index while the foreign key still exists.
 - **Drop FKs before `DROP TABLE`:** Before dropping a parent table, drop every incoming foreign key one-by-one in separate `lock_timeout`-retried transactions. Do not use `DROP TABLE parent CASCADE`, which silently grabs `ACCESS EXCLUSIVE` across every referencing table in unpredictable order.
 
-## Partitioned Tables (PG 18+ Improvement)
+## Partitioned tables (PG 18+ improvement)
 
 PostgreSQL 18 adds support for `ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID` on a **referencing** partitioned table. On PG 17, `NOT VALID` foreign keys are rejected when the **referencing** (child) table is partitioned, so you must validate child rows beforehand or add constraints per child partition before attaching.
 
-## Inspect Unvalidated and Incoming Foreign Keys
+## Inspect unvalidated and incoming foreign keys
 
 Check for unvalidated foreign keys or all incoming references before dropping a table or index:
 

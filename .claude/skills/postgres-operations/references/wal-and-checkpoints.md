@@ -1,8 +1,8 @@
-# WAL and Checkpoints
+# WAL and checkpoints
 
 Every data change writes to `$PGDATA/pg_wal` before commit. Misconfigured checkpoints or stalled WAL consumers create two operational failures: `pg_wal` fills the disk and crashes PostgreSQL, or frequent checkpoints flood disks with full-page writes and stall OLTP latency.
 
-## Diagnosing a Growing `pg_wal` Directory
+## Diagnosing a growing `pg_wal` directory
 
 Inspect filesystem headroom, WAL generation rate, and consumer state (`pg_replication_slots`, `pg_stat_archiver`) before acting. Check these four causes in order:
 
@@ -11,7 +11,7 @@ Inspect filesystem headroom, WAL generation rate, and consumer state (`pg_replic
 3. **Excessive `wal_keep_size`:** Legacy setting left high from pre-slot setups. Lower it when physical replicas use replication slots or WAL archiving.
 4. **High `max_wal_size` and `checkpoint_timeout`:** `max_wal_size` is a **soft target**, not a hard ceiling; WAL volume can temporarily exceed it during write spikes or slow checkpoints. A manual `CHECKPOINT;` recycles old segments only when no archiver backlog, replication slot, or `wal_keep_size` pins them; it cannot free WAL still required by an archive queue or slot.
 
-## Live Checkpointer, Archiver, and WAL Diagnostics
+## Live checkpointer, archiver, and WAL diagnostics
 
 Inspect checkpointer counters and archiver health on PG 17+ (`pg_stat_checkpointer` was split out from `pg_stat_bgwriter` in PG 17):
 
@@ -79,7 +79,7 @@ order by s.wal_bytes desc
 limit 15;
 ```
 
-## Checkpoint and WAL Tuning
+## Checkpoint and WAL tuning
 
 Start with these settings for write-heavy OLTP (all reloadable without restart except `wal_buffers`, which requires a restart):
 
@@ -89,7 +89,7 @@ Start with these settings for write-heavy OLTP (all reloadable without restart e
 - **`wal_compression = 'lz4'`** or **`'zstd'`**. Compresses full-page images (FPIs) in WAL, often cutting WAL volume 30-60% at modest CPU cost. On PG 19+, `wal_compression = on` picks the best compiled algorithm.
 - **`wal_buffers = '64MB'`** (requires restart; `-1` auto-tunes up to 16 MB; explicit 64 MB helps high-concurrency write bursts; watch `pg_stat_statements.wal_buffers_full` on PG 18+).
 
-## Reducing Full-Page Writes (FPI)
+## Reducing full-page writes (FPI)
 
 With `full_page_writes = on` (do not disable this in production, because it protects against torn 8 KiB pages after a crash), the first modification to any page after each checkpoint logs the entire 8 KiB page to WAL. To cut FPI volume:
 

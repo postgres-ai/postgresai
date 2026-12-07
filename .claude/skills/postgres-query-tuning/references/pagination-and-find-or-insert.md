@@ -1,8 +1,8 @@
-# Keyset Pagination, N+1 Elimination, and Find-or-Insert
+# Keyset pagination, N+1 elimination, and find-or-insert
 
 Application query patterns often hurt PostgreSQL more than missing indexes. Fix pagination depth, chatty loops, and bloated upsert patterns directly in SQL.
 
-## Keyset (Cursor) Pagination vs `OFFSET`
+## Keyset (cursor) pagination vs `OFFSET`
 
 `OFFSET N LIMIT 20` forces PostgreSQL to scan, sort, and discard `N` rows on every page request. Page 5,000 (`OFFSET 100000`) touches 100,020 rows and shifts items across pages whenever concurrent inserts arrive.
 
@@ -37,7 +37,7 @@ Preconditions and rules for reliable keyset pagination:
 - **Match sort direction and comparator:** descending pagination (`ORDER BY created_at DESC, id DESC`) uses `<`; **forward ascending pagination** (`ORDER BY created_at ASC, id ASC`) uses `>` (`(created_at, id) > ($2, $3)`). Both columns in a row-value tuple must sort in the same direction for `Index Cond` pushdown. For mixed directions (`created_at DESC, id ASC`), expand to `(created_at < $2) OR (created_at = $2 AND id > $3)` and verify `Index Cond` in `EXPLAIN (ANALYZE, BUFFERS)`.
 - **Constant cost:** buffers stay O(log N) on page 10,000 just like page 1.
 
-## Eliminating N+1 Query Loops
+## Eliminating N+1 query loops
 
 Running `SELECT ... FROM items WHERE order_id = $1` 500 times inside an application loop multiplies network round trips, `pg_stat_statements` QPS, and `LWLock:LockManager` overhead.
 
@@ -67,7 +67,7 @@ from payload p
 where i.item_id = p.item_id;
 ```
 
-## Find-or-Insert Without Dead-Tuple Bloat
+## Find-or-insert without dead-tuple bloat
 
 Consider reading a row by unique key and inserting it only if missing, returning the row in one statement.
 
@@ -83,7 +83,7 @@ on conflict (name) do update set name = excluded.name
 returning id, name;
 ```
 
-### PG 17 and PG 18: Select-First CTE with Race-Safe Fallback
+### PG 17 and PG 18: select-first CTE with race-safe fallback
 
 Try `SELECT` first so existing-row hits do zero writes and burn zero sequence values. Keep `ON CONFLICT DO UPDATE` only as the fallback for the rare concurrent race window between `SELECT` and `INSERT`, so the statement still returns a row under contention:
 
@@ -109,7 +109,7 @@ union all
 select id, name from inserted;
 ```
 
-### PG 19+: Native `INSERT ... ON CONFLICT DO SELECT`
+### PG 19+: native `INSERT ... ON CONFLICT DO SELECT`
 
 PostgreSQL 19 adds native `ON CONFLICT DO SELECT [FOR UPDATE | SHARE]`, returning existing rows directly with **zero dead tuples** and **zero dummy-update WAL bloat** on conflict hits:
 

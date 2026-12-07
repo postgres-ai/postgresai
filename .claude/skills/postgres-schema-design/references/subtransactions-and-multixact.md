@@ -1,8 +1,8 @@
-# Subtransactions and Multixact Pitfalls
+# Subtransactions and MultiXact pitfalls
 
 Avoid subtransactions in high-TPS OLTP code paths. They look harmless in application frameworks and PL/pgSQL functions, but they create severe lock cliffs under load.
 
-## Where Hidden Subtransactions Come From
+## Where hidden subtransactions come from
 
 A subtransaction starts whenever a transaction creates a partial rollback boundary:
 - Explicit SQL `SAVEPOINT sp_name` / `ROLLBACK TO SAVEPOINT sp_name`.
@@ -11,16 +11,16 @@ A subtransaction starts whenever a transaction creates a partial rollback bounda
 
 Each subtransaction that performs a write (or takes a row lock) consumes its own transaction ID (`subxid`).
 
-## Why Subtransactions Stall Production
+## Why subtransactions stall production
 
 1. **The 64-subxid `PGPROC` overflow cliff (not nesting depth):** Each backend caches at most 64 `subxid` values in its shared-memory `PGPROC` array. A sequential loop of 65 `SAVEPOINT` -> write -> `RELEASE SAVEPOINT` blocks has nesting depth 1, yet every subcommitted write savepoint keeps its `subxid` slot until top-level `COMMIT` or `ROLLBACK`. Before a backend overflows those 64 entries, rolling back a savepoint pops and frees its cached `subxid` slot. Once the cache overflows (`subxidStatus.overflowed`), the overflow state persists until top-level `COMMIT` or `ROLLBACK`, even if later savepoints roll back.
 2. **`LWLock:SubtransSLRU` contention:** Overflow does not force every tuple visibility check into `pg_subtrans`. Only visibility checks for XIDs inside a snapshot's active window that cannot be resolved from the non-overflowed array must look up parent XIDs in the `pg_subtrans` SLRU cache. Under high TPS with concurrent writers, those lookups queue on `LWLock:SubtransSLRU` (and `LWLock:SubtransBuffer` during SLRU I/O waits) and throughput collapses.
 3. **Standby and replica degradation (`KnownAssignedXids` overflow):** Hot standbys reconstruct snapshots from WAL using `KnownAssignedXids`. When primary transactions overflow their 64-subxid cache (or long-running primary transactions overlap with heavy subtransaction traffic and overflow `KnownAssignedXids`), standby snapshot checks fall back to repeated `pg_subtrans` SLRU lookups to map subxids to top-level parents. Read-only replicas can suffer severe query stalls and `LWLock:SubtransSLRU` waits even while the primary appears only moderately loaded.
 4. **Unexpected `MultiXactId` growth:** Subtransactions combined with row locking (`SELECT ... FOR UPDATE` or `SELECT ... FOR SHARE`) do not invariably allocate a `MultiXactId`. MultiXacts are created when **overlapping lockers** lock the same tuple, for example when multiple concurrent sessions hold `FOR SHARE` / `FOR KEY SHARE`, or when a top-level transaction and its own subtransaction both lock the same row. Heavy overlapping locks drive contention in `MultiXactOffset` and `MultiXactMember` SLRUs.
 
-## Schema and Query Fixes
+## Schema and query fixes
 
-### Replace `SAVEPOINT` Upsert Loops with Bloat-Free Find-or-Insert
+### Replace `SAVEPOINT` upsert loops with bloat-free find-or-insert
 
 Avoid catching `unique_violation` inside a `BEGIN ... EXCEPTION` loop or ORM `SAVEPOINT` retry. Also avoid replacing it with a bare `INSERT ... ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id`: that dummy `UPDATE` writes a dead tuple, generates WAL, and burns a sequence value on every conflict hit even when nothing changed. Even PG 19 `ON CONFLICT DO SELECT` still burns sequence values on conflict because `DEFAULT`/`IDENTITY` evaluates before conflict detection.
 
@@ -69,13 +69,13 @@ returning id;
 
 Add `FOR UPDATE` or `FOR SHARE` after `DO SELECT` when the caller must lock the existing row in the same transaction.
 
-### Move Checks Before DML and Disable Nested Savepoints
+### Move checks before DML and disable nested savepoints
 
 - Validate foreign keys, input bounds, and state transitions before writing rather than relying on `BEGIN ... EXCEPTION` rollback paths.
 - In Django, pass `savepoint=False` to nested `transaction.atomic(savepoint=False)` calls when partial rollback is not needed.
 - Do not wrap `lock_timeout` DDL retries inside a `SAVEPOINT` loop; run each DDL attempt as its own top-level transaction outside any outer `BEGIN`.
 
-## Monitoring SLRU Pressure and Version Changes
+## Monitoring SLRU pressure and version changes
 
 Run this read-only catalog query on PG 17+ twice over a fixed interval (for example, 60 seconds apart) and compare **deltas** rather than relying on lifetime totals:
 

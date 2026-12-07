@@ -1,8 +1,8 @@
-# Naming Conventions and Schema Hygiene
+# Naming conventions and schema hygiene
 
 Consistent identifiers prevent quoting bugs, broken ORM migrations, and fragile monitoring dashboards. Clean collation hygiene prevents `pg_upgrade` surprises.
 
-## Lowercase `snake_case` Instead of Quoted Mixed Case
+## Lowercase `snake_case` instead of quoted mixed case
 
 PostgreSQL folds every unquoted identifier to lowercase (`OrderItems` becomes `orderitems`), while double-quoted identifiers preserve exact case (`"OrderItems"`).
 
@@ -10,7 +10,7 @@ PostgreSQL folds every unquoted identifier to lowercase (`OrderItems` becomes `o
 - Avoid mixed-case, space-containing, or punctuation-heavy names (`"UserId"`, `"first name"`). Once created, every SQL query, migration tool, and BI report must quote them.
 - Keep identifiers well under PostgreSQL's 63-byte `NAMEDATALEN - 1` limit so auto-generated sequence and constraint suffixes do not truncate and collide.
 
-## Avoid Reserved SQL Keywords
+## Avoid reserved SQL keywords
 
 Do not name tables or columns after reserved SQL keywords. They force quoting in ad-hoc queries and break simple code generators:
 
@@ -25,7 +25,7 @@ Do not name tables or columns after reserved SQL keywords. They force quoting in
 
 (`VALUES` is a column-name keyword rather than a fully reserved keyword in PostgreSQL, though avoiding ambiguous SQL clause names still keeps queries readable.) Pick plural or singular table names consistently across the whole schema; plural names like `orders`, `customers`, and `invoices` avoid most singular reserved-word collisions (`user`, `order`, `group`).
 
-## Explicit Constraint and Index Naming
+## Explicit constraint and index naming
 
 PostgreSQL auto-generates names for inline constraints and unnamed indexes, which makes later `DROP CONSTRAINT`, `VALIDATE CONSTRAINT`, and error parsing unpredictable across environments. Name every constraint and index explicitly using one convention:
 
@@ -54,11 +54,11 @@ create table order_items (
 create index order_items_order_id_idx on order_items (order_id);
 ```
 
-## Collation Determinism, PG 18 Foreign Keys, and Version Drift
+## Collation determinism, PG 18 foreign keys, and version drift
 
 Non-deterministic collations (such as case-insensitive ICU collations) treat distinct byte strings as equal, which complicates indexing, uniqueness, and upgrades.
 
-### PG 18 Foreign Key Collation Rule
+### PG 18 foreign key collation rule
 
 In **PG 18+**, PostgreSQL accepts a `FOREIGN KEY` when **both sides use deterministic collations (even with different collation names)** OR when **both sides use the exact same non-deterministic collation**. A `FOREIGN KEY` fails only when at least one side is non-deterministic and the two collations differ.
 
@@ -67,11 +67,11 @@ Follow these rules for text keys:
 - **Avoid mixing a non-deterministic collation with a different collation across a `FOREIGN KEY`** (keep matching collations across joins too so equality predicates use indexes without explicit `COLLATE` casts).
 - **Normalize case-insensitive values explicitly** (for example, store `lower(email)` enforced by `CHECK (email = lower(email))`, or create a functional unique index on `(lower(email))`) instead of attaching non-deterministic collations to primary keys.
 
-### Separate Issue: Collation-Version Drift
+### Separate issue: collation-version drift
 
 Collation-version drift occurs when OS (`glibc`) or ICU libraries change sort order under an existing collation name. Before refreshing recorded versions, **rebuild every affected index, check constraint, and partitioned table** (`REINDEX` / re-validate), then run `ALTER DATABASE <db> REFRESH COLLATION VERSION;` (for database default collation drift) and `ALTER COLLATION <schema>.<collname> REFRESH VERSION;` (for explicit `pg_collation` drift). Refreshing the recorded version without rebuilding hides corrupted B-trees instead of fixing them.
 
-## Audit Identifier Hygiene, FK Collations, and Version Drift
+## Audit identifier hygiene, FK collations, and version drift
 
 Run this read-only catalog query to find quoted uppercase/space identifiers and non-deterministic collations on user columns:
 

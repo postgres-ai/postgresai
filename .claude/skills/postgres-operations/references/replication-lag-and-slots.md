@@ -1,8 +1,8 @@
-# Replication Lag and Replication Slots
+# Replication lag and replication slots
 
 Streaming replication moves WAL through four stages: primary `walsender` sends bytes, standby `walreceiver` writes them to OS cache, standby flushes them to disk, and the startup process replays them into data files. Measure lag per stage so you troubleshoot the right host and subsystem.
 
-## Measuring Streaming Replication Lag
+## Measuring streaming replication lag
 
 Run this query on the origin primary to measure end-to-end lag per stage in bytes and time. On a cascading standby, `pg_stat_replication` reports **downstream hop lag only** (relative to WAL already on that intermediate standby, not the origin primary); because a cascading standby's `walsender` can forward **received** WAL ahead of local replay, recovery nodes compare against `greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())`:
 
@@ -53,7 +53,7 @@ left join pg_stat_wal_receiver wr on true;
 
 Do **not** treat `pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()` as zero replication lag. Equal receive and replay LSNs prove only that the standby has applied what it has **received**; both stay equal indefinitely while the standby is disconnected as the primary continues advancing. Check `pg_stat_wal_receiver` (`status = 'streaming'` and recent `last_msg_receipt_time`) for receiver freshness. Measure true end-to-end lag from `pg_stat_replication` on the origin primary (on a cascading standby, `pg_stat_replication` shows **downstream hop lag only**), by comparing the origin primary's `pg_current_wal_lsn()` against the leaf standby's `pg_last_wal_replay_lsn()`, or via an applied heartbeat timestamp written on the origin primary and read on the leaf standby (which also avoids stale `pg_last_xact_replay_timestamp()` values during quiet periods).
 
-## Inspecting Replication Slots and Logical Lag
+## Inspecting replication slots and logical lag
 
 Check physical and logical slots on the primary for WAL retention and invalidation status:
 
@@ -79,7 +79,7 @@ from pg_replication_slots s, cur
 order by pg_wal_lsn_diff(cur.lsn, s.restart_lsn) desc nulls last;
 ```
 
-## Pinpointing Common Lag Causes
+## Pinpointing common lag causes
 
 Match the lagging stage to the bottleneck:
 
@@ -90,7 +90,7 @@ Match the lagging stage to the bottleneck:
   - **Standby I/O saturation:** Heavy read queries on the standby compete with the startup process for disk IOPS and shared buffers. Set `recovery_prefetch = try` (default) and verify `maintenance_io_concurrency`.
   - **Recovery conflicts:** Long-running read queries on the standby pause WAL replay up to `max_standby_streaming_delay` (default `30s`) before cancelling the query. Enable `log_recovery_conflict_waits = on` and check `pg_stat_database_conflicts` to spot stalled replay. Use `hot_standby_feedback = on` cautiously (it can pin primary `xmin` and bloat the primary).
 
-## Protecting the Primary Disk
+## Protecting the primary disk
 
 Configure hard guardrails on every production replication slot, sized against filesystem headroom, WAL generation rate, and consumer state:
 
@@ -98,7 +98,7 @@ Configure hard guardrails on every production replication slot, sized against fi
 - **`idle_replication_slot_timeout` (PG 18+):** Invalidates slots that stay inactive past the threshold (for example, `'1d'`), cleaning up abandoned logical subscribers or decommissioned standbys.
 - **Checkpoint evaluation timing:** Both slot size and idle invalidation are evaluated at **checkpoints** (not instantaneously), so leave extra disk headroom for WAL written between checkpoints.
 
-## PG 19 Replication Features
+## PG 19 replication features
 
 - **`pg_stat_recovery`:** System view exposing standby recovery progress and state.
 - **`pg_stat_replication_slots.mem_exceeded_count`:** Counts how often logical decoding exceeded `logical_decoding_work_mem` and spilled or streamed transactions.

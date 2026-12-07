@@ -1,12 +1,12 @@
-# Build and Test Suites
+# Build and test suites
 
 Build PostgreSQL with assertions enabled from the start so internal invariant violations fail loudly instead of silently corrupting state.
 
-## Assertion Builds
+## Assertion builds
 
 Use Meson on PG 16+ (the primary upstream build system) or autotools when matching an older branch or packaging layout.
 
-### Meson (Recommended)
+### Meson (recommended)
 
 ```bash
 meson setup build \
@@ -44,7 +44,7 @@ Verify the exact binary you invoke rather than relying on `PATH` or a directory 
 "$PWD/inst/bin/psql" --version
 ```
 
-## Disposable Clusters
+## Disposable clusters
 
 Run every investigation against an isolated cluster in a private `mktemp -d` scratch directory with its own worker-specific port and Unix socket directory. Enable `set -euo pipefail` so an `initdb` failure stops before `pg_ctl` runs:
 
@@ -74,7 +74,7 @@ rm -rf "$WORKDIR"
 
 Never run `pkill postgres` or `killall`, which can terminate unrelated clusters or test runs on the same host.
 
-## Choosing the Right Test Suite
+## Choosing the right test suite
 
 Match the test suite to the failure mode:
 
@@ -82,7 +82,7 @@ Match the test suite to the failure mode:
 - **Isolation (`isolation`):** Multi-session concurrency, locking, snapshots, MVCC visibility, and cross-session cache invalidation. Uses explicit step permutations instead of timing assumptions.
 - **TAP (`perl` / `prove`):** Multi-process orchestration, server restarts, crash recovery, WAL replay, streaming/logical replication, `pg_dump`, `pg_upgrade`, and CLI tools.
 
-### Running Focused vs Full Suites
+### Running focused vs full suites
 
 Run targeted checks while iterating, then run full affected suites before finalizing a patch. Name the exact suites you ran in your report instead of calling a subset `check-world`.
 
@@ -110,7 +110,7 @@ make -C src/test/recovery check PROVE_TESTS="t/027_stream_regress.pl"
 
 Do not pass `TESTS=...` to `make -C src/test/regress check` or `make -C src/test/isolation check`: both `check` targets run their full schedules and ignore `TESTS`. Tests that rely on shared regression fixtures (such as `join`) fail on a fresh database unless you include their prerequisites from `src/test/regress/parallel_schedule` for your branch (for example, `TESTS="test_setup create_index create_misc join"`). For a single regression test under Meson, run `build/src/test/regress/pg_regress` with `--bindir`, `--dlpath=build/src/test/regress` (so `test_setup` can load `regress.so`), `--inputdir=src/test/regress`, `--outputdir`, `--host`, and `--port` against your disposable server (or pass a custom schedule). Report the exact target you actually ran.
 
-## Registering New Tests
+## Registering new tests
 
 Register every new test file where the build system expects it, or Meson and autotools runs will silently skip it:
 
@@ -121,7 +121,7 @@ Register every new test file where the build system expects it, or Meson and aut
 - **New test module directory:** Add the directory to the parent `Makefile` (`SUBDIRS`) and parent `meson.build` (`subdir(...)`).
 - **Injection points:** Guard tests that rely on injection points cleanly and note the `-Dinjection_points=true` requirement in your patch submission.
 
-## Style and Hygiene Checks
+## Style and hygiene checks
 
 PostgreSQL enforces strict formatting and header hygiene. Run these checks before generating final patch files:
 

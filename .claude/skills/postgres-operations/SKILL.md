@@ -13,11 +13,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Production Operations
+# PostgreSQL production operations
 
 Practical day-2 runbooks, live diagnostic SQL, and configuration baselines for PostgreSQL 17, 18, and 19.
 
-## Never Generate
+## Never generate
 
 - **`VACUUM FULL` on live production tables.** Takes `ACCESS EXCLUSIVE` for the full rewrite and needs up to 2x disk. Use `REINDEX CONCURRENTLY`, `pg_repack`/`pg_squeeze`, or PG 19 `REPACK (CONCURRENTLY)`.
 - **`VACUUM FREEZE` during wraparound emergencies.** Freezing recent tuples adds I/O and WAL. Clear the horizon blocker and run ordinary `VACUUM (VERBOSE)`.
@@ -27,7 +27,7 @@ Practical day-2 runbooks, live diagnostic SQL, and configuration baselines for P
 - **`REINDEX CONCURRENTLY` with a short `lock_timeout`.** Waiting for open writers aborts the swap and leaves an invalid `_ccnew` index. Use `lock_timeout = 0` for the reindex session.
 - **Blind `fs.file-max = 262144`.** Modern Linux 5.x/6.x kernels default much higher; check `sysctl fs.file-max` first and raise only if lower.
 
-## Hard Rules
+## Hard rules
 
 - **Do not disable `autovacuum` globally.** Tune per-table scale factors and cost limits; anti-wraparound vacuums still trigger and hit harder later.
 - **Check all four `xmin` horizon blockers:** long/`idle in transaction` sessions (`backend_xmin` and `backend_xid`), replication slots, 2PC prepared transactions, and standbys with `hot_standby_feedback = on`.
@@ -38,7 +38,7 @@ Practical day-2 runbooks, live diagnostic SQL, and configuration baselines for P
 - **Set `jit = off` on PG 17 and PG 18 OLTP clusters** (default in PG 19).
 - **Keep data checksums on and drill PITR restores** on an isolated host with `standby.signal` removed and `archive_mode = off`.
 
-## Reference Guide
+## Reference guide
 
 Load only the reference file that matches your current symptom or decision:
 
@@ -55,7 +55,7 @@ Load only the reference file that matches your current symptom or decision:
 | New cluster or OLTP tuning baseline across PG 17, 18, and 19 (cgroup memory, Linux kernel/HugePages, logging, `pg_file_settings` audit) | [references/oltp-config-baseline.md](references/oltp-config-baseline.md) |
 | Restore to yesterday (PITR drill), parallel `pg_dump`/`pg_restore`, PG 18/19 stats export, PG 17 incremental `pg_basebackup`, `pgBackRest`, or offline data checksums | [references/backup-restore-and-checksums.md](references/backup-restore-and-checksums.md) |
 
-## Cross-Skill Handoffs
+## Cross-skill handoffs
 
 - **`LWLock:SubtransSLRU` stalls / 64-subxid overflow:** `postgres-schema-design` (`references/subtransactions-and-multixact.md`).
 - **`LWLock:LockManager` storms on prepared statements over partitions:** `postgres-query-tuning` (`references/prepared-statements-and-generic-plans.md`).

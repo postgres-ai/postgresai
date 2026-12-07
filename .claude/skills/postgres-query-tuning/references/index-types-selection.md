@@ -1,8 +1,8 @@
-# Choosing Index Types and Inspecting Tuple Sparseness
+# Choosing index types and inspecting tuple sparseness
 
 Start with B-tree for standard OLTP predicates. Switch to GIN, GiST, BRIN, or Hash only when the data type, operator, or storage pattern requires it.
 
-## Index Type Selection Matrix
+## Index type selection matrix
 
 | Type | Best For | Key Caveats and PG 17-19 Notes |
 |---|---|---|
@@ -12,9 +12,9 @@ Start with B-tree for standard OLTP predicates. Switch to GIN, GiST, BRIN, or Ha
 | **BRIN** | Huge (tens/hundreds of GB) append-only tables with strong value locality per block range (`created_at`, monotonic `id`) | Tiny size (KB vs GB), summarizing index that allows HOT updates when changed columns appear only in summarizing indexes, PG 17 adds parallel BRIN build. Weak on scattered rows. |
 | **Hash** | Equality-only (`=`) on wide keys (long text/URLs) where B-tree key size is excessive | WAL-logged since PG 10, but no sorting, no ranges, no `UNIQUE`, no `INCLUDE`, no multi-column support. Rarely needed over B-tree. |
 
-## Practical Notes on GIN and BRIN
+## Practical notes on GIN and BRIN
 
-### GIN Operator Classes for `jsonb`
+### GIN operator classes for `jsonb`
 
 Default `jsonb_ops` indexes every key and value separately, supporting `@>`, `?`, `?|`, and `?&`. If your queries only use `@>` containment (or `@?` / `@@` jsonpath), use `jsonb_path_ops`:
 
@@ -28,7 +28,7 @@ reset statement_timeout;
 
 `jsonb_path_ops` produces a much smaller index (often 2-5x smaller) with faster searches and lower write cost. If write latency spikes on a busy GIN table, inspect `gin_pending_list_limit` (default 4 MB) or test `WITH (fastupdate = off)` to trade steady write cost for predictable latency.
 
-### BRIN Summaries and Block Locality
+### BRIN summaries and block locality
 
 BRIN effectiveness depends on how tightly values cluster within each block range (`pages_per_range`, default 128 pages = 1 MiB) and on the chosen operator class (`minmax`, `minmax_multi`, `inclusion`, or `bloom`):
 
@@ -51,7 +51,7 @@ limit 20;
 
 Use `pages_per_range = 32` or `16` for tighter pruning on time-series tables. Summarize trailing ranges via autovacuum (`autosummarize = on`) or `brin_summarize_new_values()`.
 
-## Inspecting Tuple Sparseness via `ctid`
+## Inspecting tuple sparseness via `ctid`
 
 Even with a healthy B-tree `Index Scan`, a query returning 10 rows can touch 13+ buffers (104+ KiB) if those 10 tuples live on 10 different 8 KiB heap pages. Inspect physical locations with the hidden `ctid` system column (`(block_number, tuple_offset)`):
 
@@ -79,7 +79,7 @@ where user_id = 101469;
 
 Do not run `WHERE tid_block(ctid) = 1274` on a huge table in production without expecting a `Seq Scan` (`ctid` cannot be indexed; only direct `WHERE ctid = '(1274,12)'` or `ctid >= '(1274,0)' AND ctid < '(1275,0)'` uses a fast `Tid Scan` / `Tid Range Scan`).
 
-### Fixing Severe Tuple Sparseness
+### Fixing severe tuple sparseness
 
 1. **Covering index (`INCLUDE`):** switch from `Index Scan` to `Index Only Scan` to avoid heap pages altogether (best when `INCLUDE` columns are narrow and immutable).
 2. **Table maintenance and partitioning:** remove bloat (`pg_repack` or PG 19 `REPACK (CONCURRENTLY)`) and partition by time or tenant to tighten locality.

@@ -1,8 +1,8 @@
-# Backup, Restore, and Data Checksums
+# Backup, restore, and data checksums
 
 A backup is reliable only after you restore it on an isolated host and verify data integrity and recovery time. Use physical backups plus WAL archiving for Point-in-Time Recovery (PITR) in production, and logical dumps for selective exports, schema snapshots, or cross-version migrations.
 
-## Fast Logical Backups (`pg_dump` / `pg_restore`)
+## Fast logical backups (`pg_dump` / `pg_restore`)
 
 Use directory format (`-Fd`) with parallel workers (`-j`) instead of plain SQL (`pg_dump > dump.sql`) for large databases. Export cluster globals (`pg_dumpall --globals-only`) for roles and tablespaces:
 
@@ -34,7 +34,7 @@ Logical dump caveats:
 - **Snapshot `xmin` pinning:** `pg_dump` holds a long repeatable-read snapshot, pinning primary `xmin`. If offloading to a dedicated standby (`hot_standby_feedback = off`, high `max_standby_streaming_delay`), confirm no needed data is `UNLOGGED`.
 - **Verification:** Run `pg_restore --exit-on-error` and verify row counts, objects, and invariants before trusting the dump.
 
-## Physical Backups and Complete PITR Restore Drills
+## Physical backups and complete PITR restore drills
 
 - **PG 17+ native incremental backups:** Enable `summarize_wal = on`, take a full `pg_basebackup`, take incrementals referencing the prior manifest, verify every backup, then combine before restoring:
 
@@ -65,7 +65,7 @@ pg_verifybackup /backups/restored_pgdata
   5. Start PostgreSQL, verify recovery hits the target timestamp/LSN in logs, check application invariants (known committed transaction and row counts), and record RPO and RTO against SLA.
 - **Synchronous standby caveat:** Before stopping a synchronous standby, check `synchronous_standby_names` and `synchronous_commit`. Stopping the last required standby stalls primary commits until quorum returns or `synchronous_standby_names` changes.
 
-## Data Checksums
+## Data checksums
 
 WAL carries its own CRC checksums, while data page checksums verify table and index pages against silent disk or controller corruption. CPU overhead is small (~2% in OLTP benchmarks) and catches storage corruption early.
 
@@ -81,7 +81,7 @@ show data_checksums;
 
 Check offline with `pg_controldata -D "$PGDATA" | grep checksum` (`Data page checksum version: 1` means enabled; `0` means disabled) or `pg_checksums -D "$PGDATA" --check --progress` (PostgreSQL must be stopped).
 
-## Enabling Data Checksums Safely (Pre-PG 18)
+## Enabling data checksums safely (pre-PG 18)
 
 `pg_checksums --enable` requires the target node to be cleanly shut down and rewrites every data file sequentially (~1 GiB/s on NVMe, ~17 minutes per TiB).
 

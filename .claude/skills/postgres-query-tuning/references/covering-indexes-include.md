@@ -1,8 +1,8 @@
-# Covering Indexes (`INCLUDE`) and Index-Only Scans
+# Covering indexes (`INCLUDE`) and index-only scans
 
 An `Index Scan` traverses the B-tree and then fetches each matching heap page to read columns outside the index and check tuple visibility. When rows are scattered across pages, heap fetches dominate buffer counts. A covering index enables an `Index Only Scan`.
 
-## How `INCLUDE` Works
+## How `INCLUDE` works
 
 Use `INCLUDE (col1, col2)` to store non-key payload columns only in B-tree leaf pages, leaving upper branch pages small and unchanged:
 
@@ -30,12 +30,12 @@ Why `INCLUDE` works better than appending payload columns to the key list:
 - **Preserves `UNIQUE` semantics:** `CREATE UNIQUE INDEX ... ON accounts (email) INCLUDE (id, status)` enforces uniqueness on `email` alone while covering `id` and `status`.
 - **No B-tree operator class needed:** `INCLUDE` accepts data types that lack B-tree ordering operators (such as core `point`, `box`, `polygon`, or `circle`).
 
-### Size, Error, and Deduplication Tradeoffs
+### Size, error, and deduplication tradeoffs
 
 - **Index-tuple size errors:** wide `INCLUDE` values (such as long `text` or large `jsonb`) do not merely inflate leaf pages and accelerate splits. If an included value exceeds B-tree's maximum index tuple size (~2,704 bytes on 8 KiB pages, after compression), future `INSERT` or `UPDATE` statements fail with `index row size ... exceeds btree version 4 maximum`. Test with realistic maximum payloads before deploying.
 - **B-tree deduplication disabled:** PostgreSQL disables B-tree key deduplication on any index with `INCLUDE` columns. On tables with many duplicate keys, an `INCLUDE` index can grow significantly larger than an ordinary B-tree.
 
-## Visibility Map Dependency and `Heap Fetches`
+## Visibility map dependency and `Heap Fetches`
 
 PostgreSQL does not store MVCC visibility metadata (`xmin`/`xmax`) inside index tuples. To skip the heap during an `Index Only Scan`, PostgreSQL checks the table's **visibility map (VM)**:
 
@@ -57,7 +57,7 @@ If `Heap Fetches` is high relative to `actual rows`:
 2. Lower per-table `autovacuum_vacuum_scale_factor` (for example, `0.02` or `0.01`) and `autovacuum_vacuum_insert_scale_factor` so `VACUUM` refreshes the visibility map more frequently.
 3. On **PG19+**, normal query scans can opportunistically set visibility map all-visible bits during page pruning, reducing `Heap Fetches` between autovacuum runs on tables that receive steady reads after writes.
 
-## Write Amplification and the HOT Update Trap
+## Write amplification and the HOT update trap
 
 Covering indexes carry a steep write cost on mutable tables:
 

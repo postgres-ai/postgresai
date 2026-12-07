@@ -1,8 +1,8 @@
-# Zero-Downtime Major Version Upgrades
+# Zero-downtime major version upgrades
 
 Standard `pg_upgrade` requires stopping writes on the primary for the full upgrade duration (plus post-upgrade statistics rebuild on PG 17). For seconds-level cutover downtime, use physical-to-logical replication combined with PG 17, 18, and 19 upgrade capabilities.
 
-## Physical-to-Logical Major Upgrade Pattern
+## Physical-to-logical major upgrade pattern
 
 Instead of copying the entire database over logical replication from scratch, seed the target from a physical standby and switch it to logical replication:
 
@@ -25,7 +25,7 @@ Instead of copying the entire database over logical replication from scratch, se
      4. Open application writes on the new primary.
    - **Fallback boundary:** Falling back to the old primary stays lossless only while the target has accepted zero writes. Once the new primary accepts writes, rollback requires active, pre-tested reverse logical replication (or accepting data loss since cutover).
 
-## Version-Specific Upgrade Features (PG 17, 18, 19)
+## Version-specific upgrade features (PG 17, 18, 19)
 
 - **PG 17:**
   - `pg_createsubscriber` converts a physical standby into a logical replica without initial table copies.
@@ -41,7 +41,7 @@ Instead of copying the entire database over logical replication from scratch, se
   - Table exclusions in publications: `CREATE PUBLICATION pub_upgrade FOR ALL TABLES EXCEPT (TABLE staging_events, scratch_tmp);` (note the required `TABLE` keyword).
   - `pg_upgrade` and `pg_dump` preserve **extended statistics** in addition to relation/attribute stats (`pg_restore_extended_stats()`).
 
-## Pre-Upgrade Logical Replication Readiness Check
+## Pre-upgrade logical replication readiness check
 
 Find tables with `REPLICA IDENTITY NOTHING` or default identity without a primary key, plus unlogged tables:
 

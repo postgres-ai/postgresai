@@ -1,8 +1,8 @@
-# Three-State Migration Testing
+# Three-state migration testing
 
 Adding a column and an index looks harmless, yet it creates three distinct planner states before, during, and after backfill. Testing only the final backfilled state misses the intermediate windows that trigger production regressions.
 
-## Why Postgres Leaves New Columns Without Statistics
+## Why Postgres leaves new columns without statistics
 
 Two PostgreSQL behaviors combine to trap deployments:
 
@@ -11,7 +11,7 @@ Two PostgreSQL behaviors combine to trap deployments:
 
 Running `ANALYZE` inside `ALTER TABLE` would hold `ACCESS EXCLUSIVE` while sampling up to 30,000 heap blocks (`300 * default_statistics_target` at the default target of 100). Standalone `ANALYZE` takes `SHARE UPDATE EXCLUSIVE`, so it runs online without blocking reads or writes. See [why-small-tables-lie.md](why-small-tables-lie.md) for the `DEFAULT_NUM_DISTINCT = 200` fallback math when a column has no row in `pg_statistic`.
 
-## The Three States to Test
+## The three states to test
 
 Whenever a migration adds a column that application queries will filter, join, or sort on, capture `EXPLAIN (ANALYZE, BUFFERS)` immediately after each state transition:
 
@@ -22,7 +22,7 @@ Whenever a migration adds a column that application queries will filter, join, o
    - Column-scoped `ANALYZE tbl (new_col)` preserves existing stats on other columns, though it still samples up to `300 * statistics_target` heap blocks and **skips expression indexes** whenever a column list is given. Run table-level `ANALYZE tbl` if the migration adds an expression index.
 3. **State 3: Post-partial and full backfill + `ANALYZE`.** Staleness cuts both ways. Once early writes or a small backfill batch populate non-`NULL` values (below `autovacuum_analyze_scale_factor`), stale `stanullfrac = 1.0` underestimates row counts and can trigger bad nested loops. Capture plans **before** `ANALYZE` (stale stats), **immediately after** partial-backfill `ANALYZE`, and again after full backfill + `ANALYZE`.
 
-## Runnable PG 17-19 Reproducer (`OR` + `LIMIT 1` Trap)
+## Runnable PG 17-19 reproducer (`OR` + `LIMIT 1` trap)
 
 Disable autovacuum on the fixture table (`autovacuum_enabled = false`) so background autoanalyze does not skew State 1 or State 3a. Use a **late key** (`'tok_199950'`) and an **absent key** (`'tok_missing'`), because searching for an early row like `'tok_42'` lets a forward `Seq Scan` stop after 42 rows and hides the full-table scan:
 
@@ -97,7 +97,7 @@ drop table test_orders;
 
 For a column with a constant default (for example `ADD COLUMN status text DEFAULT 'pending'`), repeat State 2 with both `WHERE status = 'pending'` (selectivity ~1.0) and `WHERE status = 'active'` (selectivity ~0.0).
 
-## Inspect Column Statistics Between States
+## Inspect column statistics between states
 
 Run this catalog query after each state to verify `null_frac`, `n_distinct`, and pending modifications since the last `ANALYZE`:
 

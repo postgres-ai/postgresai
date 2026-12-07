@@ -1,8 +1,8 @@
-# Data Types, Virtual Generated Columns, and Collations
+# Data types, virtual generated columns, and collations
 
 Choose data types that avoid silent truncation, locale bugs, and table rewrites.
 
-## Use `timestamptz` for Instants and `timestamp` for Civil Schedules
+## Use `timestamptz` for instants and `timestamp` for civil schedules
 
 Distinguish **points in time (instants)** from **civil wall-clock schedules**:
 
@@ -11,7 +11,7 @@ Distinguish **points in time (instants)** from **civil wall-clock schedules**:
 - **Reserve `timestamp without time zone` for civil wall-clock schedules.** It preserves the exact civil date and time and does not itself break replication across time zones. Pair it with an explicit IANA timezone column (`text`, such as `'America/New_York'`) for future local schedules like "09:00 local time" whose UTC instant shifts if timezone or DST rules change.
 - **Use `date` (4 bytes)** for calendar dates with no time component (such as a birth date or invoice date).
 
-## Prefer `text` + `CHECK` Over `varchar(N)` and `char(N)`
+## Prefer `text` + `CHECK` over `varchar(N)` and `char(N)`
 
 In PostgreSQL, `text` and `varchar(N)` share the same storage format and execution speed.
 
@@ -31,14 +31,14 @@ create table customers (
 
 When a length limit must change later, add the new `CHECK` constraint with `NOT VALID`, run `VALIDATE CONSTRAINT` under `SHARE UPDATE EXCLUSIVE` (no read/write blocking), and drop the old constraint.
 
-## Currency and Exact Decimals: `numeric` or `bigint`
+## Currency and exact decimals: `numeric` or `bigint`
 
 - **Avoid `money`.** Its formatting and decimal scale depend on `lc_monetary`. Moving dumps or queries across locales can shift values silently.
 - **Avoid `real` (`float4`) or `double precision` (`float8`) for currency.** IEEE-754 binary floats cannot represent values like `0.10` exactly and accumulate rounding drift in sums.
 - **Use `numeric(p, s)`** when arbitrary decimal scale or exact SQL arithmetic matters (for example, `numeric(19, 4)` for multi-currency accounting).
 - **Use `bigint` minor units** (cents, satoshis) when fixed precision is guaranteed and you want fast 8-byte integer math and compact indexes. Store the ISO currency code alongside the amount.
 
-## Generated Columns: PG 18+ `VIRTUAL` Default vs `STORED`
+## Generated columns: PG 18+ `VIRTUAL` default vs `STORED`
 
 PostgreSQL 18 adds **virtual generated columns** and makes `VIRTUAL` the default when neither `VIRTUAL` nor `STORED` is specified:
 
@@ -52,7 +52,7 @@ Key differences across versions:
 - **PG 17:** Only `STORED` generated columns exist. You must write `STORED` explicitly, and `ALTER TABLE ... ADD COLUMN ... GENERATED ALWAYS AS (...) STORED` rewrites the entire table under `ACCESS EXCLUSIVE`.
 - **PG 18+:** `VIRTUAL` generated columns compute values on read, occupy zero heap space, and make `ADD COLUMN` a metadata-only operation with no table rewrite. Specify `STORED` only when you need precomputed physical values or direct indexing on the generated column itself (for virtual columns, create an expression index on the underlying expression).
 
-## OS-Independent Collations (Prevent glibc Upgrade Corruption)
+## OS-independent collations (prevent glibc upgrade corruption)
 
 Default database collations on Linux rely on OS `libc` (`glibc`). Upgrading `glibc` during an OS upgrade or replica migration can change sort order for `text` and `varchar`, silently corrupting B-tree indexes, `UNIQUE` constraints, and range partitions.
 
@@ -69,7 +69,7 @@ create database app_db
   template = template0;
 ```
 
-## Audit Risky Data Types in Existing Schemas
+## Audit risky data types in existing schemas
 
 Run this read-only catalog query to find `money`, `timestamp without time zone`, `char(N)` (`bpchar`), and floating-point columns in user tables (review `timestamp` hits to verify they model civil wall-clock schedules rather than UTC instants):
 

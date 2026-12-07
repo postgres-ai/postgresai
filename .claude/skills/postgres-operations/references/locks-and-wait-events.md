@@ -1,8 +1,8 @@
-# Locks and Wait Events
+# Locks and wait events
 
 Heavyweight locks stay held until `COMMIT` or `ROLLBACK`. Even `SELECT` takes `AccessShareLock` on the table and every index. When DDL (`ALTER TABLE`, `DROP INDEX`) waits for `AccessExclusiveLock` behind a long `SELECT`, new `SELECT`s queue behind the DDL and stall the table.
 
-## Live Lock-Tree Query
+## Live lock-tree query
 
 Run from a separate session with a short `statement_timeout`. Never poll `pg_blocking_pids()` in monitoring loops, because it briefly locks lock-manager shared state.
 
@@ -104,7 +104,7 @@ order by t.root_pid, t.depth, t.pid;
 reset statement_timeout;
 ```
 
-## Wait-Event Triage
+## Wait-event triage
 
 When queries slow down without heavyweight lock chains, inspect `pg_stat_activity` joined with `pg_wait_events` (PG 17+):
 
@@ -138,7 +138,7 @@ Common signatures:
 - **`LWLock:SubtransSLRU` or `MultiXact*`:** Subtransactions (`SAVEPOINT`, PL/pgSQL `EXCEPTION`; >64 write `subxid`s overflow `PGPROC` into `pg_subtrans`, stalling writes and standbys) or heavy `SELECT FOR SHARE`/`UPDATE` concurrency. PG 17 exposes `subtransaction_buffers`; see `postgres-schema-design` (`references/subtransactions-and-multixact.md`).
 - **`IO:*` (`DataFileRead`, `WALWrite`, `WALSync`):** Disk latency or cache pressure; check `pg_stat_io` and checkpoints.
 
-## PG 16 to 19 Monitoring View Migration
+## PG 16 to 19 monitoring view migration
 
 | Upgrade | Breaking or major monitoring change |
 |---|---|
@@ -146,14 +146,14 @@ Common signatures:
 | PG 17 -> 18 | `pg_stat_io` removes `op_bytes` and adds `read_bytes`, `write_bytes`, `extend_bytes`, `object = 'wal'`; `pg_stat_wal` removes `wal_write`, `wal_sync`, `wal_write_time`, `wal_sync_time` (moved to `pg_stat_io` with `object = 'wal'`); `pg_stat_all_tables` adds `total_*_time` for vacuum/analyze |
 | PG 18 -> 19 | `LWLock:BufferContent` splits into `Buffer:BufferShared`, `Buffer:BufferShareExclusive`, `Buffer:BufferExclusive`; `BufferPin:BufferPin` becomes `Buffer:BufferCleanup`; `pg_stat_lock`, `pg_stat_recovery`, `pg_stat_autovacuum_scores` added |
 
-## Safe Unblocking Protocol
+## Safe unblocking protocol
 
 1. **Clear DDL sandwiches first.** If an `ALTER TABLE` or `REINDEX` waits for `AccessExclusiveLock` and queues `SELECT`s behind it, cancel the waiting DDL first to restore traffic without aborting the root transaction.
 2. **Cancel before terminating.** Run `SELECT pg_cancel_backend(<pid>);` (`SIGINT`) while keeping the connection open.
 3. **Terminate when cancel cannot act.** An `idle in transaction` session waits on `Client:ClientRead`, so cancel has no effect; run `SELECT pg_terminate_backend(<pid>);`. For PID `0` (2PC), resolve via the transaction coordinator (`COMMIT PREPARED` or `ROLLBACK PREPARED`).
 4. **Verify clearance.** Re-run the lock tree after 2-3 seconds; rolling back large writes can briefly hold locks.
 
-## PG 18 and PG 19 Lock Improvements
+## PG 18 and PG 19 lock improvements
 
 - **PG 18 fast-path scaling:** Per-backend fast-path slots scale with `max_locks_per_transaction` (default `64`, hash-grouped up to 16,384; one group can still fill while others have space) instead of PG 17's fixed 16 slots.
 - **PG 19 defaults and `pg_stat_lock`:** `log_lock_waits = on` by default; `max_locks_per_transaction` default doubled from `64` to `128` with changed lock-space sizing (double custom PG 18 values in `postgresql.conf` on upgrade to keep the same lock capacity); `pg_stat_lock` exposes `fastpath_exceeded`:

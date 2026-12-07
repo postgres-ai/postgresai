@@ -12,11 +12,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Schema Design
+# PostgreSQL schema design
 
 Schema choices lock in storage layout, planner behavior, and migration cost for years. Use this skill when modeling new tables, keys, types, and relationships for PostgreSQL 17, 18, and 19. Hand off changes on busy existing tables to `postgres-migrations`, and lock or plan verification to `postgres-testing`.
 
-## Never Generate
+## Never generate
 
 - `int4`, `SERIAL`, or random `uuidv4` primary keys on growing or hot tables (use `BIGINT GENERATED ALWAYS AS IDENTITY` or PG 18+ `uuidv7()`).
 - `money`, `real`, or `double precision` for currency (use `numeric(p, s)` or `bigint` minor units).
@@ -26,7 +26,7 @@ Schema choices lock in storage layout, planner behavior, and migration cost for 
 - Nested `SAVEPOINT` or PL/pgSQL `BEGIN ... EXCEPTION` write loops in hot OLTP paths (use `ON CONFLICT`).
 - `SECURITY DEFINER` functions without `SET search_path = pg_catalog, pg_temp`, minimal `NOLOGIN` ownership, and single-transaction `REVOKE`/`GRANT`.
 
-## Core Design Rules
+## Core design rules
 
 1. **Reserve `timestamp without time zone` for civil wall-clock schedules** paired with an explicit IANA timezone column.
 2. **Evaluate indexes for referencing foreign keys.** PostgreSQL does not auto-index referencing columns; add or reuse a matching leading-column index where parent deletes/updates or child joins need it.
@@ -34,7 +34,7 @@ Schema choices lock in storage layout, planner behavior, and migration cost for 
 4. **Partition for operational drivers, not small tables or blind size thresholds.** Base partitioning on bulk time-retention drops, hot working-set size, or maintenance windows, and size partition counts against fast-path lock budgets.
 5. **Respect RLS trust boundaries.** `app.*` custom GUCs are caller-settable; for untrusted SQL callers, derive identity from `session_user` via an isolated `SECURITY DEFINER` helper or verified tokens.
 
-## Reference Guide
+## Reference guide
 
 Load only the reference file that matches your current decision or symptom:
 
@@ -50,7 +50,7 @@ Load only the reference file that matches your current decision or symptom:
 | Slow RLS sequential scans, `app.*` GUC trust boundaries, `FORCE ROW LEVEL SECURITY` bypasses, or hardening `SECURITY DEFINER` | [references/rls-and-security-patterns.md](references/rls-and-security-patterns.md) |
 | Quoted mixed-case identifiers, reserved keywords, constraint/index naming, PG 18 FK collations, or collation-version drift | [references/naming-and-schema-hygiene.md](references/naming-and-schema-hygiene.md) |
 
-## Schema Review Checklist
+## Schema review checklist
 
 1. **Keys and types:** Confirm new tables use `BIGINT` identity or `uuidv7()`, `timestamptz` for instants, `text` + `CHECK`, and `numeric` or `bigint` for money.
 2. **Alignment and storage:** Put 8-byte, 4-byte, 2-byte, and 1-byte fixed columns first on `CREATE TABLE`, and put `text`, `jsonb`, and arrays last.

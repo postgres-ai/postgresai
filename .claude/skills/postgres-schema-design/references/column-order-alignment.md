@@ -1,8 +1,8 @@
-# Column Order and Alignment Padding ("Column Tetris")
+# Column order and alignment padding ("column Tetris")
 
 Column order in `CREATE TABLE` directly affects heap tuple size, table bloat, and cache efficiency. Apply optimal ordering on every new table; do not rewrite existing live tables solely to reorder columns.
 
-## How PostgreSQL Pads Heap Tuples
+## How PostgreSQL pads heap tuples
 
 PostgreSQL aligns column values to CPU word boundaries on 64-bit hardware (`MAXALIGN = 8` bytes). When a smaller fixed-size column precedes a column that requires stricter alignment, PostgreSQL inserts zero-byte padding between them.
 
@@ -18,7 +18,7 @@ Because every row payload pads to a multiple of 8 bytes, a single-column table o
 floor((8192 - 24) / (4 + 24 + 8)) = 226 tuples per page
 ```
 
-## Ordering Rule for `CREATE TABLE`
+## Ordering rule for `CREATE TABLE`
 
 Group fixed-size columns in descending alignment order, then put `uuid` and variable-length (`varlena`) columns last:
 
@@ -30,7 +30,7 @@ Group fixed-size columns in descending alignment order, then put `uuid` and vari
 
 Ordering descending (8B -> 4B -> 2B -> 1B -> varlena) eliminates internal padding between fixed columns and lets PostgreSQL access fixed offsets quickly without scanning past variable-length fields.
 
-## Concrete Storage Impact (~28-30% Saved)
+## Concrete storage impact (~28-30% saved)
 
 Consider a 1-million-row table with alternating small and 8-byte columns:
 
@@ -60,7 +60,7 @@ create table events_good (
 
 Note: `id` uses `int4` above solely to show the 4-byte alignment gap. In production tables, use `bigint` (`8` bytes) at the top with the other 8-byte columns.
 
-## Check Tuple Size and Column Alignment
+## Check tuple size and column alignment
 
 Separate logical tuple size from allocated page space:
 - `pg_column_size(t.*)` reports the logical tuple size (tuple header + payload), **excluding** the 4-byte line pointer (`ItemIdData`) and full page allocation rounding (`MAXALIGN` / per-page free-space remainder).
@@ -128,7 +128,7 @@ having count(*) filter (
 order by alignment_jumps desc, schema_name, table_name;
 ```
 
-## When Column Tetris Matters (and When It Does Not)
+## When column Tetris matters (and when it does not)
 
 - **Apply on `CREATE TABLE`.** Reordering columns in a new migration costs zero effort and saves 10-30% of heap storage and buffer cache space on wide, fixed-column tables.
 - **Avoid rewriting a live table solely for column order.** `ALTER TABLE` appends new columns at the end and cannot reorder columns in place. Only fold column reordering into a table rebuild you are already performing (for example, during a logical migration or major schema rewrite).

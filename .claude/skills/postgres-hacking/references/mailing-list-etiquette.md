@@ -1,14 +1,14 @@
-# Mailing-List Etiquette
+# Mailing-list etiquette
 
 Follow PostgreSQL community conventions on `pgsql-hackers` and `pgsql-bugs` so committers and reviewers can read your technical point quickly and apply your patches cleanly.
 
-## Choose the Right Venue
+## Choose the right venue
 
 - **`pgsql-hackers`:** Bugs on `master` or unreleased betas/RCs, all patch submissions, code reviews, and design discussions.
 - **`pgsql-bugs` (or the Submit Bug form):** Bug reports on released PostgreSQL versions when you are not submitting a patch directly to `pgsql-hackers`.
 - **`security@postgresql.org`:** Any plausible privilege or data-boundary security issue, including when released-branch exposure is still uncertain or under investigation (see Security Disclosure below).
 
-## Plain Text Only
+## Plain text only
 
 PostgreSQL lists expect pure plain-text email:
 
@@ -18,7 +18,7 @@ PostgreSQL lists expect pure plain-text email:
 - Put SQL and decisive output directly in plain text with clean indentation (avoid tabs or non-breaking spaces that break copy-paste).
 - Leave one blank line between paragraphs and before your sign-off.
 
-## Quoting, Threading, and Bottom-Posting
+## Quoting, threading, and bottom-posting
 
 Preserve list threading and make replies easy to follow out of context:
 
@@ -27,7 +27,7 @@ Preserve list threading and make replies easy to follow out of context:
 - Prefix quoted lines with `>` and keep enough uninterrupted passage to preserve the claim or question you are answering. Trim unrelated text cleanly.
 - **Bottom-post or interleave** replies directly beneath each quoted point. Never top-post and never leave the entire unedited thread quoted below your signature.
 
-## Brevity and Technical Precision
+## Brevity and technical precision
 
 Keep messages tight and hacker-to-hacker:
 
@@ -37,7 +37,7 @@ Keep messages tight and hacker-to-hacker:
 - State exact tested facts: branch, short commit hash, patch version (`v3`, `0001`), build options (such as assertions), and the exact test suites you ran.
 - Do not paste SHA-256 digests, redundant full `.patch` filenames, or massive raw test logs into the email body. Attach only the reviewed patch files.
 
-## Commits and Reference URLs
+## Commits and reference URLs
 
 Practical community conventions for readable plain-text references (not rigid upstream mandates):
 
@@ -63,7 +63,7 @@ Regards,
 <sender>
 ```
 
-## Prior-Work Duplicate Check
+## Prior-work duplicate check
 
 Before posting a new bug report or patch, verify nobody already reported or fixed it:
 
@@ -72,13 +72,13 @@ Before posting a new bug report or patch, verify nobody already reported or fixe
 3. Fetch and check current Git history on `master` and affected `REL_XX_STABLE` branches.
 4. Read the full flat thread and newest attachments of any matching discussion before deciding whether to start a new thread or reply to the existing one.
 
-## Thread Etiquette
+## Thread etiquette
 
 - **Do not speak for an active patch author.** If a committer just asked design or status questions directed at an active author within the last few workdays, wait for the author to answer instead of jumping in on their behalf.
 - **Frame your role upfront.** When joining an existing thread for the first time as a reviewer or tester, state that role in your first sentence rather than replying cold with "Agreed." or "Yes."
 - **Deliver concrete value.** Post when you have compiled-server test results, a minimal reproducer, a code review finding, or a tested patch. Avoid noise replies that merely restate the thread.
 
-## Security Disclosure
+## Security disclosure
 
 Before posting a bug that might cross a privilege or data boundary:
 

@@ -1,13 +1,13 @@
-# Adding and Dropping `NOT NULL` Constraints Safely
+# Adding and dropping `NOT NULL` constraints safely
 
 Running `ALTER TABLE t ALTER COLUMN c SET NOT NULL` directly on an existing large table acquires `ACCESS EXCLUSIVE` and holds it while PostgreSQL scans the entire table to prove no `NULL` values exist. On a multi-hundred-gigabyte table, that blocks all reads and writes for minutes.
 
-## New Columns vs Existing Columns
+## New columns vs existing columns
 
 - **New column with non-volatile `DEFAULT` (PG 11+):** `ALTER TABLE t ADD COLUMN c text NOT NULL DEFAULT 'unknown'` is metadata-only and does not scan the table. Wrap it in a `lock_timeout` retry loop and skip the multi-step flow below.
 - **Existing column:** Validate non-nullability with a `NOT VALID` constraint first so the table scan runs under `SHARE UPDATE EXCLUSIVE`, allowing reads and writes to continue.
 
-## PG 18+ Native `NOT NULL ... NOT VALID`
+## PG 18+ native `NOT NULL ... NOT VALID`
 
 PostgreSQL 18 stores `NOT NULL` constraints in `pg_constraint` (`contype = 'n'`) and supports adding them as `NOT VALID` directly, removing the temporary `CHECK` constraint step. Adding `NOT NULL ... NOT VALID` **leaves existing `NULL` rows in place** until `VALIDATE CONSTRAINT` runs, while immediately setting `pg_attribute.attnotnull = true` (`convalidated = false`) and enforcing non-null on all new `INSERT`s and any `UPDATE` touching an existing `NULL` row (even updating an unrelated column).
 
@@ -47,7 +47,7 @@ where con.contype = 'n'
 order by c.relname, con.conname;
 ```
 
-## PG 12-17 Four-Step `CHECK` Constraint Pattern
+## PG 12-17 four-step `CHECK` constraint pattern
 
 On PG 17 (and any deployment targeting PG 12-17), use a `CHECK (col IS NOT NULL) NOT VALID` constraint:
 
@@ -77,7 +77,7 @@ On PG 17 (and any deployment targeting PG 12-17), use a `CHECK (col IS NOT NULL)
    ```
    Keep both statements in **one transaction** so `DROP CONSTRAINT` reuses the already-held `ACCESS EXCLUSIVE` lock instead of acquiring a second lock. Do **not** merge them into one comma-separated `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL, DROP CONSTRAINT ...` statement: PostgreSQL executes `DROP CONSTRAINT` (`AT_PASS_DROP`) before `SET NOT NULL` (`AT_PASS_COL_ATTRS`), which removes the validated check before `SET NOT NULL` inspects it and forces a full table scan. Since PG 12, running `SET NOT NULL` first sees the validated `CHECK (customer_id IS NOT NULL)` constraint and skips the table scan. On partitioned tables, confirm every partition has the validated check before promoting the parent.
 
-## Multi-Column and Polymorphic `NOT NULL`
+## Multi-column and polymorphic `NOT NULL`
 
 When a table requires exactly one (or at least one) non-null column across sharding keys or polymorphic foreign keys, use `num_nonnulls()` inside a `NOT VALID` check constraint:
 
@@ -94,7 +94,7 @@ alter table audit_events validate constraint chk_audit_owner_nn;
 commit;
 ```
 
-## Dropping `NOT NULL` Safely
+## Dropping `NOT NULL` safely
 
 - **Order of rollout:** Run `ALTER TABLE t ALTER COLUMN c DROP NOT NULL` in a pre-deploy migration **before** deploying application code that writes `NULL`.
 - **Separate DDL from DML:** Do not combine `DROP NOT NULL` with data updates in the same transaction; wrap it in its own `lock_timeout` retry transaction.

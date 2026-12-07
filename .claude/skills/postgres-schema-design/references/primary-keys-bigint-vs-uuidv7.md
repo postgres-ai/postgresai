@@ -1,8 +1,8 @@
-# Primary Keys: BIGINT Identity vs UUIDv7
+# Primary keys: BIGINT identity vs UUIDv7
 
 Pick the primary key type once at `CREATE TABLE` time. Changing a primary key on a large production table requires an expand-contract migration across every referencing foreign key.
 
-## When to Use a `BIGINT` Identity Key
+## When to use a `BIGINT` identity key
 
 Use a 64-bit identity column as the default primary key for OLTP tables:
 
@@ -20,12 +20,12 @@ Key properties for internal keys:
 - **Headroom:** Signed `bigint` reaches 9.22e18, avoiding sequence exhaustion in practice.
 - **Safety over `SERIAL`:** `GENERATED ALWAYS AS IDENTITY` is SQL standard and blocks accidental manual ID inserts unless the query specifies `OVERRIDING SYSTEM VALUE`.
 
-## Why to Avoid `SERIAL` and `int4`
+## Why to avoid `SERIAL` and `int4`
 
 - **`int4` (`integer`, `serial`) overflows at 2,147,483,647.** Deleted rows and rolled-back inserts still consume sequence values. High-churn tables hit the limit far earlier than row counts suggest.
 - **`SERIAL` has ownership and permission quirks.** Copying a table with `LIKE` or granting `INSERT` requires separate sequence `USAGE` permissions in older setups, and `SERIAL` silently allows manual inserts that fall out of sync with the sequence.
 
-## When to Use `UUIDv7` (PG 18+ Native)
+## When to use `UUIDv7` (PG 18+ native)
 
 Use `uuid` when keys must be globally unique across shards, generated safely in distributed writers, or exposed in URLs without revealing row counts. Store UUIDs in the native 16-byte `uuid` type rather than `text` (which costs 37-40 bytes with varlena header).
 
@@ -45,7 +45,7 @@ create table api_events (
 - **Timestamp extraction:** On **PG 17**, `uuid_extract_timestamp(uuid)` supports **UUIDv1 only** and returns `NULL` for UUIDv7. **PG 18+** adds UUIDv7 support to `uuid_extract_timestamp()` alongside native `uuidv7()`.
 - **Privacy note:** UUIDv7 embeds creation time in the ID. If creation timestamps must stay hidden from external callers, keep `BIGINT` identity as the internal `PRIMARY KEY` and expose a separate `uuidv4` (`gen_random_uuid()`) public identifier with a `UNIQUE` index.
 
-### PG 17 Workaround for UUIDv7
+### PG 17 workaround for UUIDv7
 
 If you run PG 17 and need server-side UUIDv7 before upgrading to PG 18, generate UUIDv7 in the application layer (preferred) or use a pure SQL helper function. Note that this SQL helper is millisecond-ordered only and does not provide PG 18's sub-millisecond monotonicity within the same millisecond:
 
@@ -66,7 +66,7 @@ language sql volatile as $$
 $$;
 ```
 
-## Detect `int2` and `int4` Primary Key Overflow Risk
+## Detect `int2` and `int4` primary key overflow risk
 
 Run this read-only catalog query to find single-column `int2` or `int4` primary keys and owned sequence capacity without scanning table data. Unallocated or freshly restarted sequences have `pg_sequences.last_value IS NULL`, so `remaining_allocations` and `pct_used` return `NULL` (inspect `SELECT last_value, is_called FROM <seq>` directly):
 

@@ -1,15 +1,15 @@
-# Batched Backfills Without Bloat or Replication Lag
+# Batched backfills without bloat or replication lag
 
 Updating millions of rows in one `UPDATE` transaction holds row locks for minutes, generates WAL spikes, drives replication lag, and prevents `VACUUM` from reclaiming dead tuples. Backfill in small, throttled primary-key batches.
 
-## Core Backfill Rules
+## Core backfill rules
 
 1. **Iterate by primary key range, not `OFFSET`.** `OFFSET N` scans and discards `N` rows on every page (`O(N^2)` work). Fetch the next boundary key and filter with `WHERE id >= $start AND id < $stop` (or `id > $last_id` with `ORDER BY id LIMIT $batch_size`).
 2. **Target ~100ms per sub-batch.** Start with 200-1,000 rows per transaction, commit, pause ~100ms, and scale batch size up or down to stay near ~100ms execution time.
 3. **Skip already-backfilled rows.** Add a guard predicate (such as `AND new_col IS NULL` or `AND new_col IS DISTINCT FROM expected_val`) so retries are idempotent and generate no unnecessary WAL or dead tuples.
 4. **Separate DDL from DML.** Run the backfill in a background worker or standalone script after the additive migration commits, not inside the DDL migration transaction.
 
-## Safe Keyset / PK-Range Sub-Batch Pattern
+## Safe keyset / PK-range sub-batch pattern
 
 ```sql
 -- Each sub-batch runs in its own short transaction with conservative timeouts:
@@ -36,7 +36,7 @@ commit;
 
 `FOR UPDATE SKIP LOCKED` avoids blocking live application transactions that hold row locks in the current range, which means individual rows can be skipped during the first pass. **Required final sweep:** after the main cursor finishes, run a follow-up sweep (or replay recorded skipped ranges) for all remaining rows matching `WHERE id_bigint IS DISTINCT FROM id` and confirm zero mismatched rows remain before moving to index creation or constraint validation.
 
-## Throttling Health Checks
+## Throttling health checks
 
 Before each sub-batch (or every few seconds), check database health and sleep if any threshold trips:
 
@@ -86,7 +86,7 @@ select
 
 Pause if `missing_or_stalled_replicas > 0` or if `max_replay_lag_bytes` is `NULL` or exceeds your threshold, and confirm `replay_lsn` advances across polls (or inspect `replay_lag`) for fresh replay progress. Do not coalesce `max_replay_lag_bytes` to `0`, because a disconnected replica removes its row from `pg_stat_replication` and treating `NULL` as `0` would keep throttling disabled during a replication outage.
 
-## `ANALYZE` Timing Around Backfills
+## `ANALYZE` timing around backfills
 
 - **Before backfill:** Run standalone `ANALYZE tbl` right after adding a new column (or expression index) if queries already filter, join, or sort on it, so the planner does not fall back to default `0.005` selectivity (see [add-column-and-analyze-trap.md](add-column-and-analyze-trap.md)).
 - **During and after backfill:** Once rows populate non-`NULL` values, the pre-backfill `stanullfrac = 1.0` statistic goes stale. Run standalone `ANALYZE tbl` after the backfill finishes (and periodically during multi-hour backfills) rather than waiting for `autovacuum_analyze_scale_factor`.

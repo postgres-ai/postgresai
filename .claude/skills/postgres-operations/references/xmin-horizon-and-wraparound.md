@@ -1,8 +1,8 @@
-# xmin Horizon and XID Wraparound
+# xmin horizon and XID wraparound
 
 When autovacuum runs repeatedly yet logs `N are dead but not yet removable` and `removable cutoff: ... which was X XIDs old`, something is pinning the `xmin` horizon in the past. A stalled horizon causes two failures at once: dead tuples cannot be reclaimed (causing rapid bloat), and old tuples cannot be frozen (driving XID and MultiXact ID wraparound).
 
-## The Four Horizon Blockers
+## The four horizon blockers
 
 Checking only `pg_stat_activity.backend_xmin` misses idle writers and three cluster-level sources. Inspect all four:
 
@@ -13,7 +13,7 @@ Checking only `pg_stat_activity.backend_xmin` misses idle writers and three clus
 3. **Orphaned two-phase commit (2PC) prepared transactions:** Check `pg_prepared_xacts.transaction`. A prepared transaction survives client disconnect and server restart until resolved with its transaction coordinator (`COMMIT PREPARED` or `ROLLBACK PREPARED`).
 4. **Standbys with `hot_standby_feedback = on`:** Check `pg_stat_replication.backend_xmin` on the primary (standbys without slots still report feedback here, including cascaded standbys).
 
-## Live Horizon Diagnostic Query
+## Live horizon diagnostic query
 
 Run this read-only query to find the oldest data and catalog horizon blockers across all four sources, capturing both `backend_xmin` and `backend_xid`:
 
@@ -96,7 +96,7 @@ order by max_age desc
 limit 20;
 ```
 
-## Monitoring XID and MultiXact Wraparound Risk
+## Monitoring XID and MultiXact wraparound risk
 
 PostgreSQL uses 32-bit XIDs and MultiXact IDs with modulo arithmetic, giving ~2.14B usable IDs before the server refuses new XIDs to prevent wraparound. Monitor both databases and individual tables (including their TOAST tables).
 
@@ -140,7 +140,7 @@ Alert thresholds and emergency response:
 - **Warning (300M-500M):** Age climbed past `autovacuum_freeze_max_age` (default 200M). Check autovacuum logs and the four horizon blockers.
 - **Critical (> 1B or approaching exhaustion):** Clear the horizon blocker first, then run targeted ordinary **`VACUUM (VERBOSE) <table_name>;`** on the highest-age tables. Do **not** use `VACUUM FREEZE` during wraparound recovery: freezing recent tuples adds unnecessary I/O and WAL work when the goal is advancing `relfrozenxid` past the danger zone quickly. Verify that both `relfrozenxid` (including TOAST) and `datfrozenxid` advance after vacuum completes. Do not wait for `vacuum_failsafe_age` (1.6B).
 
-## Version Safeguards (PG 17, 18, and 19)
+## Version safeguards (PG 17, 18, and 19)
 
 - **PG 17 (`transaction_timeout`):** A transaction running many 5-second queries with 5-second pauses bypasses both `statement_timeout = 30s` and `idle_in_transaction_session_timeout = 30s` and can stay open for hours. Set `transaction_timeout` (for example, `1min` to `5min` on OLTP application roles) to cap total transaction lifetime. Override it to `0` inside `pg_dump`, migrations, or batch jobs.
 - **PG 18 (`idle_replication_slot_timeout`):** Invalidates replication slots that stay inactive longer than the configured duration, preventing abandoned slots from pinning horizons or filling `pg_wal`.
@@ -155,7 +155,7 @@ select *
 from pg_get_multixact_stats();
 ```
 
-## Remediation Checklist
+## Remediation checklist
 
 1. Clear the root horizon blocker first: terminate offending sessions, fix or drop inactive slots, coordinate with the 2PC transaction manager before running `COMMIT PREPARED` or `ROLLBACK PREPARED`, or cancel blocking standby queries.
 2. Confirm `max_age` in the four-source query drops back near zero.

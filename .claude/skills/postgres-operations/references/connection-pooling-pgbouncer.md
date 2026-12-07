@@ -1,8 +1,8 @@
-# Connection Pooling with PgBouncer
+# Connection pooling with PgBouncer
 
 PostgreSQL spawns one OS process per client connection. Past a few hundred active sessions, process memory overhead, snapshot array scans, and CPU context switching degrade throughput. Place PgBouncer in front of OLTP applications to multiplex thousands of client connections onto a bounded pool of server backends.
 
-## Transaction Pooling vs Session Pooling
+## Transaction pooling vs session pooling
 
 PgBouncer's product default is `pool_mode = session`. Choose the pool mode explicitly per database or role:
 
@@ -10,7 +10,7 @@ PgBouncer's product default is `pool_mode = session`. Choose the pool mode expli
 - **`pool_mode = session` (PgBouncer default):** A server backend stays pinned to the client for the entire client session. Use a separate session-pooled or direct endpoint for migrations, `pg_dump`, reporting tools, `LISTEN` subscribers, or legacy apps that depend on session-level state.
 - **`pool_mode = statement`:** Breaks multi-statement transactions. Avoid for standard applications.
 
-## Prepared Statements in Transaction Mode
+## Prepared statements in transaction mode
 
 Protocol-level prepared statements are scoped to a PostgreSQL backend process. If a client prepares a statement on backend A and executes it on backend B, PostgreSQL raises `prepared statement "..." does not exist`.
 
@@ -19,7 +19,7 @@ Protocol-level prepared statements are scoped to a PostgreSQL backend process. I
 
 Watch PgBouncer memory when setting `max_prepared_statements` high across thousands of clients; start at `100` and check `SHOW LISTS` and process RSS.
 
-## Session-State Hazards in Transaction Mode
+## Session-state hazards in transaction mode
 
 In `transaction` mode, state attached to the backend can leak to the next client or disappear on the next transaction. Fix or isolate these patterns:
 
@@ -63,7 +63,7 @@ ignore_startup_parameters = extra_float_digits
 
 Do **not** add `options` to `ignore_startup_parameters` casually: PgBouncer silently drops client startup GUCs passed via `options` (such as `-c search_path=...` or `-c statement_timeout=...`), causing queries to run against the wrong schema or without expected timeouts.
 
-## Live Admin Inspection and Planned Switchovers
+## Live admin inspection and planned switchovers
 
 Connect to the virtual `pgbouncer` database to inspect queues and coordinate failovers:
 

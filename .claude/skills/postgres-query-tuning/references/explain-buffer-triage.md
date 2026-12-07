@@ -1,8 +1,8 @@
-# EXPLAIN (ANALYZE, BUFFERS) Triage
+# EXPLAIN (ANALYZE, BUFFERS) triage
 
 Use `EXPLAIN (ANALYZE, BUFFERS)` for single-query tuning. Evaluate buffer visits alongside wall-clock latency, temp I/O, and worker counts.
 
-## Request Buffers, Settings, and Safety
+## Request buffers, settings, and safety
 
 Run `EXPLAIN` with `ANALYZE`, `BUFFERS`, `SETTINGS`, and `WAL` (`WAL` catches surprise write amplification as well as hint-bit full-page image WAL writes even on `SELECT` after a checkpoint). In PG 18+, `EXPLAIN ANALYZE` enables `BUFFERS` by default (`BUFFERS FALSE` disables it); passing `BUFFERS` explicitly works across PG 17, 18, and 19:
 
@@ -18,7 +18,7 @@ limit 20;
 
 **Execution safety:** `EXPLAIN ANALYZE` **executes** the statement. A `statement_timeout` does not stop a destructive write from committing before the timeout fires. Even inside `BEGIN; EXPLAIN (ANALYZE, BUFFERS, WAL) ...; ROLLBACK;`, rollback cannot undo sequence consumption, generated WAL, locks already held, or external side effects from triggers or functions (a volatile `SELECT` carries the same risk). Default to plain `EXPLAIN` on production, and run mutating `EXPLAIN ANALYZE` only on an isolated clone with external effects contained. If `pgai joe` is available, run warm and cold `EXPLAIN` loops against a pinned thin clone; otherwise use an isolated restore and `psql`.
 
-## Compare Buffer Visits and Latency
+## Compare buffer visits and latency
 
 Wall-clock time shifts with shared buffer warmth, OS page cache, CPU contention, and storage latency. Buffer visits (`shared hit + shared read`) give a more stable measure of work done, but they are **neither strictly deterministic** (visibility-map state, concurrent writes, and parallel scheduling vary counts) **nor equal to physical disk bytes** (repeated hits on one 8 KiB page count multiple times, and `shared read` can hit the OS page cache). Report latency, temp I/O (`temp read/written`), and worker counts alongside buffer visits:
 
@@ -27,7 +27,7 @@ Wall-clock time shifts with shared buffer warmth, OS page cache, CPU contention,
 - Aim to reduce buffer visits by orders of magnitude (for example, 50,000 down to 10), even if a warm-cache run finishes in 25 ms.
 - On a disposable test clone, use `pg_buffercache_evict()` (PG 17+) or `pg_buffercache_evict_relation()` / `pg_buffercache_evict_all()` (PG 18+) to compare cold-cache and warm-cache plans without restarting PostgreSQL.
 
-## High-Signal Plan Diagnostics
+## High-signal plan diagnostics
 
 Inspect plans bottom-up (innermost node first) and check six failure patterns:
 
@@ -37,7 +37,7 @@ If a node scans 500,000 rows to return 20 (`Rows Removed by Filter: 499980`), th
 
 If you see `Rows Removed by Index Recheck` on a `Bitmap Heap Scan`, check for `Heap Blocks: lossy=...`. Lossy bitmaps happen when `work_mem` is too small for exact tuple pointers, forcing page-level rechecks.
 
-### 2. Estimated vs Actual Row Divergence and `CREATE STATISTICS`
+### 2. Estimated vs actual row divergence and `CREATE STATISTICS`
 
 Compare estimated `rows=<est>` (per invocation) against `actual rows=<act>` **per loop**. A 10x to 1000x mismatch drives wrong join order (`Nested Loop` over 200,000 rows instead of `Hash Join`) and wrong scan type. Common causes:
 
@@ -74,7 +74,7 @@ select * from addresses_demo where city = 'city_1' and zip_code = 'zip_1';
 
 **Applicability limit:** `CREATE STATISTICS` only models columns and expressions within **one table**. It does **not** fix cross-table join-selectivity misestimates.
 
-### 3. `loops` Multiplier and PG 18 Fractional `rows`
+### 3. `loops` multiplier and PG 18 fractional `rows`
 
 In `EXPLAIN ANALYZE`, `actual time` and `actual rows` are **per loop**. Compare `rows=<est>` directly against `actual rows` per loop; multiply `actual rows * loops` only to calculate **total emitted rows**:
 
@@ -90,13 +90,13 @@ PG 18 prints `Index Searches: N` on index scan nodes. Each search is a B-tree ro
 
 An `Index Only Scan` skips the heap only when the visibility map marks a page all-visible. High `Heap Fetches` signals autovacuum lag; tune per-table autovacuum thresholds or run `VACUUM`.
 
-### 6. Planning Memory, Serialization, and Disabled Nodes
+### 6. Planning memory, serialization, and disabled nodes
 
 - `EXPLAIN (ANALYZE, BUFFERS, MEMORY)` (PG 17+) reports planner memory consumption.
 - `EXPLAIN (ANALYZE, SERIALIZE)` (PG 17+) measures TOAST decompression and output serialization cost.
 - On PG 18+, `Disabled: true` flags nodes forced despite `enable_* = off`.
 
-## PG 19 Additions: `EXPLAIN (ANALYZE, IO)` and Plan Advice
+## PG 19 additions: `EXPLAIN (ANALYZE, IO)` and plan advice
 
 - **`EXPLAIN (ANALYZE, IO)`:** reports scan-node read-stream prefetch queue stats along with I/O request counts, sizes, and wait stats to separate CPU time from storage wait time.
 - **Other PG 19 `EXPLAIN` additions:** `EXPLAIN (ANALYZE, WAL)` adds WAL full-page image bytes (`fpi bytes` / `wal_fpi_bytes`, distinct from `wal_fpi` count), and `Memoize` nodes report hit-ratio estimates.

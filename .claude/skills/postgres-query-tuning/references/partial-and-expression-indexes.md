@@ -1,8 +1,8 @@
-# Partial and Expression Indexes
+# Partial and expression indexes
 
 Full-table B-tree indexes waste disk space, buffer pool memory, and write bandwidth when queries target only a narrow slice of rows or filter on transformed values.
 
-## Partial Indexes for Skewed Predicates
+## Partial indexes for skewed predicates
 
 Create a partial index with a `WHERE` clause when queries routinely inspect a small subset of a table (for example, active jobs, open orders, or non-deleted rows):
 
@@ -24,7 +24,7 @@ Benefits and HOT tradeoffs of partial indexes:
 - **Lower index write work:** `INSERT` and `UPDATE` operations on rows that stay outside the predicate skip writing into the partial index.
 - **HOT update reality:** PG 17-19 permit HOT updates only when page free space exists and changed columns are referenced only by summarizing indexes (such as BRIN). A partial B-tree index still contributes **all** of its key, expression, and `WHERE` predicate columns to the table-wide HOT check, so changing any of those columns disables HOT updates **even for rows outside the predicate**. A partial index reduces index maintenance cost, but it does **not** restore HOT eligibility for updates to those columns.
 
-### Planner Matching Rules for Partial Indexes
+### Planner matching rules for partial indexes
 
 PostgreSQL only uses a partial index when the query's `WHERE` clause mathematically implies the index predicate at planning time:
 
@@ -38,7 +38,7 @@ create unique index concurrently sessions_one_active_per_user_uidx
   where revoked_at is null;
 ```
 
-## Expression Indexes
+## Expression indexes
 
 When queries filter or sort on an expression, a plain column index cannot be used unless the expression is rewritten or indexed directly:
 
@@ -61,7 +61,7 @@ where payload ? 'order_ref'
   and (payload ->> 'order_ref') = $1;
 ```
 
-### Mandatory Post-Creation `ANALYZE`
+### Mandatory post-creation `ANALYZE`
 
 PostgreSQL collects column statistics for table columns, **not** automatically when you create an expression index. Without statistics on the indexed expression, the planner uses generic fallback selectivity estimates and often chooses a `Seq Scan`.
 
@@ -96,13 +96,13 @@ order by n.nspname, c.relname
 limit 20;
 ```
 
-### Exact Expression and Immutability Rules
+### Exact expression and immutability rules
 
 - **Exact match required:** the query must repeat the exact expression (`WHERE lower(email) = lower($1)` matches `(lower(email))`; `WHERE lower(trim(email)) = ...` does not).
 - **Function must be `IMMUTABLE`:** timezone-sensitive expressions like `created_at::date` on `timestamptz` are `STABLE`, not `IMMUTABLE`, and fail `CREATE INDEX`. Pin the timezone explicitly: `((created_at at time zone 'UTC')::date)`.
 - **Virtual generated columns (PG 18+):** PG 18 defaults generated columns to `VIRTUAL` (`GENERATED ALWAYS AS (...) VIRTUAL`), though indexing a virtual generated column still requires either an expression index or switching to a `STORED` generated column depending on workload needs.
 
-## PG 17+ Safe `search_path` Requirement
+## PG 17+ safe `search_path` requirement
 
 Starting in PostgreSQL 17, maintenance commands (`CREATE INDEX`, `REINDEX`, `ANALYZE`, `VACUUM`, `CLUSTER`) execute index functions under a restricted `search_path` (`pg_catalog, pg_temp`) to prevent object-spoofing attacks.
 

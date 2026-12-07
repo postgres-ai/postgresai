@@ -26,7 +26,7 @@
 
 ---
 
-## Free PostgreSQL 17-19 Agent Skills
+## Free PostgreSQL 17-19 agent skills
 
 ```bash
 # Install 5 core PG 17-19 production skills + scoped postgresai platform skill
@@ -178,7 +178,7 @@ This ASH query sums per-series averages over recorded samples without zero-filli
 | **ClickHouse Managed Postgres** | Standard URL + `--ip-first` allowlist flow | Built-in via ClickHouse Cloud API (`--clickhouse-key`) |
 | **Self-hosted / Bare metal / Docker** | Direct URL or self-hosted `mon local-install` | Bundled exporters cover the monitoring host only; [custom scrapes](mon/README.md#scrape) expose raw `node_*` metrics for SQL (remote self-hosted DB nodes have no normalized `host_*` panels) |
 
-## Cloud vs. Self-Hosted
+## Cloud vs. self-hosted
 
 - **Self-Hosted (Apache 2.0):** Run `pgai-mon`, Grafana, and the reporter on your own Linux or Docker host with no account required (`npx pgai mon local-install`). Store Parquet history on local disk or in your own S3 bucket (`PGAI_MON_STORE=s3://bucket/prefix`).
 - **PostgresAI Cloud:** Managed monitoring, continuous Database Health analysis, prioritized Issues workflow, and team Console. **Starter is $16/cluster/month** and **Scale is $512/cluster/month** ([pricing](https://postgres.ai/pricing)). Confirm your exact quote before any billed deployment.

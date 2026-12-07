@@ -1,8 +1,8 @@
-# VACUUM and Autovacuum Tuning
+# VACUUM and autovacuum tuning
 
 Default autovacuum settings lag far behind write-heavy OLTP workloads. When autovacuum falls behind, dead tuples pile up and turn into heap bloat once vacuum runs.
 
-## Trigger Formulas and Per-Table Overrides
+## Trigger formulas and per-table overrides
 
 Autovacuum considers a table eligible when dead or inserted tuples exceed these thresholds:
 
@@ -31,13 +31,13 @@ Key throttling rules:
 - **Per-table cost override and `cost_delay = 0`:** Setting `autovacuum_vacuum_cost_limit` on a table (1000-2000 on NVMe) gives it a separate budget when `autovacuum_vacuum_cost_delay > 0`. Setting `autovacuum_vacuum_cost_delay = 0` disables cost sleeping completely, so `autovacuum_vacuum_cost_limit` has no effect; use `0` only when unthrottled vacuum I/O is intentional.
 - **Emergency failsafe:** `vacuum_failsafe_age` (default 1.6B XIDs) disables cost-based throttling and skips index cleanup when wraparound nears. Keep it enabled and do not raise it blindly.
 
-## Version Highlights (PG 17, 18, and 19)
+## Version highlights (PG 17, 18, and 19)
 
 - **PG 17 (`TidStore`):** Radix-tree `TidStore` replaces the 1 GB flat dead-tuple array, so `autovacuum_work_mem` / `maintenance_work_mem` above `1GB` avoids extra index passes. `pg_stat_progress_vacuum` adds `max_dead_tuple_bytes`, `dead_tuple_bytes`, `num_dead_item_ids`, `indexes_total`, and `indexes_processed`.
 - **PG 18:** `autovacuum_vacuum_max_threshold` (default `100000000`) caps dead-tuple triggers; insert triggers scale by `1 - relallfrozen / relpages`; `vacuum_max_eager_freeze_failure_rate` (default `0.03`) freezes older all-visible pages incrementally; `autovacuum_worker_slots` allows raising `autovacuum_max_workers` via reload; `vacuum_truncate` toggles trailing empty-page truncation globally; `pg_stat_all_tables` adds `total_*_time` columns for vacuum and analyze.
 - **PG 19:** Parallel index autovacuum via `autovacuum_max_parallel_workers` (shares the table's `vacuum_cost_limit`); `pg_stat_autovacuum_scores` computes live eligibility and priority on demand; `log_autoanalyze_min_duration` logs slow autoanalyze runs; normal scans can set visibility-map all-visible bits.
 
-## Live Progress and Eligibility Diagnostics
+## Live progress and eligibility diagnostics
 
 Check active vacuum workers and progress on PG 17+:
 

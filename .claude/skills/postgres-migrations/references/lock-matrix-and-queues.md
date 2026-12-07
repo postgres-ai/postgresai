@@ -1,8 +1,8 @@
-# DDL Lock Matrix and Lock-Queue Cascades
+# DDL lock matrix and lock-queue cascades
 
 Fast metadata DDL causes production outages as often as slow table rewrites. The danger is lock acquisition wait time, not execution time.
 
-## PostgreSQL DDL Lock Matrix (By Object and Phase)
+## PostgreSQL DDL lock matrix (by object and phase)
 
 | Operation (Object / Phase) | Lock Mode | Blocks `SELECT` | Blocks Writes | Notes |
 |---|---|---|---|---|
@@ -16,7 +16,7 @@ Fast metadata DDL causes production outages as often as slow table rewrites. The
 | `VACUUM` (tail-page truncation phase, if `vacuum_truncate = on`) | `ACCESS EXCLUSIVE` (brief) | **Yes** (brief) | **Yes** (brief) | Attempts a brief non-blocking/timed lock to truncate empty trailing heap pages. |
 | `ALTER TABLE` (`ADD/DROP COLUMN`, `SET NOT NULL`, `ADD CONSTRAINT ... CHECK/NOT NULL [NOT VALID]`, `DROP CONSTRAINT`, `RENAME`, `SET DEFAULT`, `ATTACH PARTITION` on child and `DEFAULT` partition, `DETACH PARTITION` on parent and child, `DETACH PARTITION CONCURRENTLY` on child in final phase), `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER` | `ACCESS EXCLUSIVE` | **Yes** | **Yes** | Conflicts with every lock mode, including `SELECT`. `NOT VALID` avoids the table scan; `ATTACH PARTITION` skips scanning the child only when an existing validated `CHECK` constraint implies the partition bound. |
 
-## Why Metadata-Only DDL Still Causes Outages
+## Why metadata-only DDL still causes outages
 
 Even when an `ALTER TABLE` finishes in 1ms, it must acquire `ACCESS EXCLUSIVE` first. PostgreSQL lock grants consider conflicts against both existing holders and earlier queued waiters (the queue is not strictly FIFO: a request that does not conflict with an earlier waiter can proceed, whereas any request that conflicts with a waiting lock queues behind it).
 
@@ -33,7 +33,7 @@ Time ->
 
 Regular autovacuum does **not** yield immediately to DDL. PostgreSQL cancels a regular autovacuum worker only from `ProcSleep()` after `deadlock_timeout` (default `1s`) fires (`CheckDeadLock()` returns `DS_BLOCKED_BY_AUTOVACUUM`), and anti-wraparound autovacuum (`autovacuum: VACUUM ... (to prevent wraparound)`) never yields at all. With a `100ms`-`500ms` `lock_timeout` and the default `1s` `deadlock_timeout`, every DDL attempt times out before PostgreSQL ever cancels autovacuum. Check `pg_stat_progress_vacuum` before retrying DDL, or lower `deadlock_timeout` below `lock_timeout` in the migration session (requires superuser or `GRANT SET ON PARAMETER deadlock_timeout` on PG 15+). For `VALIDATE CONSTRAINT`, which takes `SHARE UPDATE EXCLUSIVE` and does not block DML, use a longer `lock_timeout` (such as `2s`-`5s`) so `deadlock_timeout` can fire and cancel regular autovacuum.
 
-## Check State to Avoid No-Op DDL
+## Check state to avoid no-op DDL
 
 PostgreSQL acquires `ACCESS EXCLUSIVE` before checking whether an `ALTER TABLE` needs to change anything. Running `ALTER TABLE t ALTER COLUMN c DROP DEFAULT` when no default exists, or `SET NOT NULL` on an already `NOT NULL` column, still creates a lock queue.
 
@@ -60,7 +60,7 @@ order by c.relname, a.attnum;
 
 On PG 18+, `pg_attribute.attnotnull` is `true` even for an unvalidated `NOT NULL ... NOT VALID` constraint (`convalidated = false`). To confirm a `NOT NULL` constraint is validated on PG 18+, also check `pg_constraint` where `contype = 'n'` (see [not-null-constraints.md](not-null-constraints.md)).
 
-## Rules for Safe Lock Acquisition
+## Rules for safe lock acquisition
 
 - Pair every `ACCESS EXCLUSIVE` or `SHARE ROW EXCLUSIVE` DDL statement with a short `lock_timeout` and a client-side retry loop (see [lock-timeout-and-retries.md](lock-timeout-and-retries.md)).
 - Do not bundle multiple tables or slow data changes into the same transaction as an `ACCESS EXCLUSIVE` DDL statement; every lock is held until `COMMIT`.

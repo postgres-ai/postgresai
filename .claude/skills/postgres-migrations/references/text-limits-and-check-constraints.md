@@ -1,8 +1,8 @@
-# Text Length Limits and `CHECK` Constraints
+# Text length limits and `CHECK` constraints
 
 Avoid `varchar(N)` for string length limits on live tables. Use `text` combined with a named `CHECK` constraint so you can raise, lower, or drop limits without table rewrites.
 
-## Choosing `text` + `CHECK` Over `varchar(N)`
+## Choosing `text` + `CHECK` over `varchar(N)`
 
 In PostgreSQL, `text`, `varchar`, and `varchar(N)` share the same physical storage and runtime performance. The difference shows up during schema changes:
 
@@ -26,7 +26,7 @@ commit;
 alter table users drop constraint if exists chk_users_bio_len_1000;
 ```
 
-## General `CHECK` Constraints Without Blocking
+## General `CHECK` constraints without blocking
 
 Apply the same two-step `NOT VALID` + `VALIDATE CONSTRAINT` pattern to every `CHECK` constraint added to an existing table:
 
@@ -50,7 +50,7 @@ where con.contype = 'c'
 order by c.relname, con.conname;
 ```
 
-## PG 18 and PG 19 `NOT ENFORCED` Constraints
+## PG 18 and PG 19 `NOT ENFORCED` constraints
 
 - **PG 18+:** Supports `NOT ENFORCED` on `CHECK` and `FOREIGN KEY` constraints (`ALTER TABLE t ADD CONSTRAINT chk_name CHECK (...) NOT ENFORCED;`). A `NOT ENFORCED` constraint is stored in metadata for documentation or staged rollouts, does not validate writes, and is **not** trusted by the query planner for constraint exclusion or optimizations.
 - **PG 19+:** Supports `ALTER TABLE t ALTER CONSTRAINT chk_name [NOT] ENFORCED` for `CHECK` constraints. **Locking warning:** switching from `NOT ENFORCED` to `ENFORCED` via `ALTER CONSTRAINT ... ENFORCED` holds `ACCESS EXCLUSIVE` for a **full table scan**. On live large tables, do **not** run `ALTER CONSTRAINT ... ENFORCED`; instead, add a new `CHECK (...) NOT VALID` constraint, run `VALIDATE CONSTRAINT` under `SHARE UPDATE EXCLUSIVE`, and drop the old `NOT ENFORCED` constraint.

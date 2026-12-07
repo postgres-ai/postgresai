@@ -1,8 +1,8 @@
-# Adding Columns and the `ANALYZE` Planner Trap
+# Adding columns and the `ANALYZE` planner trap
 
 Adding a column is usually fast on modern PostgreSQL, but queries that filter, join, or sort on the new column can switch from index scans to full sequential scans until standalone `ANALYZE` runs.
 
-## Fast Defaults vs Table Rewrites
+## Fast defaults vs table rewrites
 
 Nullability alone does **not** guarantee a metadata-only `ADD COLUMN`:
 
@@ -14,7 +14,7 @@ Nullability alone does **not** guarantee a metadata-only `ADD COLUMN`:
 alter table events add column event_day date generated always as ((created_at at time zone 'utc')::date);
 ```
 
-## The `ADD COLUMN` + `OR` + `LIMIT 1` Sequential Scan Incident
+## The `ADD COLUMN` + `OR` + `LIMIT 1` sequential scan incident
 
 After adding nullable `new_column` and an index to a 500M-row table (PG 18, `REL_18_STABLE`) without a backfill, this query picked a **Sequential Scan** across hundreds of millions of rows until standalone `ANALYZE` ran:
 
@@ -26,7 +26,7 @@ where new_column = $1
 limit 1;
 ```
 
-### Why Missing Stats Cause This Plan (PG 18 Source)
+### Why missing stats cause this plan (PG 18 source)
 
 Source references below match PostgreSQL `REL_18_STABLE` commit [`72ab0515`](https://github.com/postgres/postgres/tree/72ab0515ef7bf08fb47487cb8589b5fd7fd8c0f1):
 
@@ -35,27 +35,27 @@ Source references below match PostgreSQL `REL_18_STABLE` commit [`72ab0515`](htt
 3. **`LIMIT 1` favors zero startup cost:** `get_cheapest_fractional_path()` (`src/backend/optimizer/plan/planner.c`) interpolates linearly between `startup_cost` and `total_cost` (`costsize.c`). `cost_seqscan()` has `startup_cost = 0`, so the planner expects a hit in ~200 rows.
 4. **`BitmapOr` loses on startup cost:** `cost_bitmap_heap_scan()` (`costsize.c`) puts the index scan into `startup_cost`. Seq Scan wins on paper, then scans up to 500M rows because `new_column` is all `NULL`.
 
-### Why Auto-`ANALYZE` Does Not Run After `ADD COLUMN` / `CREATE INDEX`
+### Why auto-`ANALYZE` does not run after `ADD COLUMN` / `CREATE INDEX`
 
 - `ADD COLUMN` is metadata-only (`ATExecAddColumn()` in `tablecmds.c` calls `StoreAttrMissingVal()` in `heap.c`) and does not bump `mod_since_analyze` (`relation_needs_vacanalyze()` in `autovacuum.c`).
 - `CREATE INDEX` updates `pg_class` counters (`index_update_stats()` in `index.c`), not `pg_statistic`.
 - Running `ANALYZE` inside `ADD COLUMN` would hold `AccessExclusiveLock` (`AlterTableGetLockLevel()` in `tablecmds.c`) while reading up to `300 * attstattarget` blocks (commonly 30,000 at default `100`, `analyze.c`). Standalone `ANALYZE` takes `ShareUpdateExclusiveLock` (`analyze_rel()` in `analyze.c`).
 
-### Standalone `ANALYZE` Fix and Two Subtleties
+### Standalone `ANALYZE` fix and two subtleties
 
 Standalone `ANALYZE` runs `compute_scalar_stats()` (`analyze.c`) and writes `stanullfrac = 1.0`, so `var_eq_const()` (`selfuncs.c`) computes `0.0` selectivity for `new_column = $1`.
 
 1. **Re-`ANALYZE` after backfill or early writes.** Once non-`NULL` rows arrive, `stanullfrac = 1.0` goes stale and skews plans in the opposite direction until `ANALYZE` runs again (do not wait for `autovacuum_analyze_scale_factor`).
 2. **`ANALYZE tbl (col)` limits.** Column-scoped `ANALYZE` preserves other columns' stats (`update_attstats()` in `analyze.c`), still samples up to `300 * attstattarget` heap blocks, and **skips expression indexes** (`analyze.c`). Run table-level `ANALYZE tbl` when adding an expression index.
 
-## Safe `ADD COLUMN` Sequence
+## Safe `ADD COLUMN` sequence
 
 1. Run `ALTER TABLE ... ADD COLUMN` inside a short `lock_timeout` client-side retry loop (outside any outer transaction).
 2. Create indexes with `CREATE INDEX CONCURRENTLY` (outside any transaction, with an explicit name).
 3. Run standalone `ANALYZE tbl` (or `ANALYZE tbl (col)` if no expression indexes were added) **after** `ADD COLUMN` and **before** deploying queries that filter, join, or sort on the new column.
 4. Re-run `ANALYZE tbl` after backfilling or after initial production writes.
 
-## Find Columns Missing Planner Statistics
+## Find columns missing planner statistics
 
 `pg_stats` hides columns the calling role lacks `SELECT` privilege on and tables with Row Level Security (RLS) enabled unless the role bypasses RLS (`BYPASSRLS` or superuser). Run with full read and RLS visibility, or inspect `pg_statistic` as a superuser. This query uses `IS DISTINCT FROM 0` (because PG 17+ stores default `attstattarget` as `NULL`) to skip only disabled stats (`attstattarget = 0`) and PG 18+ virtual generated columns (`attgenerated = 'v'`; PG 19 supports explicit extended stats on virtual columns), and uses `(c.relkind = 'p' OR c.reltuples > 1000)` so unanalyzed partitioned parents (`reltuples` stays `0` or `-1` because autovacuum skips `'p'`) are not silently skipped:
 

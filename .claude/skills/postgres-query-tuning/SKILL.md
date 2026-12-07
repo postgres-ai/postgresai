@@ -13,11 +13,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Query Tuning
+# PostgreSQL query tuning
 
 Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact in `pg_stat_statements` first, then tune single queries with `EXPLAIN (ANALYZE, BUFFERS)`, disciplined indexing, and targeted SQL rewrites.
 
-## Never Generate
+## Never generate
 
 - `EXPLAIN ANALYZE` on mutating (`INSERT`/`UPDATE`/`DELETE`) or volatile prod statements (use plain `EXPLAIN` on prod; run mutating `EXPLAIN ANALYZE` only on an isolated clone).
 - Tuning advice from raw ms alone without `BUFFERS` (`shared hit + read`), temp I/O, and worker counts.
@@ -26,7 +26,7 @@ Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact 
 - `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables (or inside a transaction).
 - `DROP INDEX CONCURRENTLY` without verifying zero scans on primary and **all** read replicas over a full cycle and saving a `CREATE INDEX CONCURRENTLY` rollback.
 
-## Hard Rules
+## Hard rules
 
 - **Build/drop live indexes concurrently:** run outside transactions, with `SET statement_timeout = 0;` / `RESET statement_timeout;` for large builds.
 - **Run `ANALYZE` after adding columns or expression indexes:** missing stats trigger `OR` + `LIMIT` `Seq Scan`s and hide new expression indexes.
@@ -37,7 +37,7 @@ Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact 
 - **Prepared-statement generic plans on partitioned tables:** open [references/prepared-statements-and-generic-plans.md](references/prepared-statements-and-generic-plans.md) before diagnosing `LWLock:LockManager` storms, call-6 transitions, PG 17/18/19 fast-path limits, or `plan_cache_mode` fixes.
 - **Keep global `work_mem` conservative, then raise per session/role:** account for `hash_mem_multiplier`, parallel workers, autovacuum, and cgroup limits; tune locally for measured spills, lossy bitmaps, or `Memoize` evictions.
 
-## Reference Guide
+## Reference guide
 
 Load only the reference needed for your current step:
 
@@ -55,7 +55,7 @@ Load only the reference needed for your current step:
 | `LWLock:LockManager` storms, call-6 generic plans, `EXPLAIN (GENERIC_PLAN)`, PG17/18/19 slots | [references/prepared-statements-and-generic-plans.md](references/prepared-statements-and-generic-plans.md) |
 | Temp disk spills, lossy bitmaps, `Memoize` evictions, `work_mem`, PG18 memory, PG18/19 AIO | [references/work-mem-sorts-and-aio.md](references/work-mem-sorts-and-aio.md) |
 
-## Cross-Skill Handoffs
+## Cross-skill handoffs
 
 - **Live DDL lock safety** (adding FKs, columns, `NOT NULL`, concurrent detach): use `postgres-migrations`.
 - **New table modeling, PK choice, partitioning, RLS**: use `postgres-schema-design`.

@@ -1,8 +1,8 @@
-# Over-Indexing, LockManager Contention, and Index Audits
+# Over-indexing, LockManager contention, and index audits
 
 Adding indexes blindly slows writes and reads alike. Audit unused and redundant indexes regularly, and verify cluster-wide usage before dropping any index.
 
-## Three Hidden Costs of Over-Indexing
+## Three hidden costs of over-indexing
 
 1. **HOT update loss:** PG 17-19 allow HOT updates when heap page space exists and changed columns appear only in summarizing indexes (BRIN). Indexing an updated column in any non-summarizing index (including `INCLUDE` and partial B-tree `WHERE` columns, even for rows outside the predicate) disables HOT across **all** indexes on that table, multiplying write I/O, WAL, and bloat.
 2. **Planning-time tax:** every index adds access paths to evaluate. On PK lookups against a table with 20-30 indexes, planning time can exceed execution time by 4x without prepared statements.
@@ -21,7 +21,7 @@ from pg_stat_lock
 where fastpath_exceeded > 0;
 ```
 
-## Audit Query 1: Check Stats Age and Unused Indexes
+## Audit query 1: check stats age and unused indexes
 
 Check stats age first. `pg_stat_database.stats_reset` does **not** prove an index existed for the whole interval (new indexes start at `idx_scan = 0`). On **PG 19+**, also check `pg_stat_all_indexes.stats_reset`.
 
@@ -90,7 +90,7 @@ order by pg_relation_size(s.indexrelid) desc
 limit 30;
 ```
 
-## Audit Query 2: Find Redundant Index Candidates
+## Audit query 2: find redundant index candidates
 
 Redundant prefix detection is structural (independent of `stats_reset`) and **B-tree** only (not GIN, GiST, BRIN, or Hash): `(a)` is a prefix of `(a, b)`, `(b)` is **not**. Treat matches as **candidates** only (a narrow `(a)` index can stay cached while wide `(a, b, c, d)` spills) and verify with `EXPLAIN (ANALYZE, BUFFERS)`.
 
@@ -160,7 +160,7 @@ order by pg_relation_size(i2.indexrelid) desc
 limit 30;
 ```
 
-## Safety Checklist Before Dropping Any Index
+## Safety checklist before dropping any index
 
 Never drop an index from a primary-only snapshot. Verify **all** six checks first:
 

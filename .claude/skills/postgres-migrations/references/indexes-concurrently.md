@@ -1,8 +1,8 @@
-# Concurrent Indexes, Partitions, and Parallel Rebuilds
+# Concurrent indexes, partitions, and parallel rebuilds
 
 Standard `CREATE INDEX` takes a `SHARE` lock that blocks all `INSERT`, `UPDATE`, and `DELETE` statements for the full build. Standard `DROP INDEX` takes `ACCESS EXCLUSIVE` and blocks reads too. Use `CONCURRENTLY` on live tables.
 
-## Safe `CREATE INDEX CONCURRENTLY` Rules
+## Safe `CREATE INDEX CONCURRENTLY` rules
 
 - **Run outside any transaction block, on a direct or session-pooled connection.** In Rails, use `disable_ddl_transaction!`. Never use transaction pooling (where `SET`, DDL, and `RESET` can hit different backends).
 - **Name every index explicitly.** Generated names truncate or collide with `WHERE` clauses, `USING`, `ORDER`, operator classes, or expressions.
@@ -19,7 +19,7 @@ create index concurrently idx_orders_org_created
 reset statement_timeout;
 ```
 
-## Monitor Progress and Recover `INVALID` Indexes
+## Monitor progress and recover `INVALID` indexes
 
 Monitor active builds in the current database via `pg_stat_progress_create_index` (filter `p.datid` first before casting `p.relid::regclass`):
 
@@ -77,7 +77,7 @@ For interrupted `REINDEX INDEX CONCURRENTLY`, distinguish suffixes before droppi
 - **`_ccnew`:** Failed replacement index; drop with `DROP INDEX CONCURRENTLY`, then retry `REINDEX CONCURRENTLY`.
 - **`_ccold`:** Obsolete old index from an interrupted final drop; confirm the new index is valid, ready, and owns any constraint or partition attachment before dropping.
 
-## Partitioned Tables and Concurrent Detach
+## Partitioned tables and concurrent detach
 
 PostgreSQL rejects `CREATE INDEX CONCURRENTLY` on a partitioned parent. Use top-down or bottom-up:
 
@@ -92,7 +92,7 @@ alter index idx_events_created_at attach partition idx_events_2026_01_created_at
 
 **Bottom-up:** Build `CREATE INDEX CONCURRENTLY` on every child partition first, then verify every leaf partition in `pg_partition_tree('events')` has a valid (`indisvalid = true`) matching index before running `CREATE INDEX` on the parent inside a `lock_timeout` retry loop. If any partition is missing a valid matching index (such as a newly created partition or a failed `INVALID` build), `CREATE INDEX` on the parent builds that partition's index non-concurrently under `SHARE`, blocking writes on it.
 
-### Detaching Partitions Concurrently
+### Detaching partitions concurrently
 
 Run `ALTER TABLE parent DETACH PARTITION child CONCURRENTLY;` outside a transaction block. Preconditions:
 - **Fails if a `DEFAULT` partition exists** on the parent (even empty).
@@ -100,12 +100,12 @@ Run `ALTER TABLE parent DETACH PARTITION child CONCURRENTLY;` outside a transact
 - **Acquires `ACCESS EXCLUSIVE` on the child** in its final phase (`SHARE UPDATE EXCLUSIVE` on parent).
 - **Interrupted detach:** If left pending (`pg_inherits.inhdetachpending = true`), finish with `ALTER TABLE parent DETACH PARTITION child FINALIZE;`.
 
-## Parallel Index Builds and Deadlock-Free Parallel `REINDEX`
+## Parallel index builds and deadlock-free parallel `REINDEX`
 
 - **Parallel builds:** Tune `max_parallel_maintenance_workers` and `maintenance_work_mem`. Parallel B-tree works on PG 17-19; PG 17 adds parallel BRIN; PG 18 adds parallel GIN.
 - **Deadlock-free parallel `REINDEX`:** Parallel `REINDEX INDEX CONCURRENTLY` on two indexes of one table can deadlock on `ShareUpdateExclusiveLock` and virtualxid waits. Shard work across `N` workers by table hash (`abs(hashtext(schemaname || '.' || tablename)) % N = worker_id`), or use `reindexdb -j N --concurrently` (since PG 13), which avoids same-table deadlocks at database, schema, or table scope (not when passing multiple `-i` indexes on the same table).
 
-## Snapshot Waits and `DROP INDEX CONCURRENTLY` Restrictions
+## Snapshot waits and `DROP INDEX CONCURRENTLY` restrictions
 
 - **Concurrent waits:** `CREATE INDEX CONCURRENTLY` waits for writers before its scan, then waits for eligible same-database snapshots older than its second scan before setting `indisvalid = true`. `DROP INDEX CONCURRENTLY` waits for transactions that could use the index. A standby's `hot_standby_feedback` is **not** a local `virtualxid` in that wait; inspect `pg_stat_progress_create_index.phase` and local blocking PIDs first.
 - **`DROP INDEX CONCURRENTLY` limits:** Cannot drop a partitioned parent index or a constraint-owned index (`PRIMARY KEY`, `UNIQUE`, `EXCLUDE`). Drop/swap the constraint or detach/drop partitions first.

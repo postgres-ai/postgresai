@@ -1,8 +1,8 @@
-# Partitioning Decisions and Fast-Path Lock Limits
+# Partitioning decisions and fast-path lock limits
 
 Declarative partitioning (`PARTITION BY RANGE / LIST / HASH`) solves table lifecycle and retention problems at scale. Partitioning small tables too early or too finely slows planning and causes severe `LWLock:LockManager` contention.
 
-## When to Partition (and When Not To)
+## When to partition (and when not to)
 
 Tie partitioning to concrete operational drivers rather than a fixed size cutoff:
 - **Time-based bulk retention:** You drop old data on a schedule. `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` followed by `DROP TABLE` reclaims space without bulk `DELETE` bloat or long `VACUUM` cycles.
@@ -15,7 +15,7 @@ Do **not** partition a table by default at an arbitrary size threshold, and do n
 - If a query omits the partition key (or uses a non-prunable predicate), PostgreSQL opens and acquires `AccessShareLock` on **every partition and every index on every partition** during planning and execution.
 - With 365 partitions and 4 indexes each, a single unpruned query takes ~1,825 relation locks.
 
-## Fast-Path Lock Overflow Across PG 17, 18, and 19
+## Fast-path lock overflow across PG 17, 18, and 19
 
 PostgreSQL uses a per-backend fast-path lock array for weak relation locks (`AccessShareLock`, `RowShareLock`, `RowExclusiveLock`) so backends avoid hammering the global shared lock hash table. Once a transaction overflows its fast-path capacity, extra locks hit the shared lock table and compete for `LWLock:LockManager`.
 
@@ -26,7 +26,7 @@ Version behavior:
 
 Keep active partition counts modest (for example, monthly instead of daily when daily partitions are only a few hundred MB each) and ensure hot OLTP queries include the partition key so partition pruning runs at plan time (`enable_partition_pruning = on`). For call-6 prepared-statement partition lock storms (`LWLock:LockManager` when a generic plan locks every partition), see `postgres-query-tuning` (`references/prepared-statements-and-generic-plans.md`).
 
-## Partition Key and DDL Rules
+## Partition key and DDL rules
 
 1. **Include the partition key in every `PRIMARY KEY` and `UNIQUE` constraint.** PostgreSQL enforces global uniqueness across partitions only when the partition key is part of the unique key:
 
@@ -52,12 +52,12 @@ create table audit_events_2026_01
    - If interrupted or canceled mid-way, the child stays marked `pg_inherits.inhdetachpending = true` and is excluded from new queries; complete the detach with `ALTER TABLE parent DETACH PARTITION child FINALIZE;` (cannot be reverted without re-attaching).
 4. **Build and drop indexes safely on partitioned tables.** `CREATE INDEX CONCURRENTLY` cannot run directly on the parent, and `DROP INDEX CONCURRENTLY` cannot drop a partitioned parent index or a constraint-owned index. Build matching indexes with `CREATE INDEX CONCURRENTLY` on every child partition first, then run `CREATE INDEX` on the parent (or `CREATE INDEX ... ON ONLY parent` followed by `ALTER INDEX parent_idx ATTACH PARTITION child_idx`).
 
-## PG 17 and PG 18 Partitioning Changes
+## PG 17 and PG 18 partitioning changes
 
 - **PG 17:** Partitioned tables support `GENERATED ... AS IDENTITY` columns, exclusion constraints (when the partition key is compared with equality), and `ALTER TABLE ... SET ACCESS METHOD`.
 - **PG 18:** Partitioned tables support `NOT VALID` foreign keys, and `CREATE UNLOGGED TABLE ... PARTITION BY` is **forbidden** (raises an error; previously `UNLOGGED` was silently ignored on the parent).
 
-## Audit Partition Counts and Estimated Unpruned Lock Budgets
+## Audit partition counts and estimated unpruned lock budgets
 
 Run this read-only catalog query to traverse each root partition tree (including multi-level subpartitions) and count relations plus indexes across both parent and child levels. Treat the lock total as an **upper-bound estimate**: actual locks taken depend on partition pruning, index usage, and cached generic plans:
 

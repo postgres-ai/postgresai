@@ -1,8 +1,8 @@
-# Ad-Hoc Health Diagnostics
+# Ad-hoc health diagnostics
 
 When an incident starts or monitoring is missing details, run this read-only `psql` triage pack first. Every query below is read-only and works on PostgreSQL 17, 18, and 19.
 
-## Safe Ad-Hoc Sampling Rules
+## Safe ad-hoc sampling rules
 
 When sampling metrics repeatedly from a shell during an incident:
 
@@ -29,7 +29,7 @@ while sleep 1; do
 done
 ```
 
-## 1. Connection States and Long / Idle-in-Tx Counts
+## 1. Connection states and long / idle-in-tx counts
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -45,7 +45,7 @@ group by 1
 order by total desc;
 ```
 
-## 2. Active Wait Events
+## 2. Active wait events
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -63,7 +63,7 @@ order by active_backends desc;
 
 `max_active_age` (`state_change`) measures time in the `active` state, not duration in the current wait event (and `query_start` measures query age). Use `pg_locks.waitstart` for heavyweight lock wait times and repeated timestamped samples for other wait events. A null wait event is labeled `'no reported wait'` because it does not prove CPU execution.
 
-## 3. Database Size, Cache Hit Ratio, Temp Files, and I/O
+## 3. Database size, cache hit ratio, temp files, and I/O
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -96,7 +96,7 @@ order by coalesce(reads, 0) + coalesce(writes, 0) desc
 limit 15;
 ```
 
-## 4. Top Wraparound-Risk Tables
+## 4. Top wraparound-risk tables
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -116,7 +116,7 @@ order by greatest(
 limit 10;
 ```
 
-## 5. Invalid Indexes
+## 5. Invalid indexes
 
 Failed `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` runs leave invalid indexes (`_ccnew` or `_ccold`) that still slow writes without serving reads. Exclude indexes currently being built in the same database:
 
@@ -142,7 +142,7 @@ order by pg_relation_size(c.oid) desc;
 
 Run as superuser or `pg_read_all_stats` so progress OIDs are not masked to `NULL`; verify `indisready`, `pg_locks`, constraints, and `pg_get_indexdef()` before dropping abandoned `_ccnew` / `_ccold` indexes.
 
-## 6. Replication Slot Retention
+## 6. Replication slot retention
 
 ```sql
 -- verify: pg17+ (catalog)

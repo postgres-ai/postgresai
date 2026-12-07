@@ -1,8 +1,8 @@
-# Imitate Production Planner Statistics
+# Imitate production planner statistics
 
 You can reproduce production column selectivities and tune planner cost settings on a small non-production PostgreSQL instance. The planner does not inspect physical CPU cores, host RAM, or disk hardware. It relies on planner GUCs, relation and attribute statistics, **and actual physical heap and index block counts**.
 
-## Step 1: Copy Planner-Affecting GUCs from Production
+## Step 1: copy planner-affecting GUCs from production
 
 Run this query on production to extract every non-default setting that changes planner cost math:
 
@@ -28,7 +28,7 @@ Three rules for GUC parity:
 - **Match `random_page_cost` and `seq_page_cost`.** If production runs fast NVMe with `random_page_cost = 1.1`, set `random_page_cost = 1.1` on the test box even if the test disk is slow. Execution time will be slower, while planner cost ratios stay aligned.
 - **Check the PG 19 `jit` default:** `jit` defaults to `off` in PG 19 (it defaulted to `on` in PG 17 and 18). Include `jit` explicitly when comparing across major versions.
 
-## Step 2 (PG 18+): Native Statistics Dump and Restore
+## Step 2 (PG 18+): native statistics dump and restore
 
 PostgreSQL 18 adds native planner statistics export and import (`pg_restore_relation_stats()` and `pg_restore_attribute_stats()`).
 
@@ -94,11 +94,11 @@ drop table stats_demo;
 
 Remember that restored statistics affect **`EXPLAIN` plan choice only**. Running `EXPLAIN (ANALYZE, BUFFERS)` executes against the actual stored rows and physical pages on disk, not the injected MCVs.
 
-## Step 2b (PG 19+): Extended Statistics Support
+## Step 2b (PG 19+): extended statistics support
 
 PostgreSQL 19 adds `pg_restore_extended_stats()` and exports extended-statistics data (functional dependencies, multi-column `ndistinct`, and multi-column `mcv` lists) in `pg_dump --statistics-only`. Restoring `--statistics-only` output requires matching `CREATE STATISTICS` object definitions in the target schema first. On PG 18, extended statistics data is omitted by `--statistics-only` and must be regenerated with `ANALYZE` on real data or accounted for manually.
 
-## Step 2c (PG 17 Fallback): Clones or Realistic Seeding
+## Step 2c (PG 17 fallback): clones or realistic seeding
 
 PG 17 lacks `pg_restore_*_stats()`. Choose one of three options:
 

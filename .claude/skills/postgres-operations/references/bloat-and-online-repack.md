@@ -1,8 +1,8 @@
-# Bloat and Online Repack
+# Bloat and online repack
 
 Bloat is unused free space inside heap or index pages left behind after `VACUUM` removes large batches of dead tuples. Moderate table bloat (under 30-40%) is often harmless and leaves room for HOT `UPDATE`s on the same page. High bloat (above 50-70% on large relations) wastes disk, shrinks effective cache capacity, and slows scans.
 
-## Why `VACUUM FULL` Causes Outages
+## Why `VACUUM FULL` causes outages
 
 Do not run `VACUUM FULL` on a live production table:
 
@@ -12,7 +12,7 @@ Do not run `VACUUM FULL` on a live production table:
 
 Use `VACUUM FULL` only on offline tables, scratch tables, or non-production clones.
 
-## Measuring Bloat Safely
+## Measuring bloat safely
 
 Before compacting a table, measure both wasted bytes and the root cause of bloat:
 
@@ -41,7 +41,7 @@ limit 20;
 reset lock_timeout;
 ```
 
-## Online Index Bloat Cleanup (PG 17-19)
+## Online index bloat cleanup (PG 17-19)
 
 Indexes degrade under heavy `UPDATE` and `DELETE` workloads even when heap bloat stays low. Rebuild bloated indexes online with `REINDEX CONCURRENTLY`:
 
@@ -57,7 +57,7 @@ Operational notes for `REINDEX CONCURRENTLY`:
 - It holds back the `xmin` horizon while running. Check expected build duration, disk headroom, and WAL rate before running it on very large relations.
 - If it fails or is canceled mid-run, it can leave an invalid `_ccnew` or `_ccold` index behind. Check the same-database `pg_stat_progress_create_index` anti-join query in [ad-hoc-health-diagnostics.md](ad-hoc-health-diagnostics.md) (checking both heap `relid` and `index_relid`) before dropping invalid indexes with `DROP INDEX CONCURRENTLY`.
 
-## Online Table Compaction on PG 17 and PG 18
+## Online table compaction on PG 17 and PG 18
 
 Before PG 19, compact bloated tables online with external tools:
 
@@ -66,7 +66,7 @@ Before PG 19, compact bloated tables online with external tools:
 
 Do not schedule blind weekly full-table repacks. Fix the root cause of bloat first (autovacuum tuning, `xmin` horizon leaks, unbatched updates) and repack only when absolute reclaimable bytes justify the disk, WAL, and lock cost.
 
-## PG 19 Native `REPACK (CONCURRENTLY)`
+## PG 19 native `REPACK (CONCURRENTLY)`
 
 PostgreSQL 19 introduces built-in `REPACK` and `REPACK (CONCURRENTLY)` to compact tables online without third-party extensions:
 
@@ -94,7 +94,7 @@ select *
 from pg_stat_progress_repack;
 ```
 
-## Index Integrity Verification with `amcheck`
+## Index integrity verification with `amcheck`
 
 After storage incidents, OS/glibc collation upgrades, or suspected corruption, verify indexes with the core `amcheck` extension:
 
@@ -110,7 +110,7 @@ select gin_index_check('public.documents_body_gin_idx');
 
 - **`bt_index_parent_check()` cannot run on a physical hot standby** (it requires lock/transaction behavior unsupported in recovery). Use `bt_index_check()` on hot standbys, and schedule `bt_index_parent_check()` on a writable instance (primary or isolated restored clone) during an acceptable write-blocking window (`ShareLock`).
 
-## Proactive Bloat Prevention
+## Proactive bloat prevention
 
 - Tune autovacuum per table and keep the `xmin` horizon moving.
 - Consider partitioning high-churn time-series or queue-like tables when measured retention, vacuum duration, or reclaimable bytes justify dropping/truncating partitions instead of running bulk `DELETE`s.

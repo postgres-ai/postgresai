@@ -1,8 +1,8 @@
-# OLTP Configuration Baseline
+# OLTP configuration baseline
 
 Tune OLTP clusters in this order: set a clean PostgreSQL and OS memory baseline first, enable logging and observability, tune autovacuum and checkpoints, then focus engineering time on query and schema optimization. Micro-tuning GUCs rarely outweighs fixing one missing index.
 
-## Core Memory and Planner Baseline
+## Core memory and planner baseline
 
 Size all memory parameters against the **effective memory limit** (container cgroup limit in Kubernetes/Docker, or host RAM on bare metal/VM), leaving headroom for OS page cache, autovacuum workers, and per-backend overhead:
 
@@ -16,7 +16,7 @@ Size all memory parameters against the **effective memory limit** (container cgr
 - **`max_connections` = 100 to 300** behind PgBouncer (avoid thousands of direct idle backends).
 - **Parallelism:** Set `max_worker_processes` near vCPU count, raise `max_parallel_workers` (default `8`, which caps parallel query workers even when `max_worker_processes` is higher), and set `max_parallel_workers_per_gather = 2` to `4` and `max_parallel_maintenance_workers = 4`.
 
-## Safety Timeouts
+## Safety timeouts
 
 Set timeouts globally or per application role so runaway queries cannot lock tables or pin `xmin`, then override them explicitly inside batch jobs, `pg_dump`, or reports:
 
@@ -32,7 +32,7 @@ alter role app_user set transaction_timeout = '2min';
 - **`transaction_timeout` (PG 17+):** `1min` to `5min` for app roles so chatty transactions with many short queries cannot stay open indefinitely.
 - **`lock_timeout`:** Do **not** set a tiny `lock_timeout` globally for all OLTP queries; set it explicitly (`100ms` to `2s`) inside schema migrations with a retry loop.
 
-## Observability and Logging Baseline
+## Observability and logging baseline
 
 Inspect `SHOW shared_preload_libraries;` before editing and **append** `pg_stat_statements` to the existing list. Overwriting `shared_preload_libraries` silently disables previously loaded extensions (such as `auto_explain`, `pgaudit`, or provider modules) on the next restart.
 
@@ -65,7 +65,7 @@ On PG 19+, set `log_autoanalyze_min_duration` separately as well, because PG 19 
 
 Review `log_min_duration_statement` and `log_temp_files` after launch so logs do not saturate disk I/O or fill the log volume.
 
-## Linux Kernel Baseline for OLTP
+## Linux kernel baseline for OLTP
 
 Apply in `/etc/sysctl.d/99-postgres.conf` (`sysctl --system`) on dedicated Linux hosts:
 
@@ -76,7 +76,7 @@ Apply in `/etc/sysctl.d/99-postgres.conf` (`sysctl --system`) on dedicated Linux
 - **`vm.zone_reclaim_mode = 0`** and **`kernel.numa_balancing = 0`:** Avoids NUMA cross-node thrashing on multi-socket servers.
 - **`net.core.somaxconn = 65535`** and **`fs.file-max`:** Handles high connection churn cleanly. Check current `sysctl fs.file-max` first (modern Linux 5.x/6.x kernels default much higher than `262144`) and raise it to at least `262144` only if the current value is lower.
 
-## Live Config Audit and Reload Verification
+## Live config audit and reload verification
 
 After every configuration reload, verify `pg_file_settings` has no rejected lines, then inspect active OLTP settings and pending restarts:
 

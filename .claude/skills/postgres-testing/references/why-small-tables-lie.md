@@ -1,10 +1,10 @@
-# When Fixture Size Changes the Query Plan
+# When fixture size changes the query plan
 
 A migration or query that passes CI on a 50-row test database can still cause a production outage on a 100M-row table. PostgreSQL's planner uses different fallback math, cost crossovers, and I/O assumptions at small scale.
 
-## Five Ways Small CI Tables Hide Production Failures
+## Five ways small CI tables hide production failures
 
-### 1. `DEFAULT_NUM_DISTINCT = 200` Caps at `ntuples` on Tiny Tables
+### 1. `DEFAULT_NUM_DISTINCT = 200` caps at `ntuples` on tiny tables
 
 When a column has no entry in `pg_statistic` (for example right after `ALTER TABLE ... ADD COLUMN`), `var_eq_const()` estimates equality selectivity as `1.0 / get_variable_numdistinct()`.
 
@@ -13,7 +13,7 @@ In PostgreSQL 17-19 (`src/backend/utils/adt/selfuncs.c`), `get_variable_numdisti
 - On a **50-row CI table**: `1.0 / 50 = 0.02`, estimating **1 row**. Every scan finishes in sub-millisecond time and passes CI.
 - On a **500M-row production table**: `1.0 / 200 = 0.005`, estimating **2.5M rows**. Combine that with `OR` and `LIMIT 1`, and the planner picks a zero-startup `Seq Scan` that reads all 500M rows when the new column is all `NULL`.
 
-### 2. Single-Page Heaps Fit in One Buffer
+### 2. Single-page heaps fit in one buffer
 
 PostgreSQL reads data in 8 KiB pages. When a test table holds 100 narrow rows, the entire heap fits in 1-2 pages (`relpages <= 2`).
 
@@ -21,14 +21,14 @@ PostgreSQL reads data in 8 KiB pages. When a test table holds 100 narrow rows, t
 - An `Index Scan` reads 1 index root page plus 1 heap page (2 buffers).
 - Because reading 1 heap page costs less than touching an index, the planner often picks `Seq Scan` on small tables even when a valid index exists, or it picks an index path that fails to scale once `relpages` reaches millions.
 
-### 3. Hot RAM, Visibility Map, and Physical Layout Differ from Production
+### 3. Hot RAM, visibility map, and physical layout differ from production
 
 A small test database usually fits completely inside `shared_buffers` and OS page cache and has zero dead-tuple bloat. However, do not assume a freshly loaded fixture is automatically all-visible or ordered by primary key:
 
 - **Visibility map:** `INSERT` does **not** mark heap pages all-visible; `VACUUM` sets the visibility map (`relallvisible`). An unvacuumed fixture can trigger unexpected `Heap Fetches` on `Index Only Scan`, while a freshly vacuumed single-stream load hides bloat and dead-tuple churn.
 - **Physical tuple order:** Concurrent inserts, updates, and deletes scatter matching rows across thousands of pages in production. Check actual `relallvisible` coverage, physical heap size (`pg_relation_size()`), and `pg_stats.correlation` instead of assuming layout.
 
-### 4. Synthetic Fixtures Miss Skew and Correlation
+### 4. Synthetic fixtures miss skew and correlation
 
 Small seed scripts usually insert uniform values (`status = 'active'`, 10 users, 5 rows each). They miss real production shapes:
 
@@ -36,7 +36,7 @@ Small seed scripts usually insert uniform values (`status = 'active'`, 10 users,
 - Multi-tenant hot spots where one `tenant_id` owns 40% of the table.
 - Correlated columns (such as `country` and `currency`, or `status` and `archived_at`) where single-column estimates multiply selectivities and underestimate rows by 100x, causing bad nested-loop joins.
 
-### 5. Zero Concurrent Lock Contention
+### 5. Zero concurrent lock contention
 
 CI runs migrations in an empty cluster with one connection. It does not reproduce:
 
@@ -44,7 +44,7 @@ CI runs migrations in an empty cluster with one connection. It does not reproduc
 - `CREATE INDEX CONCURRENTLY` waiting on a long transaction or failing with a leftover `INVALID` index.
 - Autovacuum holding `SHARE UPDATE EXCLUSIVE` while DDL waits for a conflicting lock.
 
-## Audit Fixture Size, Visibility Map, and Missing Stats
+## Audit fixture size, visibility map, and missing stats
 
 Run this query before trusting `EXPLAIN` output on a test database. It flags tables with fewer than 1,000 pages, fewer than 10,000 estimated rows, or columns missing planner statistics, sorted with the worst gaps first:
 
@@ -83,7 +83,7 @@ limit 30;
 
 The filter `c.relkind = 'r'` audits ordinary heaps and leaf partitions with real physical pages, excluding partitioned parents (`relkind = 'p'`) whose `relpages` is always `0` even at multi-terabyte scale. `vm_pct_est` is an estimate from cached `pg_class.relallvisible / relpages` (updated by `VACUUM` and `ANALYZE`); use `pg_visibility_map_summary()` from `pg_visibility` for exact physical coverage. `cols_missing_stats` excludes columns with disabled stats (`attstattarget = 0`) and PG 18+ virtual generated columns (`attgenerated = 'v'`).
 
-## Fixture Sizing Rules
+## Fixture sizing rules
 
 A universal row floor (such as 100,000 rows) does not prove plan parity on a 500M-row production table with skewed tenants or correlated columns. Size fixtures against observed production properties instead:
 

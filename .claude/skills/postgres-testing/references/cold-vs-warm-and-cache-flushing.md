@@ -1,15 +1,15 @@
-# Cold vs Warm Runs and Cache Flushing
+# Cold vs warm runs and cache flushing
 
 A single `EXPLAIN (ANALYZE, BUFFERS)` run misleads in either direction. A cold run inflates latency with one-time disk reads, while a warm run hides random I/O regressions behind RAM hits.
 
-## Safety Boundary: Dedicated Disposable Host Only
+## Safety boundary: dedicated disposable host only
 
 Restrict `pg_ctl restart`, host-level `drop_caches` / `purge`, and cluster-wide `pg_stat_reset()` / `pg_stat_reset_shared(null)` to a **positively identified disposable test instance on a dedicated host**:
 
 - **Shared hosts and thin clones:** Thin clones often share the host OS page cache and underlying storage or ZFS ARC cache with other clones or databases. Dropping OS caches disrupts every neighbor on the host, while shared storage caches can still serve pages warm. Record exactly which cache layers you controlled (`shared_buffers`, host OS page cache, storage cache).
 - **Autovacuum impact of `pg_stat_reset()`:** Resetting database stats wipes `n_live_tup`, `n_dead_tup`, and `n_mod_since_analyze` counters that autovacuum and autoanalyze rely on. On any shared or long-lived instance, **do not call `pg_stat_reset()`**; take before/after counter deltas instead.
 
-## The Cold + Warm Test Discipline
+## The cold + warm test discipline
 
 Run every candidate query through the same sequence before drawing conclusions:
 
@@ -101,7 +101,7 @@ pg_ctl restart -D "$PGDATA" -m fast
 
 PG 19 adds `pg_buffercache_mark_dirty_relation('public.orders')` and `pg_buffercache_mark_dirty_all()`, letting you test dirty-buffer writeback and checkpoint pressure deterministically without running a large `UPDATE` first.
 
-## Flushing the OS Page Cache (Dedicated Host Only)
+## Flushing the OS page cache (dedicated host only)
 
 Evicting `shared_buffers` alone lets `shared read` return in microseconds from kernel RAM. On a dedicated single-tenant test host, drop the OS page cache right after flushing `shared_buffers`:
 
@@ -117,7 +117,7 @@ sudo purge
 vm_stat
 ```
 
-## Warming Caches Consistently with `pg_prewarm`
+## Warming caches consistently with `pg_prewarm`
 
 When testing steady-state warm performance across iterations, pre-load the target table explicitly instead of relying on accidental warmup. Just like eviction, `pg_prewarm('public.orders', 'buffer')` skips indexes, `pg_class.reltoastrelid`, and its TOAST index, leaving out-of-line `text` and `jsonb` pages cold unless you prewarm them too:
 
@@ -140,7 +140,7 @@ select r.oid::regclass as relation, pg_prewarm(r.oid, 'buffer') as blocks_loaded
 from rels r;
 ```
 
-## Resetting vs Diffing Cumulative Statistics
+## Resetting vs diffing cumulative statistics
 
 - **Shared or long-lived instances:** Take before and after snapshots of `pg_stat_statements`, `pg_stat_user_tables`, and `pg_stat_io`, and subtract the deltas (see [pgss-workload-diffs.md](pgss-workload-diffs.md)).
 - **Disposable dedicated benchmark instances only:** Reset cumulative stats between iterations and record reset timestamps:

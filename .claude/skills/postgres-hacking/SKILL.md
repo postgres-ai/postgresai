@@ -11,11 +11,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Core Hacking
+# PostgreSQL core hacking
 
 Workflow for PostgreSQL core work on `master` and stable branches (PG 17, 18, 19): source builds, bug investigation, patch authoring or review, test suites, and mailing-list posts.
 
-## Never Generate
+## Never generate
 
 - **`pg_sleep()` synchronization in concurrency tests.** Use isolation specs (`src/test/isolation`) or injection points instead.
 - **Validation on non-assert builds.** Always test core fixes and bug investigations with `-Dcassert=true` or `--enable-cassert`.
@@ -24,7 +24,7 @@ Workflow for PostgreSQL core work on `master` and stable branches (PG 17, 18, 19
 - **HTML mail, Markdown formatting, or top-posted replies on PostgreSQL lists.** Send plain text, quote selectively, and reply inline or at the bottom.
 - **`pkill postgres` or `killall`.** Stop only servers you started via `pg_ctl stop -D <datadir>`.
 
-## Hard Rules
+## Hard rules
 
 - **Pin exact binaries and commits.** Record the full Git commit SHA and verify `postgres --version`; never infer version from a directory name.
 - **Isolate every cluster.** Use disposable data directories, unique ports, and private socket directories.
@@ -36,7 +36,7 @@ Workflow for PostgreSQL core work on `master` and stable branches (PG 17, 18, 19
 - **Prefer short commit hashes on lists.** Cite short Git hashes and numbered URLs rather than raw gitweb URLs.
 - **Route security issues privately.** Send ordinary bugs publicly, and send plausible privilege or data-boundary security issues to `security@postgresql.org`, including when released-branch exposure is uncertain.
 
-## Reference Guide
+## Reference guide
 
 Load only the references for your current step. When submitting a patch and mailing-list email together, read [build-and-test-suites.md](references/build-and-test-suites.md), [committer-ready-patches.md](references/committer-ready-patches.md), and [mailing-list-etiquette.md](references/mailing-list-etiquette.md); also read [minimal-reproducers.md](references/minimal-reproducers.md) for concurrency races, injection points, or bug reproducers.
 
@@ -48,7 +48,7 @@ Load only the references for your current step. When submitting a patch and mail
 | Formatting minimal patches (`git format-patch`), cfbot backbranch/review naming, commit messages, SGML docs, or CommitFest updates (also load `mailing-list-etiquette.md` and `build-and-test-suites.md` for patch + email) | [committer-ready-patches.md](references/committer-ready-patches.md) |
 | Drafting plain-text `pgsql-hackers` or `pgsql-bugs` emails, citing commits, checking duplicates, or handling security disclosure (also load `committer-ready-patches.md` when attaching patches) | [mailing-list-etiquette.md](references/mailing-list-etiquette.md) |
 
-## Quick Workflow
+## Quick workflow
 
 1. **Establish the target.** Fetch the official PostgreSQL remote, check out a clean worktree (`master` or `REL_XX_STABLE`), and record the base SHA.
 2. **Build with assertions.** Configure Meson or autotools with assertions and TAP tests enabled, then confirm the binary path and version.

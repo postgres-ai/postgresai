@@ -1,8 +1,8 @@
-# Testing DDL Locks and Table Rewrites
+# Testing DDL locks and table rewrites
 
 A migration that takes 5 ms on an empty DB can stall production by grabbing `ACCESS EXCLUSIVE`, rewriting or scanning a large heap, or queuing behind active reads. Verify four properties **independently** on a realistic table or clone: lock mode (`pg_locks`), heap rewrite (`relfilenode`), scan duration (`\timing`), and max canary query delay under contention.
 
-## 1. Inspect Exact Locks Inside `BEGIN ... ROLLBACK`
+## 1. Inspect exact locks inside `BEGIN ... ROLLBACK`
 
 For transactional DDL (`ALTER TABLE`, `DROP COLUMN`, `ADD CONSTRAINT`), enable `\timing on`, run inside `BEGIN ... ROLLBACK`, and query `pg_locks` before rollback (the same `SELECT` works standalone):
 
@@ -22,7 +22,7 @@ order by l.mode, target;
 
 **Non-transactional DDL:** `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `VACUUM`, and `REPACK (CONCURRENTLY)` (PG 19+) cannot run inside `BEGIN`; test them on a disposable clone.
 
-## 2. Check Heap Rewrites (`relfilenode`) and Scan Duration Separately
+## 2. Check heap rewrites (`relfilenode`) and scan duration separately
 
 If `ALTER TABLE` changes `pg_class.relfilenode`, PostgreSQL rewrote the heap under `ACCESS EXCLUSIVE` (for example `INT` to `BIGINT`, volatile defaults, or `STORED` generated columns). `pg_relation_filenode('public.orders')` returns `NULL` for partitioned parents (`relkind = 'p'`), hiding child-partition rewrites. Iterate `pg_partition_tree('public.orders')` with `where isleaf` inside `BEGIN ... ROLLBACK` with `\timing on` to check ordinary tables and partitioned leaves alike:
 
@@ -46,7 +46,7 @@ rollback;
 - **Zero rows returned:** proves **only** no heap file replacement, not fast metadata-only execution. `ALTER COLUMN ... SET NOT NULL` (without a validated `CHECK` or PG 18+ `NOT VALID` + `VALIDATE`) still scans the full heap under `ACCESS EXCLUSIVE`. Check `\timing` on production-sized data.
 - PG 18+ virtual generated columns (`GENERATED ALWAYS AS (...)`) skip heap rewrites; explicit `STORED` columns still rewrite.
 
-## 3. Test `lock_timeout` Retries and Canary Latency Under Contention
+## 3. Test `lock_timeout` retries and canary latency under contention
 
 Set a short `lock_timeout` (`50ms` to `200ms`) with a client-side retry loop for `ACCESS EXCLUSIVE` DDL. Account for two `deadlock_timeout` interactions:
 
@@ -82,7 +82,7 @@ order by lock_wait_duration desc nulls last;
 
 To log short waits in test server logs, enable `log_lock_waits = on` (default in PG 19; off by default in PG 17 and 18) and lower `deadlock_timeout` **below** `lock_timeout` (for example `deadlock_timeout = '50ms'` when `lock_timeout = '100ms'`). A `1s` `deadlock_timeout` misses `100ms` waits. Both `deadlock_timeout` and `log_lock_waits` are `PGC_SUSET` parameters: changing either at session level requires superuser or `GRANT SET ON PARAMETER deadlock_timeout, log_lock_waits TO <role>;` (PG 15+). `pg_read_all_settings` is read-only and does not permit `SET`.
 
-## 4. Inspect `INVALID` Indexes Safely
+## 4. Inspect `INVALID` indexes safely
 
 A cancelled or failed `CREATE INDEX CONCURRENTLY` or `REINDEX INDEX CONCURRENTLY` leaves an `INVALID` index that still slows writes while skipping reads (and blocks PG 19 `REPACK (CONCURRENTLY)`). Run this diagnostic after index migrations:
 

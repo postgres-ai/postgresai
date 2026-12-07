@@ -12,11 +12,11 @@ description: >-
 license: Apache-2.0
 ---
 
-# PostgreSQL Testing and Plan Verification
+# PostgreSQL testing and plan verification
 
 Workflow for testing schema changes, DDL lock footprints, SQL rewrites, and index changes across PostgreSQL 17, 18, and 19 before they reach production.
 
-## Never Generate
+## Never generate
 
 - **`EXPLAIN ANALYZE` on mutating or volatile prod statements.** It runs the query; `statement_timeout` cannot stop a fast commit, and `ROLLBACK` cannot undo sequences, WAL, locks, or triggers.
 - **Prod plan claims from `< 200`-row CI fixtures.** `DEFAULT_NUM_DISTINCT = 200` caps at `ntuples`, hiding missing-stat `Seq Scan` regressions, skew, and I/O crossovers.
@@ -24,7 +24,7 @@ Workflow for testing schema changes, DDL lock footprints, SQL rewrites, and inde
 - **`pg_stat_reset()`, `pg_ctl restart`, or host `drop_caches` / `purge` on shared hosts.** Resetting wipes autovacuum counters and OS cache drops hit every neighbor; use counter deltas on shared instances.
 - **`pg_dump --schema-only --statistics`.** PG 18 and 19 reject that flag combination; use `--no-data --statistics` or `--statistics-only`.
 
-## Hard Rules
+## Hard rules
 
 - **Match prod scale, skew, and planner GUCs.** Pair restored stats with real heap/index sizes, or test on a prod-sized restore or thin clone.
 - **Default to plain `EXPLAIN` on prod.** Run `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL)` for writes or volatile queries on an isolated copy; compare buffer visits (`shared hit + read`) alongside latency, temp I/O, and workers.
@@ -34,7 +34,7 @@ Workflow for testing schema changes, DDL lock footprints, SQL rewrites, and inde
 - **Diff the full workload before and after.** Compare `pg_stat_statements` keyed by `(dbid, userid, queryid, toplevel)` plus `pg_stat_user_tables` (`n_tup_hot_upd`) for WAL and HOT regressions.
 - **Change one variable per benchmark.** Use an isolated host, pin one snapshot across thin clones, and verify zero hidden errors.
 
-## Reference Guide
+## Reference guide
 
 Load only the reference matching your decision or symptom:
 
@@ -49,7 +49,7 @@ Load only the reference matching your decision or symptom:
 | Catching workload regressions, write amplification, WAL spikes, lost HOT updates, or PG 19 plan shifts via `pg_stat_statements` diffs | [references/pgss-workload-diffs.md](references/pgss-workload-diffs.md) |
 | Running reproducible `pgbench` benchmarks, avoiding hidden errors, or comparing isolated restores and DBLab thin clones | [references/benchmark-hygiene-and-thin-clones.md](references/benchmark-hygiene-and-thin-clones.md) |
 
-## Quick Verification Flow
+## Quick verification flow
 
 1. **Match planner and scale.** Copy non-default prod GUCs (`effective_cache_size`, `random_page_cost`, `work_mem`). Run on an isolated physical restore + `psql` or a snapshot-pinned DBLab thin clone (`pgai dblab`); pair PG 18+ restored stats with representative physical sizes for skew checks.
 2. **Audit DDL safety.** Inspect `pg_locks`, check leaf `relfilenode` and `\timing`, measure max canary delay under `lock_timeout` retries, and verify no `INVALID` indexes remain.

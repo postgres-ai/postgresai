@@ -1,8 +1,8 @@
-# Committer-Ready Patches
+# Committer-ready patches
 
 Deliver minimal, clean, well-tested patches that a PostgreSQL committer can read, verify, and apply with minimal rework.
 
-## Scope and Test Proof
+## Scope and test proof
 
 - Keep **one independently actionable defect per patch**. Split refactors, test cleanups, or separate bug fixes into distinct patches in a series (`0001`, `0002`, ...).
 - Avoid unrelated formatting changes or drive-by edits outside the lines your fix requires.
@@ -13,7 +13,7 @@ Deliver minimal, clean, well-tested patches that a PostgreSQL committer can read
 
 For cache, ownership, or lifetime fixes, audit partial construction, error cleanup, transaction and subtransaction abort, reentry, and cross-session invalidation before formatting the patch.
 
-## Formatting Patches with `git format-patch`
+## Formatting patches with `git format-patch`
 
 Fetch the latest official upstream branch head first, rebase cleanly onto it, and record the exact base commit SHA:
 
@@ -41,7 +41,7 @@ git -C ../clean-apply diff --exit-code "$TESTED_SHA" HEAD
 
 Apply the entire ordered series (`v1-*.patch`), not just `0001`, and compare the resulting `HEAD` tree directly against `$TESTED_SHA` using `git diff --exit-code` (or assert matching tree IDs with `git rev-parse "$TESTED_SHA^{tree}"` and `git -C ../clean-apply rev-parse HEAD^{tree}`) so automation fails on any drift. Running bare `git diff` inside `../clean-apply` only checks unstaged edits and stays empty even when `0002+` are missing. Confirm zero diff, a warning-free build, and passing focused and full affected suites, then remove the temporary worktree (`git worktree remove ../clean-apply`).
 
-## Backbranch Files and `cfbot` Naming Rules
+## Backbranch files and `cfbot` naming rules
 
 The PostgreSQL CommitFest bot (`cfbot`) automatically picks up the **last message** in a thread that has an attachment ending in `.patch` or `.diff` (optionally compressed or archived) and applies every matching file, sorted by filename, to `master`.
 
@@ -52,7 +52,7 @@ Follow these naming rules so `cfbot` keeps testing `master` cleanly:
 - **Third-party review diffs on someone else's CommitFest thread:** Prefix your attachment with `nocfbot-` (such as `nocfbot-test-case.diff`) or use a `.txt` suffix. `cfbot` skips files starting with `nocfbot`, preserving the original author's patch set.
 - State clearly in the email body which attachment applies to which branch.
 
-## Commit Message Format
+## Commit message format
 
 Write the commit message as a concise proposal (committers edit it before pushing):
 
@@ -78,7 +78,7 @@ Guidelines:
 - **Trailers:** Include `Discussion: https://postgr.es/m/<Message-ID>` and `Backpatch-through:` naming the oldest affected supported branch (omit `Backpatch-through:` for `master`-only features).
 - **Credits:** Include `Author:`, `Reviewed-by:`, `Tested-by:`, and `Reported-by:` lines only for verified contributors who actually did that work.
 
-## Documentation and Catalog Checks
+## Documentation and catalog checks
 
 - Update SGML documentation (`doc/src/sgml/`) whenever user-visible behavior, SQL syntax, system views, or GUCs change.
 - Verify the docs build cleanly:
@@ -93,7 +93,7 @@ make -C doc/src/sgml html
 
 - If your patch changes system catalog layouts, `pg_proc.dat` entries, or binary catalog representations, note in the thread that a `catversion` bump (`CATALOG_VERSION_NO` in `src/include/catalog/catversion.h`) will be needed at commit time (committers usually bump it themselves to avoid merge conflicts).
 
-## CommitFest Hygiene
+## CommitFest hygiene
 
 - Register new feature patches or unfixed bugs needing review in the **currently Open** CommitFest, never in the `In Progress` one. Use the Drafts CommitFest for work not yet ready for review.
 - Bug fixes for released branches do not strictly require a CommitFest entry, though adding one gives automated cross-platform `cfbot` coverage.
