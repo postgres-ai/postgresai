@@ -47,11 +47,11 @@ Load only the reference matching your decision or symptom:
 | Proving DDL lock modes (`pg_locks`), heap/partition rewrites (`relfilenode`), scan duration, `lock_timeout` canary delay, or `INVALID` indexes | [references/testing-ddl-locks.md](references/testing-ddl-locks.md) |
 | Separating cold vs warm I/O, evicting `shared_buffers` + TOAST (PG 17 vs PG 18+), dropping OS cache safely, or prewarming | [references/cold-vs-warm-and-cache-flushing.md](references/cold-vs-warm-and-cache-flushing.md) |
 | Catching workload regressions, write amplification, WAL spikes, lost HOT updates, or PG 19 plan shifts via `pg_stat_statements` diffs | [references/pgss-workload-diffs.md](references/pgss-workload-diffs.md) |
-| Running reproducible `pgbench` benchmarks, avoiding hidden errors, or comparing isolated restores and DBLab thin clones | [references/benchmark-hygiene-and-thin-clones.md](references/benchmark-hygiene-and-thin-clones.md) |
+| Running reproducible `pgbench` benchmarks, avoiding hidden errors, or comparing isolated restores and thin clones | [references/benchmark-hygiene-and-thin-clones.md](references/benchmark-hygiene-and-thin-clones.md) |
 
 ## Quick verification flow
 
-1. **Match planner and scale.** Copy non-default prod GUCs (`effective_cache_size`, `random_page_cost`, `work_mem`). Run on an isolated physical restore + `psql` or a snapshot-pinned DBLab thin clone (`pgai dblab`); pair PG 18+ restored stats with representative physical sizes for skew checks.
+1. **Match planner and scale.** Copy non-default prod GUCs (`effective_cache_size`, `random_page_cost`, `work_mem`). Run on an isolated physical restore or a snapshot-pinned copy-on-write clone/branch with `psql`; pair PG 18+ restored stats with representative physical sizes for skew checks.
 2. **Audit DDL safety.** Inspect `pg_locks`, check leaf `relfilenode` and `\timing`, measure max canary delay under `lock_timeout` retries, and verify no `INVALID` indexes remain.
 3. **Run 3-state plan checks.** Capture `EXPLAIN (ANALYZE, BUFFERS)` post-DDL, post-`ANALYZE`, post-partial-backfill + `ANALYZE`, and post-full-backfill + `ANALYZE`.
 4. **Test cold and warm.** Flush caches on a dedicated test instance (noting layers flushed), run 2-3 warm passes, and compare `shared hit + read`, latency, temp I/O, `Rows Removed by Filter`, and `Heap Fetches`.

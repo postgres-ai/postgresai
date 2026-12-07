@@ -1,15 +1,18 @@
 ---
 name: postgres-query-tuning
 description: >-
-  Diagnose and optimize slow PostgreSQL queries across PG 17, 18, and 19. Use when
-  reading EXPLAIN (ANALYZE, BUFFERS) plans, fixing Seq Scan or Nested Loop regressions,
-  adding CREATE STATISTICS, stabilizing plans with pg_plan_advice or pg_stash_advice,
-  triaging pg_stat_statements workloads, designing composite, partial, expression, or
-  covering indexes, choosing B-tree, GIN, GiST, BRIN, or Hash indexes, auditing unused
-  or redundant indexes, fixing OR/LIMIT traps, replacing OFFSET pagination or N+1 loops,
-  debugging prepared-statement generic plan lock storms, or tuning work_mem and AIO. For
-  live DDL lock safety use postgres-migrations; for modeling new tables or RLS use
-  postgres-schema-design; for benchmark harnesses or lock proofs use postgres-testing.
+  Write, review, or optimize slow PostgreSQL SQL queries and indexes across PG
+  17, 18, and 19. Use when designing or fixing partial, composite, covering, or
+  expression indexes, optimizing WHERE ... ORDER BY ... LIMIT or OR/LIMIT
+  queries, reading EXPLAIN (ANALYZE, BUFFERS) plans, analyzing
+  pg_stat_statements, replacing OFFSET pagination or N+1 loops, fixing Seq Scan
+  or Nested Loop regressions, adding CREATE STATISTICS, stabilizing plans with
+  pg_plan_advice or pg_stash_advice, choosing B-tree/GIN/GiST/BRIN/Hash or
+  auditing unused indexes, debugging prepared-statement generic plan lock
+  storms, or tuning work_mem and PG 18 AIO. For live DDL lock safety use
+  postgres-migrations; for modeling new tables or RLS use
+  postgres-schema-design; for benchmark harnesses or lock proofs use
+  postgres-testing.
 license: Apache-2.0
 ---
 

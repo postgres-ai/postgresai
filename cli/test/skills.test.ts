@@ -2,12 +2,14 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Command } from "commander";
 import { BUNDLED_SKILL_FILES, BUNDLED_SKILLS } from "../lib/skills-embedded";
 import {
   ALL_SKILLS,
   DEFAULT_SKILLS,
+  MANIFEST_FILE,
   OPT_IN_SKILLS,
   detectAgents,
   registerSkillsCommand,
@@ -16,6 +18,8 @@ import {
   validateSkillName,
   type SkillsEnvironment,
 } from "../lib/skills";
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 const roots: string[] = [];
 function sandbox(): SkillsEnvironment {
@@ -112,18 +116,31 @@ describe("bundled skills and paths", () => {
     expect(result.installed).toEqual([]);
     expect(fs.readdirSync(env.home)).toEqual([]);
   });
-  test("list missing/installed/different; update replaces atomically", () => {
+  test("list missing/installed/different; preserves edits by default and replaces atomically with --force", () => {
     const env = sandbox();
     expect(runSkills("list", {}, env).targets.every((t) => t.status === "missing")).toBe(true);
     const file = runSkills("install", { agent: "claude", skill: "postgresai" }, env).installed[0];
     expect(runSkills("list", { skill: "postgresai" }, env).targets[0].status).toBe("installed");
-    fs.writeFileSync(file, "old content");
+    fs.writeFileSync(file, "user edit");
     const inode = fs.statSync(file).ino;
     expect(runSkills("list", { skill: "postgresai" }, env).targets[0].status).toBe("different");
-    expect(runSkills("install", { skill: "postgresai" }, env).updated).toEqual([file]);
+    // Re-install without --force preserves user-modified SKILL.md.
+    const preserved = runSkills("install", { skill: "postgresai" }, env);
+    expect(preserved.errors).toEqual([]);
+    expect(preserved.preserved).toEqual([file]);
+    expect(preserved.updated).toEqual([]);
+    expect(preserved.installed).toEqual([]);
+    expect(preserved.targets[0].status).toBe("preserved");
+    expect(preserved.targets[0].preserved).toEqual(["SKILL.md"]);
+    expect(fs.readFileSync(file, "utf8")).toBe("user edit");
+    expect(fs.statSync(file).ino).toBe(inode);
+    // Re-install with --force replaces atomically.
+    const forced = runSkills("install", { skill: "postgresai", force: true }, env);
+    expect(forced.updated).toEqual([file]);
+    expect(forced.preserved).toEqual([]);
     expect(fs.readFileSync(file, "utf8")).toBe(canonical);
     expect(fs.statSync(file).ino).not.toBe(inode);
-    expect(fs.readdirSync(path.dirname(file))).toEqual(["SKILL.md"]);
+    expect(fs.readdirSync(path.dirname(file)).sort()).toEqual([MANIFEST_FILE, "SKILL.md"]);
   });
   test("remove respects scope, dry run and absent paths", () => {
     const env = sandbox();
@@ -186,7 +203,7 @@ describe("multi-file extraction and opt-in selection", () => {
     const untouchedRef = path.join(skillDir, "references/foreign-keys-safe.md");
     const untouchedMtime = fs.statSync(untouchedRef).mtimeMs;
 
-    // Modify one reference file -> list reports different, remove refuses, install repairs atomically.
+    // Modify one reference file -> list reports different, remove refuses, install preserves without --force and repairs atomically with --force.
     fs.writeFileSync(refFile, "edited reference");
     const oldInode = fs.statSync(refFile).ino;
     expect(runSkills("list", opts, env).targets[0].status).toBe("different");
@@ -195,7 +212,13 @@ describe("multi-file extraction and opt-in selection", () => {
     expect(refusedRemove.errors[0].message).toContain("Preserving modified references/batched-backfills.md");
     expect(fs.readFileSync(refFile, "utf8")).toBe("edited reference");
 
-    const repaired = runSkills("install", opts, env);
+    const preserved = runSkills("install", opts, env);
+    expect(preserved.errors).toEqual([]);
+    expect(preserved.preserved).toEqual([path.join(skillDir, "SKILL.md")]);
+    expect(preserved.updated).toEqual([]);
+    expect(fs.readFileSync(refFile, "utf8")).toBe("edited reference");
+
+    const repaired = runSkills("install", { ...opts, force: true }, env);
     expect(repaired.errors).toEqual([]);
     expect(repaired.updated).toEqual([path.join(skillDir, "SKILL.md")]);
     expect(fs.readFileSync(refFile, "utf8")).toBe(BUNDLED_SKILL_FILES["postgres-migrations"]["references/batched-backfills.md"]);
@@ -461,12 +484,20 @@ describe("CLI integration signed out with network forbidden", () => {
     const remove = cli(env, ["skills", "--json", "remove", "-p", "-a", "all"]);
     expect(remove.status).toBe(0); expect(JSON.parse(remove.stdout).removed).toHaveLength(3 * DEFAULT_SKILLS.length);
   });
-  test("aliases and transparent updated output", () => {
+  test("aliases and transparent preserved/updated output", () => {
     const env = sandbox();
     expect(cli(env, ["skills", "add", "--agent", "claude"]).status).toBe(0);
     const file = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
-    fs.writeFileSync(file, "old");
-    expect(cli(env, ["skills", "add", "--agent", "claude"]).stdout).toContain("updated:");
+    fs.writeFileSync(file, "user edit");
+    const preserved = cli(env, ["skills", "add", "--agent", "claude"]);
+    expect(preserved.status).toBe(0);
+    expect(preserved.stdout).toContain("preserved:");
+    expect(preserved.stdout).toContain("--force");
+    expect(fs.readFileSync(file, "utf8")).toBe("user edit");
+    const forced = cli(env, ["skills", "add", "--agent", "claude", "--force"]);
+    expect(forced.status).toBe(0);
+    expect(forced.stdout).toContain("updated:");
+    expect(fs.readFileSync(file, "utf8")).toBe(canonical);
     expect(JSON.parse(cli(env, ["skills", "ls", "--json"]).stdout).targets[0].status).toBe("installed");
     expect(cli(env, ["skills", "rm"]).status).toBe(0);
     expect(cli(env, ["skill", "uninstall"]).status).toBe(0);
@@ -537,14 +568,16 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(JSON.parse(removed.stdout).removed).toHaveLength(1);
     expect(fs.lstatSync(path.join(env.home, ".claude/skills/postgresai")).isSymbolicLink()).toBe(true);
   });
-  test("text output supplies paths, file counts, opt-in note, and next step", () => {
+  test("text output supplies paths, file counts, and opt-in note without pushy init prompt", () => {
     const result = cli(sandbox(), ["skills", "--dry-run"]);
     expect(result.status).toBe(0); expect(result.stdout).toContain("would install:");
     expect(result.stdout).toContain("files)");
-    expect(result.stdout).not.toContain("Check my Postgres with PostgresAI");
+    expect(result.stdout).not.toContain("npx pgai init");
     const installed = cli(sandbox(), ["skills"]);
     expect(installed.status).toBe(0);
     expect(installed.stdout).toContain("Opt-in skills available: postgres-hacking");
+    expect(installed.stdout).not.toContain("npx pgai init");
+    expect(installed.stdout).not.toContain("Ask your agent:");
   });
   test("repeated agents across levels, case folding and optional skill", () => {
     for (const args of [
@@ -562,16 +595,19 @@ describe("CLI integration signed out with network forbidden", () => {
       expect(JSON.parse(bad.stdout).error).toContain("Unknown bundled skill");
     }
   });
-  test("hints only for successful real installs; list help omits dry-run", () => {
+  test("no pushy init prompt on installs; list help omits dry-run", () => {
     const env = sandbox();
-    expect(cli(env, ["skills"]).stdout).toContain("Ask your agent:");
-    expect(cli(env, ["skills", "--dry-run"]).stdout).not.toContain("Ask your agent:");
-    expect(cli(env, ["skills"]).stdout).toContain("Ask your agent:");
+    const first = cli(env, ["skills"]);
+    expect(first.status).toBe(0);
+    expect(first.stdout).not.toContain("npx pgai init");
+    expect(first.stdout).not.toContain("Ask your agent:");
+    expect(cli(env, ["skills", "--dry-run"]).stdout).not.toContain("npx pgai init");
+    expect(cli(env, ["skills"]).stdout).not.toContain("npx pgai init");
     expect(cli(env, ["skills", "list", "--help"]).stdout).not.toContain("--dry-run");
     fs.symlinkSync(env.cwd, path.join(env.home, ".cursor"));
     const failed = cli(env, ["skills", "-a", "cursor"]);
     expect(failed.status).toBe(1);
-    expect(failed.stdout).not.toContain("Ask your agent:");
+    expect(failed.stdout).not.toContain("npx pgai init");
     const listed = cli(env, ["skills", "list", "-a", "cursor", "--json"]);
     expect(JSON.parse(listed.stdout).skipped).toEqual([]);
   });
@@ -703,19 +739,20 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     expect(dryInstall.stdout).not.toContain("Opt-in skills available:");
     expect(dryInstall.stdout).not.toContain("Ask your agent:");
 
-    // Real install: shows installed, opt-in hint, and PostgresAI next-step prompt.
+    // Real install: shows installed and opt-in hint, without pushy pgai init prompt.
     const install = runCmd(env, ["skills", "-a", "claude"]);
     expect(install.exitCode).toBe(0);
     expect(install.stdout).toContain("PostgresAI skills -- global");
     expect(install.stdout).toContain("installed:");
     expect(install.stdout).toContain("Opt-in skills available: postgres-hacking");
-    expect(install.stdout).toContain('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
+    expect(install.stdout).not.toContain("npx pgai init");
+    expect(install.stdout).not.toContain("Ask your agent:");
 
-    // Second install: reports unchanged and still shows next-step prompt.
+    // Second install: reports unchanged without pushy prompt.
     const second = runCmd(env, ["skills", "install", "-a", "claude"]);
     expect(second.exitCode).toBe(0);
     expect(second.stdout).toContain("unchanged:");
-    expect(second.stdout).toContain("Ask your agent:");
+    expect(second.stdout).not.toContain("npx pgai init");
 
     // List with --dry-run (forced false) shows opt-in hint because postgres-hacking is missing.
     const listed = runCmd(env, ["skills", "--dry-run", "list", "-a", "claude"]);
@@ -725,15 +762,25 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     expect(listed.stdout).toContain("missing:");
     expect(listed.stdout).toContain("Opt-in skills available: postgres-hacking");
 
-    // Modify one skill -> dry-run reports "would update:", real install reports "updated:".
+    // Modify one skill -> dry-run reports "would preserve:", install preserves, --force dry-run reports "would update:", --force install reports "updated:".
     const pgaiFile = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
-    fs.writeFileSync(pgaiFile, "stale content");
-    const dryUpdate = runCmd(env, ["skills", "install", "postgresai", "-a", "claude", "--dry-run"]);
+    fs.writeFileSync(pgaiFile, "user custom content");
+    const dryPreserve = runCmd(env, ["skills", "install", "postgresai", "-a", "claude", "--dry-run"]);
+    expect(dryPreserve.exitCode).toBe(0);
+    expect(dryPreserve.stdout).toContain("would preserve:");
+    expect(dryPreserve.stdout).toContain("--force");
+    const preserved = runCmd(env, ["skills", "add", "postgresai", "-a", "claude"]);
+    expect(preserved.exitCode).toBe(0);
+    expect(preserved.stdout).toContain("preserved:");
+    expect(preserved.stdout).toContain("--force");
+    expect(fs.readFileSync(pgaiFile, "utf8")).toBe("user custom content");
+    const dryUpdate = runCmd(env, ["skills", "install", "postgresai", "-a", "claude", "--dry-run", "--force"]);
     expect(dryUpdate.exitCode).toBe(0);
     expect(dryUpdate.stdout).toContain("would update:");
-    const updated = runCmd(env, ["skills", "add", "postgresai", "-a", "claude"]);
+    const updated = runCmd(env, ["skills", "add", "postgresai", "-a", "claude", "--force"]);
     expect(updated.exitCode).toBe(0);
     expect(updated.stdout).toContain("updated:");
+    expect(fs.readFileSync(pgaiFile, "utf8")).toBe(canonical);
 
     // Linked skill renders "linked:" in text mode.
     runSkills("install", { agent: "universal", skill: "postgresai" }, env);
@@ -765,7 +812,8 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     const allInstall = runCmd(env, ["skills", "--all", "-p", "-a", "claude"]);
     expect(allInstall.exitCode).toBe(0);
     expect(allInstall.stdout).not.toContain("Opt-in skills available:");
-    expect(allInstall.stdout).toContain("Ask your agent:");
+    expect(allInstall.stdout).not.toContain("npx pgai init");
+    expect(allInstall.stdout).not.toContain("Ask your agent:");
     const allList = runCmd(env, ["skills", "list", "-p", "-a", "claude"]);
     expect(allList.exitCode).toBe(0);
     expect(allList.stdout).not.toContain("Opt-in skills available:");
@@ -852,5 +900,186 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     const badSubcmd = runCmd(env, ["skills", "--uninstall", "list", "-a", "claude"]);
     expect(badSubcmd.exitCode).toBe(1);
     expect(badSubcmd.stderr).toContain("Error: Cannot combine --uninstall with 'list'");
+  });
+
+  test("CLI preserves user-edited SKILL.md without --force, overwrites with --force, and never prints npx pgai init", () => {
+    const env = sandbox();
+    const first = runCmd(env, ["skills", "install", "postgresai", "-a", "claude"]);
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout).not.toContain("npx pgai init");
+    const file = path.join(env.home, ".claude/skills/postgresai/SKILL.md");
+    fs.writeFileSync(file, "custom team prompt");
+
+    const preserved = runCmd(env, ["skills", "postgresai", "-a", "claude"]);
+    expect(preserved.exitCode).toBe(0);
+    expect(preserved.stdout).toContain("preserved:");
+    expect(preserved.stdout).toContain("pass --force to overwrite");
+    expect(preserved.stdout).not.toContain("npx pgai init");
+    expect(fs.readFileSync(file, "utf8")).toBe("custom team prompt");
+
+    // Parent-level --force before subcommand also overwrites.
+    const forced = runCmd(env, ["skills", "--force", "install", "postgresai", "-a", "claude"]);
+    expect(forced.exitCode).toBe(0);
+    expect(forced.stdout).toContain("updated:");
+    expect(forced.stdout).not.toContain("npx pgai init");
+    expect(fs.readFileSync(file, "utf8")).toBe(canonical);
+  });
+
+  test("CLI upgrade updates unmodified older bundled file and prunes stale dropped file so remove exits 0", () => {
+    const env = sandbox();
+    expect(runCmd(env, ["skills", "install", "postgres-migrations", "-a", "claude"]).exitCode).toBe(0);
+    const skillDir = path.join(env.home, ".claude/skills/postgres-migrations");
+    const skillFile = path.join(skillDir, "SKILL.md");
+    const staleRel = "references/legacy/dropped-guide.md";
+    const stalePath = path.join(skillDir, ...staleRel.split("/"));
+    const oldSkillContent = "# old v1 bundled skill\n";
+    const staleContent = "# old dropped reference\n";
+
+    fs.mkdirSync(path.dirname(stalePath), { recursive: true });
+    fs.writeFileSync(skillFile, oldSkillContent);
+    fs.writeFileSync(stalePath, staleContent);
+    const manifestPath = path.join(skillDir, MANIFEST_FILE);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, string>;
+    manifest["SKILL.md"] = sha256(oldSkillContent);
+    manifest[staleRel] = sha256(staleContent);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    // Re-install without --force upgrades old bundled file and prunes unmodified stale file + empty subdir.
+    const upgraded = runCmd(env, ["skills", "install", "postgres-migrations", "-a", "claude"]);
+    expect(upgraded.exitCode).toBe(0);
+    expect(upgraded.stdout).toContain("updated:");
+    expect(fs.readFileSync(skillFile, "utf8")).toBe(BUNDLED_SKILLS["postgres-migrations"]);
+    expect(fs.existsSync(stalePath)).toBe(false);
+    expect(fs.existsSync(path.dirname(stalePath))).toBe(false);
+    const nextManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, string>;
+    expect(nextManifest[staleRel]).toBeUndefined();
+    expect(nextManifest["SKILL.md"]).toBe(sha256(BUNDLED_SKILLS["postgres-migrations"]));
+
+    // Subsequent remove succeeds cleanly with exit 0 and deletes skill directory.
+    const removed = runCmd(env, ["skills", "remove", "postgres-migrations", "-a", "claude"]);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.stdout).toContain("removed:");
+    expect(fs.existsSync(skillDir)).toBe(false);
+  });
+});
+
+describe("manifest upgrades, preservation, and safety edge cases", () => {
+  test("preserves pre-existing SKILL.md without manifest unless --force is passed", () => {
+    const env = sandbox();
+    const skillDir = path.join(env.home, ".claude/skills/postgresai");
+    const file = path.join(skillDir, "SKILL.md");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(file, "hand-crafted local skill");
+
+    const preserved = runSkills("install", { agent: "claude", skill: "postgresai" }, env);
+    expect(preserved.errors).toEqual([]);
+    expect(preserved.preserved).toEqual([file]);
+    expect(preserved.installed).toEqual([]);
+    expect(fs.readFileSync(file, "utf8")).toBe("hand-crafted local skill");
+    expect(fs.existsSync(path.join(skillDir, MANIFEST_FILE))).toBe(false);
+
+    const forced = runSkills("install", { agent: "claude", skill: "postgresai", force: true }, env);
+    expect(forced.errors).toEqual([]);
+    expect(forced.updated).toEqual([file]);
+    expect(fs.readFileSync(file, "utf8")).toBe(canonical);
+    expect(fs.existsSync(path.join(skillDir, MANIFEST_FILE))).toBe(true);
+  });
+
+  test("backfills manifest on identical pre-manifest install without rewriting SKILL.md", () => {
+    const env = sandbox();
+    const skillDir = path.join(env.home, ".claude/skills/postgresai");
+    const file = path.join(skillDir, "SKILL.md");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(file, canonical);
+    const mtime = fs.statSync(file).mtimeMs;
+
+    const result = runSkills("install", { agent: "claude", skill: "postgresai" }, env);
+    expect(result.errors).toEqual([]);
+    expect(result.skipped).toEqual([file]);
+    expect(fs.statSync(file).mtimeMs).toBe(mtime);
+    const manifest = JSON.parse(fs.readFileSync(path.join(skillDir, MANIFEST_FILE), "utf8")) as Record<string, string>;
+    expect(manifest["SKILL.md"]).toBe(sha256(canonical));
+  });
+
+  test("preserves user-edited stale dropped file on upgrade and refuses its deletion on remove", () => {
+    const env = sandbox();
+    runSkills("install", { agent: "claude", skill: "postgres-migrations" }, env);
+    const skillDir = path.join(env.home, ".claude/skills/postgres-migrations");
+    const staleRel = "references/dropped.md";
+    const stalePath = path.join(skillDir, ...staleRel.split("/"));
+    fs.writeFileSync(stalePath, "user customized dropped file");
+    const manifestPath = path.join(skillDir, MANIFEST_FILE);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, string>;
+    manifest[staleRel] = sha256("original dropped content");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    // Also delete one current ref so install has real work to do alongside preserving the edited stale file.
+    const refFile = path.join(skillDir, "references/batched-backfills.md");
+    fs.unlinkSync(refFile);
+    const upgraded = runSkills("install", { agent: "claude", skill: "postgres-migrations" }, env);
+    expect(upgraded.errors).toEqual([]);
+    expect(fs.existsSync(refFile)).toBe(true);
+    expect(fs.readFileSync(stalePath, "utf8")).toBe("user customized dropped file");
+
+    // Remove refuses to delete the user-edited dropped file.
+    const removed = runSkills("remove", { agent: "claude", skill: "postgres-migrations" }, env);
+    expect(removed.errors).toHaveLength(1);
+    expect(removed.errors[0].message).toContain(`Preserving modified ${staleRel}`);
+    expect(fs.readFileSync(stalePath, "utf8")).toBe("user customized dropped file");
+  });
+
+  test("remove directly cleans unmodified older bundled file and unmodified stale dropped file", () => {
+    const env = sandbox();
+    runSkills("install", { agent: "claude", skill: "postgres-migrations" }, env);
+    const skillDir = path.join(env.home, ".claude/skills/postgres-migrations");
+    const skillFile = path.join(skillDir, "SKILL.md");
+    const staleRel = "references/old-ref.md";
+    const stalePath = path.join(skillDir, ...staleRel.split("/"));
+    fs.writeFileSync(skillFile, "older v1 skill");
+    fs.writeFileSync(stalePath, "older dropped ref");
+    const manifestPath = path.join(skillDir, MANIFEST_FILE);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, string>;
+    manifest["SKILL.md"] = sha256("older v1 skill");
+    manifest[staleRel] = sha256("older dropped ref");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const removed = runSkills("remove", { agent: "claude", skill: "postgres-migrations" }, env);
+    expect(removed.errors).toEqual([]);
+    expect(removed.removed).toEqual([skillFile]);
+    expect(fs.existsSync(skillDir)).toBe(false);
+  });
+
+  test("handles corrupt manifest safely, refuses symlinked manifest, and cleans leftover manifest on remove", () => {
+    const env = sandbox();
+    const skillDir = path.join(env.home, ".claude/skills/postgresai");
+    const file = path.join(skillDir, "SKILL.md");
+    const manifestPath = path.join(skillDir, MANIFEST_FILE);
+    runSkills("install", { agent: "claude", skill: "postgresai" }, env);
+
+    // Corrupt JSON manifest degrades safely: user edit is still preserved.
+    fs.writeFileSync(manifestPath, "{not valid json");
+    fs.writeFileSync(file, "edited with corrupt manifest");
+    const preserved = runSkills("install", { agent: "claude", skill: "postgresai" }, env);
+    expect(preserved.errors).toEqual([]);
+    expect(preserved.preserved).toEqual([file]);
+    expect(fs.readFileSync(file, "utf8")).toBe("edited with corrupt manifest");
+
+    // Non-object JSON manifest also degrades safely.
+    fs.writeFileSync(manifestPath, "[]");
+    expect(runSkills("install", { agent: "claude", skill: "postgresai" }, env).preserved).toEqual([file]);
+
+    // Leftover manifest after manual SKILL.md deletion is tidied on remove.
+    fs.unlinkSync(file);
+    const cleaned = runSkills("remove", { agent: "claude", skill: "postgresai" }, env);
+    expect(cleaned.errors).toEqual([]);
+    expect(cleaned.skipped).toEqual([file]);
+    expect(fs.existsSync(skillDir)).toBe(false);
+
+    // Symlinked manifest is refused.
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.symlinkSync(path.join(env.cwd, "outside.json"), manifestPath);
+    const bad = runSkills("install", { agent: "claude", skill: "postgresai" }, env);
+    expect(bad.targets[0].status).toBe("symlink");
+    expect(bad.errors).toHaveLength(1);
   });
 });

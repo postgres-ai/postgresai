@@ -38,8 +38,8 @@ where e.extname = 'pg_stat_statements';
 ```
 
 - **PG 17 (ext 1.11):** renamed `blk_read_time`/`blk_write_time` to `shared_blk_*_time`, added `local_blk_*_time`, `stats_since`, `minmax_stats_since`.
-- **PG 18 (ext 1.12):** added `parallel_workers_to_launch`, `parallel_workers_launched`, `wal_buffers_full`, plus inline literal-list squashing (`IN (1, 2, 3)` and `IN (1, 2, 3, 4)` fold into one `queryid`).
-- **PG 19 (ext 1.13):** added `generic_plan_calls`, `custom_plan_calls`, plus `PARAM_EXTERN` parameter-list squashing (`IN ($1, $2)` and `IN ($1, $2, $3, $4)` fold into one `queryid`). PG 19 also sets `jit = off` by default (a server GUC change affecting baseline timings).
+- **PG 18 (ext 1.12):** added `parallel_workers_to_launch`, `parallel_workers_launched`, `wal_buffers_full`, plus list squashing for both inline literals (`IN (1, 2, 3)` and `IN (1, 2, 3, 4)`) and `PARAM_EXTERN` parameter lists (`IN ($1, $2)` and `IN ($1, $2, $3, $4)`), folding them into one `queryid`.
+- **PG 19 (ext 1.13):** added `generic_plan_calls` and `custom_plan_calls`. PG 19 also sets `jit = off` by default (a server GUC change affecting baseline timings).
 
 ## Two-snapshot workload diff pattern
 

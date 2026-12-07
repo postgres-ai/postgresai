@@ -40,7 +40,7 @@ What this means in practice:
 
 - **Use `pg_restore_attribute_stats()` and `pg_restore_relation_stats()` for column distribution and selectivity experiments** (testing MCV skew, `null_frac`, and histograms without synthesizing complex value distributions).
 - **True plan parity requires representative physical heap and index sizes.** Seed realistic physical pages (or restore a physical copy/clone) before relying on plan choices, and treat `EXPLAIN` estimated rows and `pg_relation_size()` as a **checked precondition** before interpreting any plan.
-- **For full physical and stats parity without manual seeding**, use a production-sized physical restore or thin clone (for example via DBLab when available).
+- **For full physical and stats parity without manual seeding**, use a production-sized physical restore (`pg_basebackup`, `pgBackRest`, `WAL-G`) or a copy-on-write clone/branch (ZFS/LVM thin snapshots, PostgresAI DBLab Engine, Neon branching, AWS Aurora cloning, or Supabase branching).
 - **Empty-table `ANALYZE` behavior:** Running `ANALYZE` on a 0-row table resets `pg_class.relpages` and `reltuples` to `0`, while attribute statistic updates are guarded by `numrows > 0`, so existing attribute rows in `pg_statistic` are skipped rather than overwritten with zeroes. Avoid running `ANALYZE` on a seeded test table if you want to keep manually imported attribute statistics intact.
 
 ### Dump stats from production with `pg_dump`
@@ -102,6 +102,6 @@ PostgreSQL 19 adds `pg_restore_extended_stats()` and exports extended-statistics
 
 PG 17 lacks `pg_restore_*_stats()`. Choose one of three options:
 
-1. **Physical copy or thin clone (closest parity):** `pg_basebackup`, backup restore (`pgBackRest` / `WAL-G`), or a DBLab thin clone when available. Preserves exact `relpages`, index sizes, dead-tuple bloat, visibility map, and physical tuple order, so both `EXPLAIN` and `EXPLAIN (ANALYZE, BUFFERS)` match production.
+1. **Physical copy or copy-on-write clone (closest parity):** `pg_basebackup`, backup restore (`pgBackRest`, `WAL-G`), or a copy-on-write clone/branch (ZFS/LVM thin snapshots, PostgresAI DBLab Engine, Neon branching, AWS Aurora cloning, or Supabase branching). Preserves exact `relpages`, index sizes, dead-tuple bloat, visibility map, and physical tuple order, so both `EXPLAIN` and `EXPLAIN (ANALYZE, BUFFERS)` match production.
 2. **Logical copy (`pg_dump` / `pg_restore`):** Preserves row counts and column distributions, while losing heap bloat and changing physical tuple order. Run `vacuumdb --analyze -j 4` right after `pg_restore`, because restore does not populate `pg_statistic`.
 3. **Seeded synthetic data:** When production data cannot leave prod, seed enough rows and pages to match production cardinality, skew, and plan crossovers using `generate_series()`, `setseed()` for determinism, and `random_normal()` (PG 16+), then run `ANALYZE`.

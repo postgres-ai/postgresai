@@ -2,9 +2,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Command, Option } from "commander";
 import { BUNDLED_SKILL_FILES, BUNDLED_SKILLS } from "./skills-embedded";
+
+export const MANIFEST_FILE = ".pgai-manifest.json";
 
 const AGENTS = {
   claude: { home: ".claude", global: ".claude/skills", project: ".claude/skills", bin: "claude" },
@@ -29,6 +31,7 @@ export interface SkillsOptions {
   skill?: string;
   all?: boolean;
   includeHacking?: boolean;
+  force?: boolean;
   dryRun?: boolean;
   json?: boolean;
 }
@@ -38,7 +41,8 @@ interface Target {
   agents: Agent[];
   path: string;
   files: string[];
-  status: "installed" | "missing" | "different" | "symlink" | "linked" | "error";
+  status: "installed" | "missing" | "different" | "preserved" | "symlink" | "linked" | "error";
+  preserved?: string[];
   error?: string;
 }
 
@@ -146,25 +150,35 @@ interface BundledFileEntry {
   content: string;
 }
 
-function getBundledEntries(skillDir: string, skill: string): BundledFileEntry[] {
-  const files = BUNDLED_SKILL_FILES[skill];
-  return Object.entries(files).map(([relPath, content]) => {
-    const parts = relPath.split("/");
-    if (!relPath || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0") || parts.some((p) => !p || p === "." || p === "..")) {
-      throw new Error(`Invalid bundled file path: ${relPath}`);
-    }
-    const fullPath = path.resolve(skillDir, ...parts);
-    const relCheck = path.relative(skillDir, fullPath);
-    if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-      throw new Error("Bundled file path escapes skill directory");
-    }
-    return { relPath, fullPath, content };
-  });
+function sha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function getBundledSubdirs(entries: BundledFileEntry[]): string[] {
+function resolveSafeSkillFile(skillDir: string, relPath: string): string {
+  const parts = relPath.split("/");
+  if (!relPath || relPath === MANIFEST_FILE || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0") || parts.some((p) => !p || p === "." || p === "..")) {
+    throw new Error(`Invalid bundled file path: ${relPath}`);
+  }
+  const fullPath = path.resolve(skillDir, ...parts);
+  const relCheck = path.relative(skillDir, fullPath);
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    throw new Error("Bundled file path escapes skill directory");
+  }
+  return fullPath;
+}
+
+function getBundledEntries(skillDir: string, skill: string): BundledFileEntry[] {
+  const files = BUNDLED_SKILL_FILES[skill];
+  return Object.entries(files).map(([relPath, content]) => ({
+    relPath,
+    fullPath: resolveSafeSkillFile(skillDir, relPath),
+    content,
+  }));
+}
+
+function getRelativeSubdirs(relPaths: string[]): string[] {
   const subdirs = new Set<string>([""]);
-  for (const { relPath } of entries) {
+  for (const relPath of relPaths) {
     const parts = relPath.split("/");
     for (let i = 1; i < parts.length; i++) {
       subdirs.add(parts.slice(0, i).join("/"));
@@ -175,13 +189,54 @@ function getBundledSubdirs(entries: BundledFileEntry[]): string[] {
 
 function checkSkillPaths(skillDir: string, entries: BundledFileEntry[]): void {
   checkPath(skillDir, true);
+  checkPath(path.join(skillDir, MANIFEST_FILE));
   for (const { fullPath } of entries) {
     checkPath(fullPath);
   }
 }
 
+function readManifest(skillDir: string): Record<string, string> {
+  const manifestPath = path.join(skillDir, MANIFEST_FILE);
+  checkPath(manifestPath);
+  if (!stat(manifestPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const manifest: Record<string, string> = {};
+    for (const [relPath, hash] of Object.entries(parsed)) {
+      if (typeof hash !== "string") continue;
+      resolveSafeSkillFile(skillDir, relPath);
+      manifest[relPath] = hash;
+    }
+    return manifest;
+  } catch {
+    return {};
+  }
+}
+
+function serializeManifest(manifest: Record<string, string>): string {
+  const sorted: Record<string, string> = {};
+  for (const key of Object.keys(manifest).sort()) sorted[key] = manifest[key];
+  return `${JSON.stringify(sorted, null, 2)}\n`;
+}
+
+function writeAtomicFile(fullPath: string, content: string): void {
+  const entryDir = path.dirname(fullPath);
+  fs.mkdirSync(entryDir, { recursive: true });
+  checkPath(fullPath);
+  const temp = path.join(entryDir, `.${path.basename(fullPath)}.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temp, content, { flag: "wx", mode: 0o644 });
+    checkPath(fullPath);
+    fs.renameSync(temp, fullPath);
+  } finally {
+    // Cleanup must never replace the original write/rename error.
+    try { fs.unlinkSync(temp); } catch { /* already renamed or inaccessible */ }
+  }
+}
+
 /** Only old, regular temp files bearing our exact generated name are safe to clean. */
-function removalTemps(skillDir: string, entries: BundledFileEntry[]): string[] {
+function removalTemps(skillDir: string, relPaths: string[]): string[] {
   if (!stat(skillDir)) return [];
   const expectedFilesByDir = new Map<string, Set<string>>();
   const expectedSubdirsByDir = new Map<string, Set<string>>();
@@ -190,7 +245,7 @@ function removalTemps(skillDir: string, entries: BundledFileEntry[]): string[] {
     if (!expectedSubdirsByDir.has(relDir)) expectedSubdirsByDir.set(relDir, new Set());
   };
   ensureDir("");
-  for (const { relPath } of entries) {
+  for (const relPath of relPaths) {
     const parts = relPath.split("/");
     for (let i = 0; i < parts.length - 1; i++) {
       const parent = parts.slice(0, i).join("/");
@@ -272,6 +327,7 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
     installed: [] as string[],
     updated: [] as string[],
     skipped: [] as string[],
+    preserved: [] as string[],
     removed: [] as string[],
     errors: [] as { path: string; message: string }[],
     dry_run: !!options.dryRun,
@@ -307,32 +363,85 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
     const skillDir = path.dirname(file);
     try {
       const entries = getBundledEntries(skillDir, skill);
+      const manifestPath = path.join(skillDir, MANIFEST_FILE);
       checkSkillPaths(skillDir, entries);
+      const prevManifest = readManifest(skillDir);
+      const bundledRelSet = new Set(entries.map((entry) => entry.relPath));
+
       let existingCount = 0;
       let matchingCount = 0;
-      let firstModified: BundledFileEntry | undefined;
+      let firstModified: { relPath: string; fullPath: string } | undefined;
+      const toWrite: BundledFileEntry[] = [];
+      const preservedFiles: string[] = [];
+      const nextManifest: Record<string, string> = {};
+
       for (const entry of entries) {
-        if (!stat(entry.fullPath)) continue;
+        const prevHash = prevManifest[entry.relPath];
+        if (!stat(entry.fullPath)) {
+          toWrite.push(entry);
+          nextManifest[entry.relPath] = sha256(entry.content);
+          continue;
+        }
         existingCount++;
-        if (fs.readFileSync(entry.fullPath, "utf8") === entry.content) {
+        const onDisk = fs.readFileSync(entry.fullPath, "utf8");
+        if (onDisk === entry.content) {
           matchingCount++;
-        } else if (!firstModified) {
-          firstModified = entry;
+          nextManifest[entry.relPath] = sha256(entry.content);
+        } else if (prevHash !== undefined && sha256(onDisk) === prevHash) {
+          toWrite.push(entry);
+          nextManifest[entry.relPath] = sha256(entry.content);
+        } else {
+          if (!firstModified) firstModified = entry;
+          if (options.force) {
+            toWrite.push(entry);
+            nextManifest[entry.relPath] = sha256(entry.content);
+          } else {
+            preservedFiles.push(entry.relPath);
+            if (prevHash !== undefined) nextManifest[entry.relPath] = prevHash;
+          }
         }
       }
+
+      const staleUnmodified: { relPath: string; fullPath: string }[] = [];
+      const staleModified: { relPath: string; fullPath: string }[] = [];
+      for (const [relPath, prevHash] of Object.entries(prevManifest)) {
+        if (bundledRelSet.has(relPath)) continue;
+        const fullPath = resolveSafeSkillFile(skillDir, relPath);
+        checkPath(fullPath);
+        if (!stat(fullPath)) continue;
+        existingCount++;
+        const onDisk = fs.readFileSync(fullPath, "utf8");
+        if (sha256(onDisk) === prevHash) {
+          staleUnmodified.push({ relPath, fullPath });
+        } else {
+          staleModified.push({ relPath, fullPath });
+          if (!firstModified) firstModified = { relPath, fullPath };
+          nextManifest[relPath] = prevHash;
+        }
+      }
+
       target.status = existingCount === 0
         ? "missing"
-        : existingCount === entries.length && matchingCount === entries.length
+        : existingCount === entries.length && matchingCount === entries.length && staleUnmodified.length === 0 && staleModified.length === 0
           ? "installed"
           : "different";
       if (action === "list") continue;
       if (action === "remove" && firstModified) {
         throw new Error(`Preserving modified ${firstModified.relPath}: ${firstModified.fullPath}. Remove it manually only if you intend to discard your changes.`);
       }
+      const managedRelPaths = [
+        ...entries.map((entry) => entry.relPath),
+        ...staleUnmodified.map((entry) => entry.relPath),
+        ...staleModified.map((entry) => entry.relPath),
+      ];
       if (action === "remove" && target.status === "missing") {
-        // No managed files: preserve unrelated contents; optionally tidy empty bundled dirs.
+        // No managed files: preserve unrelated contents; optionally tidy leftover manifest and empty bundled dirs.
         if (!options.dryRun && stat(skillDir)) {
-          const subdirs = getBundledSubdirs(entries).sort((a, b) => b.length - a.length);
+          if (stat(manifestPath)) {
+            checkPath(manifestPath);
+            fs.unlinkSync(manifestPath);
+          }
+          const subdirs = getRelativeSubdirs(managedRelPaths).sort((a, b) => b.length - a.length);
           for (const relDir of subdirs) {
             const absDir = relDir ? path.join(skillDir, ...relDir.split("/")) : skillDir;
             const info = stat(absDir);
@@ -345,49 +454,74 @@ export function runSkills(action: SkillsAction, options: SkillsOptions = {}, env
         result.skipped.push(file);
         continue;
       }
-      const staleTemps = action === "remove" ? removalTemps(skillDir, entries) : [];
-      if (action === "install" && target.status === "installed") {
-        result.skipped.push(file);
-        continue;
-      }
-      if (options.dryRun) continue;
-      checkSkillPaths(skillDir, entries);
+      const expectedForRemoval = [...managedRelPaths, MANIFEST_FILE];
+      const staleTemps = action === "remove" ? removalTemps(skillDir, expectedForRemoval) : [];
       if (action === "install") {
+        const nextManifestContent = serializeManifest(nextManifest);
+        const manifestMatches = Boolean(stat(manifestPath)) && fs.readFileSync(manifestPath, "utf8") === nextManifestContent;
+        const willMutateContent = toWrite.length > 0 || staleUnmodified.length > 0;
+        if (preservedFiles.length > 0) {
+          target.preserved = preservedFiles;
+          result.preserved.push(file);
+        }
+        if (!willMutateContent && preservedFiles.length === 0) {
+          if (!options.dryRun && !manifestMatches) writeAtomicFile(manifestPath, nextManifestContent);
+          result.skipped.push(file);
+          continue;
+        }
+        if (!willMutateContent) {
+          target.status = "preserved";
+          continue;
+        }
+        if (options.dryRun) continue;
+        checkSkillPaths(skillDir, entries);
         // Write references before SKILL.md so a partial failure never leaves a router pointing at missing refs.
         const writeOrder = [
-          ...entries.filter((entry) => entry.relPath !== "SKILL.md"),
-          ...entries.filter((entry) => entry.relPath === "SKILL.md"),
+          ...toWrite.filter((entry) => entry.relPath !== "SKILL.md"),
+          ...toWrite.filter((entry) => entry.relPath === "SKILL.md"),
         ];
         for (const entry of writeOrder) {
-          if (stat(entry.fullPath) && fs.readFileSync(entry.fullPath, "utf8") === entry.content) continue;
-          const entryDir = path.dirname(entry.fullPath);
-          fs.mkdirSync(entryDir, { recursive: true });
-          checkPath(entry.fullPath);
-          const temp = path.join(entryDir, `.${path.basename(entry.fullPath)}.${randomUUID()}.tmp`);
-          try {
-            fs.writeFileSync(temp, entry.content, { flag: "wx", mode: 0o644 });
-            checkPath(entry.fullPath);
-            fs.renameSync(temp, entry.fullPath);
-          } finally {
-            // Cleanup must never replace the original write/rename error.
-            try { fs.unlinkSync(temp); } catch { /* already renamed or inaccessible */ }
+          writeAtomicFile(entry.fullPath, entry.content);
+        }
+        if (staleUnmodified.length > 0) {
+          for (const stale of staleUnmodified) {
+            checkPath(stale.fullPath);
+            if (stat(stale.fullPath)) fs.unlinkSync(stale.fullPath);
+          }
+          const staleDirs = getRelativeSubdirs(staleUnmodified.map((entry) => entry.relPath))
+            .filter((dir) => dir !== "")
+            .sort((a, b) => b.length - a.length);
+          for (const relDir of staleDirs) {
+            const absDir = path.join(skillDir, ...relDir.split("/"));
+            const info = stat(absDir);
+            if (info && !info.isSymbolicLink() && info.isDirectory() && fs.readdirSync(absDir).length === 0) {
+              checkPath(absDir, true);
+              fs.rmdirSync(absDir);
+            }
           }
         }
+        if (!manifestMatches) writeAtomicFile(manifestPath, nextManifestContent);
         if (target.status === "different") result.updated.push(file);
         result.installed.push(file);
-        target.status = "installed";
+        if (preservedFiles.length === 0 && staleModified.length === 0) target.status = "installed";
       } else {
+        if (options.dryRun) continue;
         // Revalidate extras and paths immediately before deleting, never recurse.
-        const currentTemps = removalTemps(skillDir, entries);
+        const currentTemps = removalTemps(skillDir, expectedForRemoval);
         if (currentTemps.some((temp) => !staleTemps.includes(temp))) {
           throw new Error(`Directory changed during removal: ${skillDir}; retry.`);
         }
         checkSkillPaths(skillDir, entries);
+        for (const stale of staleUnmodified) checkPath(stale.fullPath);
         for (const temp of currentTemps) fs.unlinkSync(temp);
         for (const entry of entries) {
           if (stat(entry.fullPath)) fs.unlinkSync(entry.fullPath);
         }
-        const subdirs = getBundledSubdirs(entries).sort((a, b) => b.length - a.length);
+        for (const stale of staleUnmodified) {
+          if (stat(stale.fullPath)) fs.unlinkSync(stale.fullPath);
+        }
+        if (stat(manifestPath)) fs.unlinkSync(manifestPath);
+        const subdirs = getRelativeSubdirs(managedRelPaths).sort((a, b) => b.length - a.length);
         for (const relDir of subdirs) {
           const absDir = relDir ? path.join(skillDir, ...relDir.split("/")) : skillDir;
           if (stat(absDir)) fs.rmdirSync(absDir);
@@ -437,6 +571,7 @@ export function registerSkillsCommand(program: Command): void {
         opts.skill = skillValues.length ? skillValues.join(",") : undefined;
         opts.all = Boolean(parentOpts.all || localOpts.all);
         opts.includeHacking = Boolean(parentOpts.includeHacking || localOpts.includeHacking);
+        opts.force = Boolean(parentOpts.force || localOpts.force);
         const effectiveAction: SkillsAction = cmd === command && localOpts.uninstall ? "remove" : action;
         if (effectiveAction === "list") opts.dryRun = false;
         try {
@@ -449,9 +584,28 @@ export function registerSkillsCommand(program: Command): void {
           console.log(`PostgresAI skills -- ${result.scope}${result.dry_run ? " (dry run)" : ""}`);
           for (const target of result.targets) {
             if (target.error) { console.log(`${target.status}: ${target.path} -- ${target.error}`); continue; }
-            const status = target.status === "linked" ? "linked" : effectiveAction === "list" ? target.status : result.skipped.includes(target.path) ? "unchanged" : result.dry_run ? `would ${effectiveAction === "install" && target.status === "different" ? "update" : effectiveAction}` : effectiveAction === "install" ? result.updated.includes(target.path) ? "updated" : "installed" : "removed";
+            const status = target.status === "linked"
+              ? "linked"
+              : effectiveAction === "list"
+                ? target.status
+                : result.skipped.includes(target.path)
+                  ? "unchanged"
+                  : result.dry_run
+                    ? effectiveAction === "install" && target.status === "preserved"
+                      ? "would preserve"
+                      : `would ${effectiveAction === "install" && target.status === "different" ? "update" : effectiveAction}`
+                    : effectiveAction === "install"
+                      ? result.updated.includes(target.path)
+                        ? "updated"
+                        : target.status === "preserved"
+                          ? "preserved"
+                          : "installed"
+                      : "removed";
             const fileNote = target.files.length > 1 ? `, ${target.files.length} files` : "";
-            console.log(`${status}: ${target.path} (${target.agents.join(", ")}${fileNote})`);
+            const preservedNote = target.preserved?.length
+              ? `; preserved ${target.preserved.join(", ")}, pass --force to overwrite`
+              : "";
+            console.log(`${status}: ${target.path} (${target.agents.join(", ")}${fileNote}${preservedNote})`);
           }
           const hasUninstalledOptIn = effectiveAction === "list"
             ? result.targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
@@ -459,7 +613,6 @@ export function registerSkillsCommand(program: Command): void {
           if (!opts.all && !opts.includeHacking && !opts.skill && OPT_IN_SKILLS.length > 0 && hasUninstalledOptIn) {
             console.log(`Opt-in skills available: ${OPT_IN_SKILLS.join(", ")} (install with --skill ${OPT_IN_SKILLS[0]} or --all).`);
           }
-          if (effectiveAction === "install" && !result.dry_run && result.skills.includes("postgresai") && (result.installed.length > 0 || result.skipped.length > 0)) console.log('Ask your agent: "Check my Postgres with PostgresAI" or run "npx pgai init".');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (opts.json) console.log(JSON.stringify({ error: message }));
@@ -468,6 +621,7 @@ export function registerSkillsCommand(program: Command): void {
         }
       });
     if (cmd === command) cmd.option("--uninstall", "remove bundled skills (alias for skills remove)");
+    if (action === "install") cmd.option("--force", "overwrite user-modified skill files");
     if (action !== "list") cmd.option("--dry-run", "show paths without writing");
   }
   configure(command, "install");

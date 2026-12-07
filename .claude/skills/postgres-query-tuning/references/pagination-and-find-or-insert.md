@@ -50,7 +50,7 @@ from order_items
 where order_id = any($1::bigint[]);
 ```
 
-Prefer `= ANY($1::bigint[])` over dynamically generating `IN ($1, $2, ..., $500)`: a single array parameter reuses one prepared plan and keeps parser overhead low (PG 18 squashes inline literal lists like `IN (1, 2, 3)` under one `queryid` in `pg_stat_statements`, and PG 19 extends squashing to `PARAM_EXTERN` parameter lists like `IN ($1, $2)`, but dynamic `IN` lists still create separate plans and extra parsing work).
+Prefer `= ANY($1::bigint[])` over dynamically generating `IN ($1, $2, ..., $500)`: a single array parameter reuses one prepared plan and keeps parser overhead low (PG 18+ squashes both inline literal lists like `IN (1, 2, 3)` and `PARAM_EXTERN` parameter lists like `IN ($1, $2)` under one `queryid` in `pg_stat_statements`, while dynamic `IN` lists still create separate plans and extra parsing work).
 
 For multi-column batch lookups or bulk `UPDATE`s, pass parallel arrays into `unnest()`. Validate **equal array lengths** and **unique IDs** before updating: mismatched array lengths cause `unnest()` to pad the shorter array with `NULL`s (silently nulling columns), and duplicate IDs make `UPDATE ... FROM` apply an arbitrary matching row.
 

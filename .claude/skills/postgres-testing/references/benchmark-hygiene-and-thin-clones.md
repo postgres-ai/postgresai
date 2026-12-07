@@ -54,40 +54,33 @@ where source <> 'default'
 order by name;
 ```
 
-## Production-sized testing: standalone restore vs DBLab thin clones
+## Production-sized testing: isolated restores and copy-on-write clones
 
-When restored statistics alone are not enough (because you need real heap bloat, physical `relpages` and index sizes, exact visibility-map coverage, and full `EXPLAIN (ANALYZE, BUFFERS)` execution), pick whichever workflow is available in your environment.
+When restored statistics alone are not enough (because you need real heap bloat, physical `relpages` and index sizes, exact visibility-map coverage, and full `EXPLAIN (ANALYZE, BUFFERS)` execution), choose either an isolated physical restore or a copy-on-write (CoW) thin clone/branch.
 
-### Option A: standalone isolated restore + `psql` (no DBLab required)
+### Option A: isolated physical restore + `psql`
 
-1. **Restore one pinned physical backup point** (`pgBackRest`, `WAL-G`, or `pg_basebackup`) onto an isolated test instance with production planner GUCs copied.
-2. **Pin the starting state across arms** using a local filesystem snapshot (ZFS, LVM, or cloud volume snapshot) or by restoring the same backup point between baseline and candidate runs.
+1. **Restore one pinned physical backup point** (`pg_basebackup`, `pgBackRest`, or `WAL-G`) onto an isolated test instance with production planner GUCs copied.
+2. **Pin the starting state across arms** by restoring the same backup point (or reverting a local volume snapshot) between baseline and candidate runs.
 3. **Run repeatable `psql` scripts** capturing `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL)`, DDL lock checks, and `pg_stat_statements` two-snapshot diffs.
 
-### Option B: thin clones via PostgresAI DBLab (when installed)
+### Option B: copy-on-write thin clones and database branching
 
-Where the optional PostgresAI `pgai dblab` CLI is installed, use copy-on-write clones to test against production-sized data without copying terabytes (use Option A above if DBLab is not configured).
+Copy-on-write storage lets you branch a multi-terabyte database in seconds without duplicating data blocks. Common options include local ZFS or LVM thin snapshots, PostgresAI DBLab Engine, Neon branching, AWS Aurora cloning, and Supabase branching. Whichever tool you use, follow this A/B checklist:
 
-**Pin one snapshot ID across both A/B arms.** Running `pgai dblab clone reset <clone_id> --project <project>` **without `--snapshot`** defaults to `{ latest: true }`, which can silently advance the clone to a newer snapshot and invalidate your comparison:
-
-```bash
-# 1. List snapshots and pick one snapshot ID to pin for both arms
-pgai dblab snapshot list --project <project>
-
-# 2. Create a clone pinned to that exact snapshot (pass --db-user and PGAI_CLONE_DB_PASSWORD)
-#    Record the returned <clone_id> and connection URI
-PGAI_CLONE_DB_PASSWORD='<secret>' pgai dblab clone create \
-  --project <project> --snapshot <snapshot_id> --db-user <user>
-
-# 3. Run baseline EXPLAIN / DDL checks with psql directly against that clone's connection URI
-psql "$CLONE_CONNINFO" -c "explain (analyze, buffers, settings, wal) select id from orders where status = 'active' limit 20;"
-
-# 4. Reset the same clone back to the SAME pinned snapshot, then run the candidate arm via psql
-pgai dblab clone reset <clone_id> --project <project> --snapshot <snapshot_id>
-psql "$CLONE_CONNINFO" -f candidate_migration_and_explain.sql
-
-# 5. Destroy the clone when finished so copy-on-write blocks do not hold storage
-pgai dblab clone destroy <clone_id> --project <project>
-```
-
-Run both arms with `psql` against the returned clone connection URI rather than assuming `pgai joe explain --project <project> "<sql>"` or `pgai joe exec --project <project> "<sql>"` targets your `pgai dblab clone create` clone; `pgai joe` manages its own ephemeral session clone (`pgai joe reset --project <project>` resets that session clone).
+1. **Pin one snapshot ID or LSN across both arms.** Do not let a clone reset or branch command default to `latest`, or background snapshot refreshes will silently shift the baseline between runs.
+2. **Verify the connection target before running SQL.** Confirm host, port, database, and `pg_is_in_recovery()` in `psql` so both baseline and candidate scripts hit the intended clone rather than a shared session or staging host:
+   ```sql
+   -- verify: pg17+ (catalog)
+   select
+     current_database() as db,
+     inet_server_addr() as host,
+     inet_server_port() as port,
+     pg_is_in_recovery() as in_recovery,
+     case
+       when pg_is_in_recovery() then pg_last_wal_replay_lsn()
+       else pg_current_wal_lsn()
+     end as current_lsn;
+   ```
+3. **Reset to the exact same pinned snapshot between arms.** Run the baseline `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL)` or migration check, reset the clone (or create a sibling branch from the same snapshot/LSN), and run the candidate arm with identical planner GUCs.
+4. **Destroy temporary clones and branches when finished.** Long-lived CoW branches pin old storage blocks and accumulate copy-on-write divergence over time.
