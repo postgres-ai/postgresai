@@ -90,7 +90,7 @@ skills/
   </a>
 </p>
 
-**Scoped platform skill:** `npx pgai skills` (requires Node.js 18+) installs the 5 core production skills above plus [`postgresai`](skills/postgresai/SKILL.md), which activates only when you ask to onboard, monitor, or check a database with PostgresAI (never on standalone PostgreSQL questions). Prefer only the standalone PostgreSQL skills with zero platform skill? Use `npx skills add postgres-ai/postgresai` or `claude plugin install postgres-skills@postgresai`.
+**Scoped platform skill:** `npx pgai skills` (requires Node.js 18+) installs the 5 core production skills above plus [`postgresai`](skills/postgresai/SKILL.md), which activates only when you ask to onboard, monitor, or check a database with PostgresAI (never on standalone PostgreSQL questions). Prefer only the standalone PostgreSQL skills with zero platform skill? Pick them interactively via `npx skills add postgres-ai/postgresai` (which lists all 7 skills in `skills/`), or install the standalone Claude Code plugin (`claude plugin marketplace add postgres-ai/postgresai` then `claude plugin install postgres-skills@postgresai`).
 
 Battle-tested in the PostgresAI team's work with [GitLab, Miro, Chewy, Suno, Supabase, Gadget, and more](https://postgres.ai). Spotted a PostgreSQL 19 edge case or want to add a production pattern? Open an issue or pull request.
 
