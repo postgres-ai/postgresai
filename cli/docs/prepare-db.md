@@ -107,6 +107,11 @@ a verified TLS handshake do not block the upgrade. If verification fails, provid
 `channel_binding=require`. Successful upgrades print the collector warning and
 `upgraded to sslmode=verify-full`. `channel_binding=prefer` or `disable` is removed with a note.
 
+Without `channel_binding=require`, `mon targets add` and `mon local-install --db-url` check a new
+URL that has no TLS parameters with a TLS handshake only. They save it with `sslmode=verify-full` when
+the certificate and host name verify against the public root CAs that ship with Node.js.
+`NODE_EXTRA_CA_CERTS` does not count. See [the TLS check](../README.md#start-monitoring).
+
 ### ClickHouse Cloud host metrics
 
 For a ClickHouse Managed Postgres target, `mon local-install --db-url` and `mon targets add` also set up

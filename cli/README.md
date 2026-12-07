@@ -421,6 +421,17 @@ This will:
 - Start all monitoring services
 - Open Grafana at http://localhost:3000
 
+For a new target URL without TLS parameters (`sslmode`, `sslrootcert` or another `ssl*` key),
+`mon local-install` and `mon targets add` check the server certificate and host name with a TLS
+handshake only; no credentials are sent. The check trusts the public root CAs that ship with Node.js.
+If they verify, the target is saved with `sslmode=verify-full`. Otherwise the URL is saved as given
+and the TLS check warning tells how to turn on verification (`sslmode=verify-full`). There is no check,
+and the URL is saved as given without the TLS check warning, when the URL has a TLS parameter, a
+`host`, `hostaddr` or `port` parameter, a `#`, a whitespace character, several hosts, a socket path,
+an IP address as host, or a host name that ends with a dot. For a URL saved without `sslmode`,
+`mon local-install` also prints its `sslmode=(unset): TLS chain is NOT verified` line. A URL with
+`channel_binding=require` keeps its existing check, which connects and logs in.
+
 ## Commands
 
 ### Monitoring services management (`mon` group)
@@ -516,6 +527,8 @@ npx pgai mon targets test <name>                # Test target connectivity
 ```
 
 The sudo examples require Node.js and `npx` in root's PATH. `sudo -H` keeps npm's cache in root's home, separate from your user cache; `-y` avoids an npm install prompt on redirected stdin. Pin `pgai@<approved-version>` when the root invocation must use a specific release.
+
+`targets add` saves a new target with `sslmode=verify-full` when its URL has no TLS parameters and the TLS check passes (see [the TLS check](#start-monitoring)).
 
 The first report after startup ends its window at run time; later reports end at the previous full hour.
 Failed attempts keep the current-time window until a report succeeds.

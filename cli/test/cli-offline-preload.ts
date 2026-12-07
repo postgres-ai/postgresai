@@ -1,5 +1,7 @@
 import { mock } from "bun:test";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import * as net from "node:net";
+import { resolve } from "node:path";
 
 // PGAI_TEST_PG_FAKE=1: a database that accepts every statement, for prepare-db runs.
 // It answers the few reads prepare-db needs; PGAI_TEST_PG_ROLE_EXISTS=1 says the
@@ -8,6 +10,7 @@ import { appendFileSync } from "node:fs";
 // prepare-db --supabase gets the same fake database through the Management API query endpoint.
 // PGAI_TEST_PG_PERMS_MISSING=1: the checkup permission check finds pg_monitor missing.
 // PGAI_TEST_API_URL: fetch may reach this local fake API (the checkup API key check).
+// PGAI_TEST_PG_CONFIG_LOG names a file that gets the TLS settings of each connection.
 function fakeRows(sql: string): unknown[] {
   if (/permission_checks/.test(sql) && process.env.PGAI_TEST_PG_PERMS_MISSING === "1") {
     return [{ permission_name: "pg_monitor role membership", status: "required", granted: false, fix_command: null }];
@@ -32,6 +35,10 @@ mock.module("pg", () => ({
     connection = { stream: { authorized: false } };
     constructor(private config: any) {}
     async connect() {
+      if (process.env.PGAI_TEST_PG_CONFIG_LOG) {
+        const { ssl, enableChannelBinding = false } = this.config;
+        appendFileSync(process.env.PGAI_TEST_PG_CONFIG_LOG, `${JSON.stringify({ ssl, enableChannelBinding })}\n`);
+      }
       if (process.env.PGAI_TEST_PG_FAKE === "1") return;
       if (process.env.PGAI_TEST_TLS_VERIFY && this.config.ssl?.rejectUnauthorized === true) {
         if (process.env.PGAI_TEST_TLS_VERIFY === "success") return;
@@ -70,3 +77,19 @@ globalThis.fetch = Object.assign(
   },
   { preconnect() { throw new Error("Network disabled in offline CLI smoke fixture"); } },
 );
+
+// The TLS probe for new targets opens a socket itself: only loopback hosts are reachable.
+const socketConnect = net.Socket.prototype.connect;
+(net.Socket.prototype as any).connect = function (this: net.Socket, ...args: any[]) {
+  const options = Array.isArray(args[0]) ? args[0][0] : args[0];
+  const host = typeof options === "object" ? options?.host : args[1];
+  if (typeof host !== "string" || ["127.0.0.1", "localhost", "::1"].includes(host)) return (socketConnect as any).apply(this, args);
+  process.nextTick(() => this.destroy(Object.assign(new Error("Network disabled in offline CLI smoke fixture"), { code: "ENOTFOUND" })));
+  return this;
+};
+
+// The TLS probe also trusts the fixture CA, as if the fixture servers had a public certificate.
+const tlsModule = require("node:tls");
+const tlsConnect = tlsModule.connect;
+const fixtureCa = readFileSync(resolve(import.meta.dir, "fixtures/tls/ca.pem"), "utf8");
+tlsModule.connect = (options: any, ...rest: any[]) => tlsConnect(options?.ca ? { ...options, ca: [...options.ca, fixtureCa] } : options, ...rest);

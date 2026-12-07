@@ -81,7 +81,7 @@ test("interactive menu contains exactly five clients and routes selection", asyn
 });
 test("invalid menu selection exits unsuccessfully without writing", async () => {
   const command = new Command("mcp"); const errors: string[] = [];
-  const old = process.exitCode;
+  const old = process.exitCode ?? 0;
   try {
     registerMcpInstall(command, { home, question: async () => "99", log: () => {}, error: (s) => errors.push(s) });
     await command.parseAsync(["install"], { from: "user" });

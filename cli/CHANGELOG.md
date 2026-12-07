@@ -58,6 +58,16 @@
 
 ### Changed
 
+- `mon local-install` and `mon targets add`: a new target URL without TLS parameters is saved with
+  `sslmode=verify-full` when the server certificate and host name verify from this machine against the public root
+  CAs that ship with Node.js (TLS handshake only, no credentials, 5 s limit). When the check fails, the URL is saved
+  as given, and the TLS check warning says why and how to turn on verification. There is no check, and the URL is
+  saved as given without the TLS check warning, when the URL has a TLS parameter, a `host`, `hostaddr` or `port`
+  parameter, a `#`, a whitespace character, several hosts, a socket path, an IP address as host, or a host name that
+  ends with a dot. For a URL saved without `sslmode`, `mon local-install` also prints its `sslmode=(unset)` line. A URL
+  with `channel_binding=require` keeps its existing check, which connects and logs in. Saved targets are not changed
+  (https://gitlab.com/postgres-ai/postgresai/-/work_items/428).
+
 - JSON contract 1.12.0: in full (monitoring) mode, G003 nodes carry `lock_waits.hourly` (the blocked/blocking session pairs in the hour before each point, every whole hour of the last 7 days) or `lock_waits.hourly_error`; `lock_waits` no longer requires `deadlock_window` (without one its start/end/days are the 7 days asked), and with no monitoring reading at all `lock_waits_error` is "monitoring has no readings yet" (https://gitlab.com/postgres-ai/postgresai/-/work_items/530). Express mode does not emit them.
 - JSON contract 1.11.0: in full (monitoring) mode, K005 nodes carry `wal.rate_10m` (the WAL position's rise per second every 10 minutes over the window) (https://gitlab.com/postgres-ai/postgresai/-/work_items/560). Express mode does not emit them.
 - JSON contract 1.10.0: in full (monitoring) mode, F005 database entries carry `bloat_window` (the 5 indexes with the most estimated bloat every 3 hours over the last 7 days) or `bloat_window_error` (https://gitlab.com/postgres-ai/postgresai/-/work_items/559). Express mode does not emit them.
