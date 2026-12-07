@@ -1345,3 +1345,211 @@ async fn metric_columns_are_stored() {
         "columns of these types are not stored; cast them to float8, int8 or text: {dropped:?}"
     );
 }
+
+/// The table_size_detailed series with a label (e.g. one table, or one schema) that hold a value
+/// (a staleness marker is NaN): (metric, labels, value), sorted.
+fn table_size_series(sink: &Sink, label: (&str, &str)) -> Vec<(String, Vec<(String, String)>, f64)> {
+    let names = sink.names.lock().unwrap();
+    let last = sink.last.lock().unwrap();
+    let mut out: Vec<_> = names
+        .iter()
+        .filter(|(_, (m, l))| {
+            m.starts_with("pgwatch_table_size_detailed_") && l.iter().any(|(k, v)| k == label.0 && v == label.1)
+        })
+        .filter_map(|(id, (m, l))| {
+            let v = *last.get(id)?;
+            (!v.is_nan()).then(|| (m.clone(), l.clone(), v))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+/// #562: DDL that holds an AccessExclusiveLock (granted or queued) on a table (ALTER TABLE in an
+/// open transaction), on one of its indexes or on its TOAST table's index (REINDEX), keeps
+/// table_size_detailed from reading the table's size for that run. The table's series must keep
+/// their last value instead of disappearing (a staleness marker) or failing the whole run, and
+/// no other table may move in or out of the top 100, so the per-database totals of dashboard
+/// 1's "DB logical size distribution" do not dip for the run. 110 smaller tables put the
+/// database past the top 100, so the run has a `$other$` row and the locked table's rank
+/// matters; a locked table past the top 100 (t99, last by name), and a locked partitioned table
+/// (relpages -1 after ANALYZE), count in `$other$` with their estimate.
+#[tokio::test]
+async fn table_size_detailed_keeps_a_table_locked_by_ddl() {
+    let url = need_pg!();
+    let a = admin(&url).await;
+    let db = fresh_db(&a, &url, "pgai_t_size_locked").await;
+    let setup = admin(&db).await;
+    setup
+        .batch_execute(
+            "create table big (id int8 primary key, pad text) with (autovacuum_enabled = off); \
+             insert into big select g, repeat('x', 200) from generate_series(1, 20000) g; \
+             create index big_pad on big (pad); \
+             do $$ begin for i in 1..110 loop \
+               execute format('create table t%s (id int) with (autovacuum_enabled = off); \
+                 insert into t%s select generate_series(1, 2000)', i, i); \
+             end loop; end $$; \
+             create table parts (id int) partition by range (id); \
+             create table parts1 partition of parts for values from (0) to (10) \
+               with (autovacuum_enabled = off); \
+             insert into parts values (1)",
+        )
+        .await
+        .unwrap();
+    // relpages for the locked table's estimate (-1 for parts), and every fork in place before
+    // the first run
+    setup.batch_execute("vacuum analyze").await.unwrap();
+    let toast_index: String = setup
+        .query_one(
+            "select indexrelid::regclass::text from pg_index \
+             where indrelid = (select reltoastrelid from pg_class where oid = 'big'::regclass)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mut c = collector::connect(&db, &CollectorCfg::default()).await.unwrap();
+    let major: i32 = c
+        .query_one("select current_setting('server_version_num')::int / 10000", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let m = Scheduled {
+        name: "table_size_detailed".into(),
+        interval_s: 30,
+        def: metrics_yml().metrics["table_size_detailed"].clone(),
+    };
+    let sql = m.def.sql_for(major as u32).unwrap().to_string();
+    let h = harness(CollectorCfg::default());
+    let base = vec![("dbname".to_string(), "size".to_string())];
+    let mut st = MetricState::default();
+    let n = collector::collect_metric(&mut c, &m, &sql, &base, &h.ctx.em, &mut st)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = table_size_series(&h.sink, ("table_name", "big"));
+    for g in ["table_main_size_b", "table_indexes_size_b", "total_relation_size_b"] {
+        let name = format!("pgwatch_table_size_detailed_{g}");
+        assert!(
+            before.iter().any(|(m, _, v)| *m == name && *v > 0.0),
+            "big has {g} before the lock: {before:?}"
+        );
+    }
+    // The test's own tables in the top 100 (catalog sizes can change between runs).
+    let public_before = table_size_series(&h.sink, ("schema", "public"));
+    let other_main = |sink: &Sink| {
+        table_size_series(sink, ("schema", "$other$"))
+            .into_iter()
+            .find(|(m, _, _)| m == "pgwatch_table_size_detailed_table_main_size_b")
+            .map(|(_, _, v)| v)
+    };
+    let other_before = other_main(&h.sink).expect("more than 100 tables: the run has a $other$ row");
+    assert!(
+        !public_before
+            .iter()
+            .any(|(_, l, _)| l.contains(&("table_name".into(), "t99".into()))),
+        "t99 is past the top 100"
+    );
+
+    let check = |what: &str, got: usize| {
+        assert_eq!(got, n, "{what}: series written in the run under the lock");
+        assert_eq!(
+            table_size_series(&h.sink, ("table_name", "big")),
+            before,
+            "{what}: big keeps its last sizes"
+        );
+        assert_eq!(
+            table_size_series(&h.sink, ("schema", "public")),
+            public_before,
+            "{what}: the other tables keep their rows"
+        );
+        // A locked table past the top 100 counts with its estimate, which after the vacuum is
+        // its main fork's size. Shared catalogs (in $other$) can only grow meanwhile, by a page.
+        let other = other_main(&h.sink).unwrap_or_else(|| panic!("{what}: $other$ is written"));
+        assert!(
+            other >= other_before && other <= other_before + 8192.0,
+            "{what}: $other$ main size {other}, was {other_before}"
+        );
+    };
+
+    let locker = admin(&db).await;
+    let reindex_toast = format!("begin; reindex index {toast_index}");
+    for (what, ddl) in [
+        ("alter table", "begin; alter table big add column ddl_tmp int"),
+        ("reindex index", "begin; reindex index big_pad"),
+        ("reindex toast index", reindex_toast.as_str()),
+        (
+            "alter table past the top 100",
+            "begin; alter table t99 add column ddl_tmp int",
+        ),
+        (
+            "alter partitioned table",
+            "begin; alter table parts add column ddl_tmp int",
+        ),
+    ] {
+        locker.batch_execute(ddl).await.unwrap();
+        let r = collector::collect_metric(&mut c, &m, &sql, &base, &h.ctx.em, &mut st).await;
+        locker.batch_execute("rollback").await.unwrap();
+        let got = r.unwrap_or_else(|e| panic!("{what}: the run failed: {}", code(&e)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        check(what, got);
+    }
+
+    // A queued ALTER TABLE: it waits behind a reader, and a size function would queue behind it.
+    let reader = admin(&db).await;
+    reader.batch_execute("begin; select from big limit 1").await.unwrap();
+    let waiter = admin(&db).await;
+    let alter = tokio::spawn(async move {
+        waiter
+            .batch_execute("begin; alter table big add column queued_tmp int")
+            .await
+            .unwrap();
+        waiter
+    });
+    let mut queued = false;
+    for _ in 0..100 {
+        let q: i64 = setup
+            .query_one(
+                "select count(*) from pg_locks where relation = 'big'::regclass \
+                 and mode = 'AccessExclusiveLock' and not granted",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if q > 0 {
+            queued = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(queued, "the ALTER TABLE queued behind the reader");
+    let r = collector::collect_metric(&mut c, &m, &sql, &base, &h.ctx.em, &mut st).await;
+    reader.batch_execute("rollback").await.unwrap();
+    let waiter = alter.await.unwrap();
+    waiter.batch_execute("rollback").await.unwrap();
+    let got = r.unwrap_or_else(|e| panic!("queued alter table: the run failed: {}", code(&e)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    check("queued alter table", got);
+
+    // The lock gone, the size is read again: big grew, and the run reads its new size.
+    setup
+        .batch_execute("insert into big select g, repeat('y', 200) from generate_series(20001, 30000) g")
+        .await
+        .unwrap();
+    collector::collect_metric(&mut c, &m, &sql, &base, &h.ctx.em, &mut st)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let want: i64 = setup
+        .query_one("select pg_total_relation_size('big')", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let total = table_size_series(&h.sink, ("table_name", "big"))
+        .into_iter()
+        .find(|(m, _, _)| m == "pgwatch_table_size_detailed_total_relation_size_b")
+        .map(|(_, _, v)| v);
+    assert_eq!(total, Some(want as f64), "big's size is read again after the lock");
+    assert!(want as f64 > before.iter().map(|(_, _, v)| *v).fold(0.0, f64::max));
+}

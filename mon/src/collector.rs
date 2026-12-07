@@ -384,6 +384,51 @@ pub struct MetricState {
     pub cut: u64,
     /// Runs whose result hit max_rows_per_query (pgai_mon_rows_cut_total).
     pub rows_cut: u64,
+    /// Series of the previous successful run with their values, kept only for a metric with
+    /// `null_rows_keep_last` (see carried_series).
+    pub last: HashMap<u64, LastSeries>,
+}
+
+/// A series of a metric's previous run: what carried_series repeats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastSeries {
+    pub metric: String,
+    pub labels: Vec<(String, String)>,
+    pub value: f64,
+}
+
+/// A NULL row: it has at least one column that is neither the
+/// timestamp nor a tag, and every such column is NULL (what `null_rows_keep_last` repeats).
+pub fn is_null_row(cols: &[(&str, PgVal)]) -> bool {
+    let mut values = cols
+        .iter()
+        .filter(|(n, _)| *n != "epoch_ns" && !n.starts_with("tag_"))
+        .peekable();
+    values.peek().is_some() && values.all(|(_, v)| matches!(v, PgVal::Null))
+}
+
+/// `null_rows_keep_last`: the series of the previous run to write again in this run, for the
+/// run's NULL rows (an object that exists but could not be read, e.g. a table under an
+/// AccessExclusiveLock). A previous series is repeated when this run did not write it and its
+/// labels include every label of one NULL row (the row's other tags, e.g. a size class computed
+/// from the value it could not read, are NULL and so not among them). A NULL row with no
+/// such series repeats nothing. Sorted by series id.
+pub fn carried_series<'a>(
+    null_rows: &[Vec<(String, String)>],
+    last: &'a HashMap<u64, LastSeries>,
+    cur: &HashMap<u64, f64>,
+) -> Vec<(u64, &'a LastSeries)> {
+    if null_rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, &LastSeries)> = last
+        .iter()
+        .filter(|(id, _)| !cur.contains_key(id))
+        .filter(|(_, s)| null_rows.iter().any(|row| row.iter().all(|kv| s.labels.contains(kv))))
+        .map(|(id, s)| (*id, s))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
 }
 
 /// One row turned into labels and numeric fields, the way pgwatch's Prometheus sink does it.
@@ -465,6 +510,8 @@ pub async fn collect_metric(
     let mut defs = Vec::new();
     let mut vals: HashMap<u64, f64> = HashMap::new();
     let mut cut = 0u64;
+    let keep_last = m.def.null_rows_keep_last;
+    let mut null_rows: Vec<Vec<(String, String)>> = Vec::new();
     for row in &rows {
         let cols: Vec<(&str, PgVal)> = row
             .columns()
@@ -474,6 +521,10 @@ pub async fn collect_metric(
             .collect();
         let (labels, fields) = row_fields(&m.name, &cols, &em.cfg.text_columns, em.cfg.drop_numeric, &mut ts);
         let labels = series_labels(base_labels, labels);
+        if keep_last && is_null_row(&cols) {
+            null_rows.push(labels);
+            continue;
+        }
         for (f, x) in fields {
             let metric = prom_name(&storage, &f);
             let id = series_id(&metric, &labels);
@@ -485,6 +536,27 @@ pub async fn collect_metric(
                 defs.push((id, metric, labels.clone()));
             }
         }
+    }
+    if keep_last {
+        for (id, s) in carried_series(&null_rows, &st.last, &vals) {
+            if vals.len() >= em.cfg.max_series_per_query {
+                cut += 1;
+                continue;
+            }
+            vals.insert(id, s.value);
+            defs.push((id, s.metric.clone(), s.labels.clone()));
+        }
+        st.last = defs
+            .iter()
+            .map(|(id, metric, labels)| {
+                let s = LastSeries {
+                    metric: metric.clone(),
+                    labels: labels.clone(),
+                    value: vals[id],
+                };
+                (*id, s)
+            })
+            .collect();
     }
     let n = vals.len();
     // Staleness markers, as Prometheus/VictoriaMetrics scraping writes them: a series present
@@ -2546,5 +2618,54 @@ mod tests {
         status().lock().unwrap().remove("ghost");
         with_db("ghost", "ghost", |d| d.up = true);
         assert!(source_status("ghost").is_none());
+    }
+
+    #[test]
+    fn a_null_row_has_only_null_values() {
+        let ts = ("epoch_ns", PgVal::Int(1));
+        let tag = ("tag_table_name", PgVal::Text("t".into()));
+        let all_null = [ts.clone(), tag.clone(), ("a", PgVal::Null), ("b", PgVal::Null)];
+        assert!(is_null_row(&all_null));
+        assert!(!is_null_row(&[tag.clone(), ("a", PgVal::Null), ("b", PgVal::Int(0))]));
+        assert!(!is_null_row(&[ts, tag.clone()]), "no value column");
+        assert!(!is_null_row(&[("tag_x", PgVal::Null), ("a", PgVal::Int(1))]));
+    }
+
+    fn labels(kv: &[(&str, &str)]) -> Vec<(String, String)> {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_null_row_repeats_the_previous_series_of_its_object() {
+        // a series of table `t` in schema `sch`, size class `c`
+        let s = |metric: &str, sch: &str, c: &str, t: &str, value: f64| LastSeries {
+            metric: metric.into(),
+            labels: labels(&[("schema", sch), ("size_class", c), ("table_name", t)]),
+            value,
+        };
+        let last: HashMap<u64, LastSeries> = [
+            (1, s("m_size", "a", "3", "big", 9e8)),
+            (2, s("m_idx", "a", "3", "big", 5e8)),
+            (3, s("m_size", "a", "0", "small", 8e3)),
+            (4, s("m_size", "b", "3", "big", 7e8)),
+        ]
+        .into_iter()
+        .collect();
+        // big in schema a could not be read: no size class, no values
+        let null_rows = vec![labels(&[("schema", "a"), ("table_name", "big")])];
+        let cur: HashMap<u64, f64> = [(3, 8e3), (4, 7e8)].into_iter().collect();
+        let got: Vec<(u64, f64)> = carried_series(&null_rows, &last, &cur)
+            .into_iter()
+            .map(|(id, s)| (id, s.value))
+            .collect();
+        assert_eq!(got, vec![(1, 9e8), (2, 5e8)]);
+        // a series this run wrote itself is not repeated
+        let cur: HashMap<u64, f64> = [(1, 1.0)].into_iter().collect();
+        let carried = carried_series(&null_rows, &last, &cur);
+        assert_eq!(carried.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2]);
+        // a NULL row of an object the previous run did not have repeats nothing
+        let new = vec![labels(&[("schema", "a"), ("table_name", "new")])];
+        assert!(carried_series(&new, &last, &HashMap::new()).is_empty());
+        assert!(carried_series(&[], &last, &HashMap::new()).is_empty());
     }
 }
