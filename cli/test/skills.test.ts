@@ -579,22 +579,26 @@ describe("CLI integration signed out with network forbidden", () => {
     expect(installed.stdout).not.toContain("npx pgai init");
     expect(installed.stdout).not.toContain("Ask your agent:");
   });
-  test("repeated agents across levels, case folding and optional skill", () => {
-    for (const args of [
-      ["skills", "postgresai", "-a", "Claude", "-a", "CURSOR"],
-      ["skills", "-a", "Claude", "install", "postgresai", "-a", "CURSOR"],
-    ]) {
+  // Each CLI invocation group gets its own normal test budget. Combining all
+  // 16 subprocesses in one test exceeded 5s on CI even when every command worked.
+  for (const [name, args] of [
+    ["root options", ["skills", "postgresai", "-a", "Claude", "-a", "CURSOR"]],
+    ["options across levels", ["skills", "-a", "Claude", "install", "postgresai", "-a", "CURSOR"]],
+  ] as const) {
+    test(`repeated agents and case folding: ${name}`, () => {
       const result = cli(sandbox(), [...args, "--json"]);
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout).agents).toEqual(["claude", "cursor"]);
-    }
-    for (const action of ["install", "add", "list", "ls", "remove", "rm", "uninstall"]) {
+    });
+  }
+  for (const action of ["install", "add", "list", "ls", "remove", "rm", "uninstall"]) {
+    test(`optional skill validation: ${action}`, () => {
       expect(cli(sandbox(), ["skills", action, "postgresai", "--json"]).status).toBe(0);
       const bad = cli(sandbox(), ["skills", action, "../bad", "--json"]);
       expect(bad.status).toBe(1);
       expect(JSON.parse(bad.stdout).error).toContain("Unknown bundled skill");
-    }
-  });
+    });
+  }
   test("no pushy init prompt on installs; list help omits dry-run", () => {
     const env = sandbox();
     const first = cli(env, ["skills"]);
