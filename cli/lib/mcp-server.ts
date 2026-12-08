@@ -1379,9 +1379,15 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
             additionalProperties: false,
           },
         },
-        // Cliffs & Walls v2 & Monitoring Query Tools
+        // Cliffs & Walls & Monitoring Query Tools
         {
           name: "list_walls_and_cliffs",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
           description:
             "Evaluate version-aware PostgreSQL Walls (hard limits: 64 TiB cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, WAL slots, columns) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout tie-break, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
           inputSchema: {
@@ -1400,6 +1406,12 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
         },
         {
           name: "inspect_wall_or_cliff",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
           description:
             "Deep-dive inspection of one specific Wall or Performance Cliff (e.g., W1_total_storage, W5_multixact_members, C1_lockmanager_fastpath, C3_subtrans_slru). Returns forecast cones, armed precursors, reclaim runway simulation, PG version behavior, and concrete remediation steps.",
           inputSchema: {
@@ -1418,6 +1430,12 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
         },
         {
           name: "simulate_upgrade_cliffs",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
           description:
             "Simulate how upgrading to a newer PostgreSQL major version (e.g., PG18 or PG19) eliminates or mitigates active Walls and Performance Cliffs for a project.",
           inputSchema: {
@@ -1434,6 +1452,12 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
         },
         {
           name: "query_monitoring",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
           description:
             "Run a live monitoring query against a project's monitoring box. Automatically supports both v4 monitoring (pgai-mon DuckDB SQL) and v3 monitoring (VictoriaMetrics PromQL instant/range).",
           inputSchema: {
