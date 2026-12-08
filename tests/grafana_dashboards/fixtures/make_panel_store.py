@@ -10,7 +10,7 @@ window of Dashboard 6's threshold panel and rate look-back), at the recorded 30 
 a few series per metric: database target_database, schema app, table t119 and its index
 t119_unused, a handful of statements. Then it adds synthetic series for what the recording has
 none of (host metrics, WAL archiving, replication and slots, lock waits, autovacuum blocked on a
-lock, index_pilot, the settings columns metrics.yml gained later, pgai-mon's own pgai_mon_*
+lock, index_pilot, an invalid index, the settings columns metrics.yml gained later, pgai-mon's own pgai_mon_*
 series, per database and of the process, the monitoring host's node-exporter and cAdvisor series), so that every panel has data to run on. Values are rounded to 6 significant digits to keep the file small.
 """
 import argparse
@@ -169,6 +169,15 @@ def synthetic(base, t0, t1):
     add("pgwatch_pg_index_pilot_best_ratio", ip, [0.8] * n)
     add("pgwatch_pg_index_pilot_config_config_value_normalized",
         {"schemaname": "*", "indexrelname": "*", "datname": "*", "config_key": "index_rebuild_scale_factor"}, [2] * n)
+    # one invalid index (Dashboard 10's "Invalid indexes", #566): a failed concurrent build of
+    # an index on t119 that a valid one duplicates
+    inv = {"schema_name": "app", "table_name": "t119", "index_name": "t119_c_idx_ccnew", "relation_name": "app.t119",
+           "index_definition": "CREATE INDEX t119_c_idx_ccnew ON app.t119 USING btree (c)",
+           "valid_index_name": "app.t119_c_idx",
+           "valid_index_definition": "CREATE INDEX t119_c_idx ON app.t119 USING btree (c)", "constraint_name": ""}
+    for m, v in (("index_size_bytes", 1_253_376), ("table_row_estimate", 21_000), ("supports_fk", 0), ("is_pk", 0),
+                 ("is_unique", 0), ("has_valid_duplicate", 1), ("is_ready", 1), ("build_in_progress", 0)):
+        add(f"pgwatch_pg_invalid_indexes_{m}", inv, [v] * n)
     # settings columns newer than the recording
     for name, v in (("wal_keep_size", 0), ("min_wal_size", 80 << 20), ("max_wal_size", 1 << 30),
                     ("max_slot_wal_keep_size", -1), ("checkpoint_timeout", 300)):
@@ -256,6 +265,51 @@ def synthetic(base, t0, t1):
         put("container_network_transmit_bytes_total", counter(20_000), {**c, "interface": "eth0"})
         put("container_fs_reads_bytes_total", counter(1 << 16), {**c, "device": "/dev/vda"})
         put("container_fs_writes_bytes_total", counter(1 << 18), {**c, "device": "/dev/vda"})
+    # PostgreSQL 19 dashboard: synthetic values, not a live PG19 capture.
+    for field, slope in (("fastpath_exceeded", 3), ("waits", 6), ("wait_time", 9)):
+        add("pgwatch_pg_stat_lock_" + field, {"locktype": "relation"}, [100 + i * slope for i in range(n)])
+    for field, slope in (("generic_plan_calls", 6), ("custom_plan_calls", 9), ("parallel_workers_to_launch", 3),
+                         ("parallel_workers_launched", 2), ("wal_buffers_full", 1)):
+        add("pgwatch_pg_stat_statements_" + field, {"queryid": QUERY_ID}, [200 + i * slope for i in range(n)])
+        add("pgwatch_pg_stat_statements_" + field, {"queryid": QUERY_ID, "datname": "other_database"},
+            [200 + i * 30 for i in range(n)])
+    add("pgwatch_wal_wal_bytes", {}, [1024 * (100 + i) for i in range(n)])
+    add("pgwatch_wal_wal_fpi_bytes", {}, [50000 + 256 * i for i in range(n)])
+    # A second identity at the same timestamps catches accidental time-only ratio joins.
+    secondary = {"instance": "pgwatch-secondary:9091"}
+    add("pgwatch_wal_wal_bytes", secondary, [512 * (100 + i) for i in range(n)])
+    add("pgwatch_wal_wal_fpi_bytes", secondary, [50000 + 256 * i for i in range(n)])
+    for field, value in {"score": 3, "xid_score": 1, "mxid_score": 0.2, "vacuum_score": 3,
+                         "vacuum_insert_score": 0.1, "analyze_score": 2, "do_vacuum": 1,
+                         "do_analyze": 1, "for_wraparound": 0}.items():
+        add("pgwatch_pg_stat_autovacuum_scores_" + field, {"schemaname": "app", "relname": "t119"}, [value] * n)
+        add("pgwatch_pg_stat_autovacuum_scores_" + field, {"schemaname": "app", "relname": "t120"},
+            [7 if field == "score" else value] * n)
+    for field, value in {"heap_blks_total": 1000, "heap_blks_scanned": 500, "heap_tuples_scanned": 5000,
+                         "heap_tuples_inserted": 10, "heap_tuples_updated": 5, "heap_tuples_deleted": 2,
+                         "index_rebuild_count": 1}.items():
+        add("pgwatch_pg_stat_progress_repack_" + field,
+            {"relname": "app.t119", "schema_name": "app", "table_name": "t119",
+             "phase": "seq scanning heap", "command": "REPACK"}, [value] * n)
+        add("pgwatch_pg_stat_progress_repack_" + field,
+            {"relname": "app.t120", "schema_name": "app", "table_name": "t120",
+             "phase": "seq scanning heap", "command": "VACUUM FULL"},
+            [0 if field == "heap_blks_total" else value * 2] * n)
+    # Recovery is instance-level: deliberately omit datname to catch DB-filter mistakes.
+    for field, values in {"promote_triggered": [0] * n,
+                          "last_replayed_end_lsn": [100000 + i * 10 for i in range(n)],
+                          "replay_end_lsn": [100100 + i * 10 for i in range(n)],
+                          "last_replayed_tli": [2] * n,
+                          "recovery_last_xact_time": [t / 1000 for t in ts]}.items():
+        out.append({"metric": {"__name__": "pgwatch_pg_stat_recovery_" + field,
+                               **{k: v for k, v in base.items() if k != "datname"}, "pause_state": "not paused"},
+                    "values": values, "timestamps": ts})
+    for field in ("mem_exceeded_count", "slotsync_skip_count"):
+        add("pgwatch_replication_slots_" + field, {"slot_name": "logical_test", "plugin": "pgoutput"},
+            [100 + i for i in range(n)])
+    for field in ("apply_error_count", "sync_seq_error_count", "sync_table_error_count", "confl_update_deleted"):
+        add("pgwatch_pg_stat_subscription_stats_" + field, {"subname": "sub_test"}, [10 + i for i in range(n)])
+    add("pgwatch_pg_stat_database_conflicts_confl_active_logicalslot", {}, [10 + i for i in range(n)])
     return out
 
 

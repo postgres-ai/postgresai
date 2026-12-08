@@ -215,6 +215,8 @@ mon:build:
 mon:test:
   extends: .mon-cargo
   stage: test
+  # Builds and tests pgai-mon itself; uses no build-stage artifact.
+  needs: []
   services:
     - name: postgres:17
       alias: pg
@@ -241,6 +243,35 @@ mon:test:
         - mon/**/*
         - quality/scripts/mon-lint.sh
         - .gitlab-ci.yml
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# Every selected v4 metric: real PG19 + prepare-db + both roles + old/new pgss.
+mon:pg19:metrics:
+  stage: test
+  image: oven/bun:1
+  needs:
+    - job: mon:build
+      artifacts: true
+  services:
+    - name: postgres:19
+      alias: pg19
+      command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "wal_level=logical"]
+  variables:
+    POSTGRES_PASSWORD: postgres
+    PGAI_TEST_PG_URL: "postgresql://postgres:postgres@pg19:5432/postgres"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends python3 python3-venv
+    - python3 -m venv /tmp/pg19-venv
+    - /tmp/pg19-venv/bin/pip install 'psycopg[binary]>=3.2,<4' PyYAML pytest -r reporter/requirements.txt
+    - cd cli && bun install && bun run embed-all && cd ..
+  script:
+    - /tmp/pg19-venv/bin/python quality/scripts/pg19-metrics.py
+  artifacts:
+    when: always
+    paths: [pg19-evidence/]
+    expire_in: 7 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "main"'
 
 # The pgai-mon image of this branch (linux/amd64) for the compose smoke test and
@@ -447,6 +478,7 @@ cli:node:smoke:
     - node ./cli/dist/bin/postgres-ai.js prepare-db --print-sql 2>&1 | grep -q "CREATE" || (echo "prepare-db --print-sql failed to output SQL" && exit 1)
     - npm install -g ./cli
     - echo "prefix=$(npm config get prefix)" && echo "PATH=$PATH"
+    - node ./cli/dist/bin/postgres-ai.js skills --dry-run --json
     - command -v postgres-ai && postgres-ai --help
     - command -v postgresai && postgresai --help
     - rm -f .pgwatch-config
@@ -470,6 +502,9 @@ cli:node:smoke:
 cli:node:tests:
   stage: test
   image: node:20-bookworm
+  # Uses no build-stage artifact: start at once instead of waiting ~11 min for
+  # build:test:pgai-mon-image.
+  needs: []
   variables:
     GIT_STRATEGY: fetch
     NPM_CONFIG_AUDIT: "false"
@@ -515,7 +550,7 @@ cli:clickhouse-like:tests:
   image: oven/bun:1
   parallel:
     matrix:
-      - PG_VERSION: ["15", "17", "18"]
+      - PG_VERSION: ["15", "17", "18", "19"]
   services:
     - name: postgres:${PG_VERSION}
       alias: pg
@@ -682,11 +717,12 @@ cli:npm:publish:
 
       # Determine npm dist-tags. Standard npm convention: @latest is reserved
       # for the most recent stable (GA) release; pre-releases require explicit
-      # opt-in via @rc / @beta / @dev so that `npm install postgresai` (no tag)
+      # opt-in via @rc / @pre / @beta / @dev so that `npm install postgresai` (no tag)
       # never returns an unstable version.
       #   - X.Y.Z (final release) → @latest
       #   - X.Y.Z-beta.N → @beta only
       #   - X.Y.Z-rc.N → @rc only
+      #   - X.Y.Z-preN or X.Y.Z-pre.N → @pre only
       #   - X.Y.Z-dev.N → @dev only
       DIST_TAG=""
       EXTRA_TAG=""  # No longer used; kept for compat with downstream `[ -n "$EXTRA_TAG" ]` checks under `set -u`.
@@ -696,12 +732,14 @@ cli:npm:publish:
         DIST_TAG="beta"
       elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$'; then
         DIST_TAG="rc"
+      elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-pre\.?[0-9]+$'; then
+        DIST_TAG="pre"
       elif printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$'; then
         DIST_TAG="dev"
       fi
 
       if [ -z "$DIST_TAG" ]; then
-        echo "Unsupported version: $NPM_VERSION (expected X.Y.Z, X.Y.Z-beta.N, X.Y.Z-rc.N, or X.Y.Z-dev.N)"
+        echo "Unsupported version: $NPM_VERSION (expected X.Y.Z, X.Y.Z-beta.N, X.Y.Z-rc.N, X.Y.Z-preN, X.Y.Z-pre.N, or X.Y.Z-dev.N)"
         exit 1
       fi
 
@@ -804,6 +842,38 @@ cli:npm:publish:
     - if: '$CI_COMMIT_TAG =~ /^helm-v/'
       when: never
     - if: '$CI_COMMIT_TAG'
+
+# Opt-in pre-release (rc / pre) promotion only; automatic publication continues to use @rc / @pre.
+cli:npm:promote-latest:
+  stage: release
+  image: node:22-slim
+  interruptible: false
+  needs:
+    - job: cli:npm:publish
+      artifacts: false
+  script:
+    - |
+      set -euo pipefail
+      : "${NPM_TOKEN:?NPM_TOKEN is required to promote}"
+      : "${CI_COMMIT_TAG:?CI_COMMIT_TAG is required to promote}"
+      NPM_VERSION="${CI_COMMIT_TAG#v}"
+      if ! printf '%s' "$NPM_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-(rc\.[0-9]+|pre\.?[0-9]+)$'; then
+        echo "Invalid promotable pre-release version derived from git tag: $CI_COMMIT_TAG"
+        exit 1
+      fi
+      printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
+      npm dist-tag add "postgresai@${NPM_VERSION}" latest
+      npm dist-tag add "pgai@${NPM_VERSION}" latest
+      npm dist-tag ls postgresai
+      npm dist-tag ls pgai
+  after_script:
+    - rm -f ~/.npmrc
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^helm-v/'
+      when: never
+    - if: '$CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+-(rc\.[0-9]+|pre\.?[0-9]+)$/'
+      when: manual
+      allow_failure: true
 
 # Pre-baked monitoring VM image for this version (platform-all#980): a manual
 # button on tag pipelines. It starts the build in postgres-ai/postgres_ai-ansible

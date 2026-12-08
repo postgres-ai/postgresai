@@ -597,6 +597,17 @@ impl ReaderProc {
                     if lim > 0 && libc::setrlimit(libc::RLIMIT_DATA, &r) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    // The reader runs user SQL; the parent collects. On a shared machine both
+                    // sit in one tenant's cgroup, so the reader yields CPU to the collector
+                    // and, at the cgroup's memory limit, is the one the kernel kills first.
+                    // Best effort: a failure here (no /proc, a read-only proc) is ignored.
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                    let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd >= 0 {
+                        let v = b"500";
+                        libc::write(fd, v.as_ptr().cast(), v.len());
+                        libc::close(fd);
+                    }
                     Ok(())
                 });
             }

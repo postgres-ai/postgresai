@@ -39,10 +39,59 @@ def panels(d):
 
 class Emitted(unittest.TestCase):
     def pairs(self):
+        # the original with what the compiler adds to it (C.source; test_source_additions)
         for spec in C.DASHBOARDS:
-            src = load(os.path.join(C.DASH_DIR, spec["src"]))
+            src = C.source(spec)
             out = load(os.path.join(C.HERE, "dashboards", spec["out"]))
             yield spec, src, out
+
+    def test_source_additions(self):
+        """C.source is the original file plus ADDED_PANELS, NOT_EXPOSED texts and TABLE_PANELS
+        column orders (#566), and nothing else."""
+        added, texts, orders = 0, 0, 0
+        for spec in C.DASHBOARDS:
+            orig = load(os.path.join(C.DASH_DIR, spec["src"]))
+            src = C.source(spec)
+            po, ps = panels(orig), panels(src)
+            new = set(ps) - set(po)
+            want_new = {p["id"] for p in C.ADDED_PANELS.get(spec["census"], (None, []))[1]}
+            self.assertEqual(new, want_new, spec["src"])
+            added += len(new)
+            top = {p["id"]: p for p in orig["panels"]}
+            if new:
+                anchor_id, added_panels = C.ADDED_PANELS[spec["census"]]
+                below = top[anchor_id]["gridPos"]["y"] + top[anchor_id]["gridPos"]["h"]
+                height = sum(p["gridPos"]["h"] for p in added_panels)
+                # the added panels themselves sit right below the anchor, one under the other
+                ys = [ps[p["id"]]["gridPos"]["y"] for p in added_panels]
+                self.assertEqual(ys, [below + sum(p["gridPos"]["h"] for p in added_panels[:n])
+                                      for n in range(len(added_panels))])
+            for i, a in po.items():
+                # a collapsed row's own panels are compared one by one
+                a = {k: v for k, v in a.items() if k != "panels"}
+                b = {k: v for k, v in json.loads(json.dumps(ps[i])).items() if k != "panels"}
+                key = (spec["census"], i)
+                if key in C.NOT_EXPOSED:
+                    self.assertEqual(b["fieldConfig"]["defaults"].pop("noValue"), C.NOT_EXPOSED[key])
+                    self.assertNotIn("noValue", a.get("fieldConfig", {}).get("defaults", {}))
+                    texts += 1
+                if b.get("transformations") != a.get("transformations"):
+                    self.assertIn(key, C.TABLE_PANELS)
+                    extra = b["transformations"][len(a.get("transformations") or []):]
+                    self.assertEqual([t["id"] for t in extra], ["organize"])
+                    b["transformations"] = a.get("transformations")
+                    if "transformations" not in a:
+                        del b["transformations"]
+                    orders += 1
+                # the top-level panels below the added ones move down by their height, exactly;
+                # nothing else moves (a collapsed row's own panels neither)
+                want = a["gridPos"]
+                if new and i in top and want["y"] >= below:
+                    want = dict(want, y=want["y"] + height)
+                self.assertEqual(b.pop("gridPos"), want, f"{spec['src']} panel {i} gridPos")
+                a = {k: v for k, v in a.items() if k != "gridPos"}
+                self.assertEqual(a, b, f"{spec['src']} panel {i}")
+        self.assertEqual((added, texts, orders), (2, len(C.NOT_EXPOSED), 1))
 
     def test_identity_same_uid_title_and_tags(self):
         uids = set()
@@ -356,6 +405,83 @@ class SelfMonitoring(unittest.TestCase):
                 self.assertIn({"matcher": {"id": "byFrameRefID", "options": t["refId"]},
                                "properties": [{"id": "displayName", "value": "${__field.labels.__series}"}]},
                               p["fieldConfig"]["overrides"])
+
+
+class PostgreSQL19(unittest.TestCase):
+    def setUp(self):
+        import pg19
+        self.P = pg19
+        self.out = load(os.path.join(C.HERE, "dashboards", pg19.OUT))
+
+    def test_standalone_identity_and_reproducibility(self):
+        self.assertEqual(self.out["uid"], "postgresql-19-observability")
+        self.assertEqual(self.out["title"], "15. PostgreSQL 19 Observability")
+        self.assertEqual(self.out["tags"], ["postgres-ai", "postgresql-19"])
+        self.assertNotIn(self.P.OUT, {s["out"] for s in C.DASHBOARDS})
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self.out, load(self.P.write(out)))
+        self.assertEqual(sum(p["type"] == "row" for p in self.out["panels"]), 6)
+        ids = [p["id"] for p in self.out["panels"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual([v["name"] for v in self.out["templating"]["list"]],
+                         ["cluster_name", "node_name", "db_name"])
+
+    def test_custom_target_url(self):
+        with tempfile.TemporaryDirectory() as out:
+            dashboard = load(self.P.write(out, "http://custom:8765/sql?tenant=demo&format=objects"))
+        targets = [t for p in dashboard["panels"] for t in p.get("targets", [])]
+        targets += [v["query"]["infinityQuery"] for v in dashboard["templating"]["list"]]
+        for target in targets:
+            self.assertTrue(target["url"].startswith("http://custom:8765/sql?tenant=demo&format="))
+            self.assertTrue(target["url"].endswith("csv" if target["type"] == "csv" else "objects"))
+
+    def test_targets_and_visual_contract(self):
+        for panel in self.out["panels"]:
+            if panel["type"] == "row":
+                continue
+            defaults = panel["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["min"], 0)
+            self.assertEqual(defaults["noValue"], "No data")
+            if panel["type"] == "timeseries":
+                self.assertEqual(defaults["custom"]["scaleDistribution"], {"type": "linear"})
+                self.assertFalse(defaults["custom"]["axisBorderShow"])
+            for t in panel["targets"]:
+                self.assertEqual(t["datasource"], C.INFINITY)
+                body = t["url_options"]["data"]
+                self.assertTrue(body.startswith("-- pgai-window-v1 "))
+                self.assertNotIn("getvariable(", body)
+                self.assertTrue(set(re.findall(r"\$\{[^}]+\}", body)) <= ALLOWED_VARS)
+                self.assertIn("${cluster_name:sqlstring}", body)
+                self.assertIn("${node_name:sqlstring}", body)
+                self.assertEqual(t["type"], "json" if panel["type"] == "table" else "csv")
+        self.assertEqual(panels(self.out)[301]["fieldConfig"]["defaults"]["unit"], "binBps")
+
+    def test_stored_aliases_gauges_and_safe_ratios(self):
+        ps = panels(self.out)
+        sql = lambda pid: " ".join(t["url_options"]["data"] for t in ps[pid]["targets"])
+        self.assertIn("pgwatch_replication_slots_slotsync_skip_count", sql(602))
+        self.assertNotIn("pgwatch_replication_slots_standby", sql(602))
+        self.assertIn("labels['pause_state']", sql(601))
+        self.assertIn("pgwatch_pg_stat_recovery_promote_triggered", sql(601))
+        self.assertIn("prom_last(", sql(501))
+        self.assertNotIn("prom_rate(", sql(501))
+        self.assertIn("a.labels = b.labels", sql(302))
+        self.assertIn("b.value > 0", sql(302))
+        self.assertIn("120000", sql(101))
+        self.assertIn('ORDER BY "score" DESC NULLS LAST', sql(401))
+        self.assertIn("LIMIT 100", sql(401))
+        self.assertIn("GROUP BY labels, t", sql(501))
+        self.assertIn('ORDER BY "datname", "relname", "phase", "command" LIMIT 100', sql(501))
+        self.assertIn("nullif(heap_blks_total, 0)", sql(501))
+        self.assertIn("CAST(600000 AS BIGINT)", sql(401))
+        self.assertNotIn("${db_name:regex}", sql(601))
+        for pid in (602, 603, 604):
+            self.assertIn("prom_increase(", sql(pid))
+            self.assertNotIn("prom_rate(", sql(pid))
+            self.assertEqual(ps[pid]["fieldConfig"]["defaults"]["unit"], "short")
+        self.assertIn("pgwatch_pg_stat_subscription_stats_apply_error_count", sql(603))
+        self.assertEqual(ps[401]["transformations"][0]["options"]["indexByName"]["datname"], 0)
+        self.assertEqual(ps[501]["transformations"][0]["options"]["indexByName"]["relname"], 1)
 
 
 class Pieces(unittest.TestCase):

@@ -1,16 +1,18 @@
 {
   "name": "postgresai",
+  "mcpName": "io.github.postgres-ai/postgresai",
   "version": "0.0.0-dev.0",
-  "description": "postgres_ai CLI",
+  "description": "PostgreSQL 17-19 AI agent skills (npx pgai skills), AI-native Postgres observability (ASH/wait-event telemetry, DuckDB SQL, daily checkups), and MCP server for humans and coding agents",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/postgres-ai/postgres_ai.git"
+    "url": "git+https://github.com/postgres-ai/postgresai.git",
+    "directory": "cli"
   },
-  "homepage": "https://gitlab.com/postgres-ai/postgres_ai",
+  "homepage": "https://postgres.ai",
   "bugs": {
-    "url": "https://gitlab.com/postgres-ai/postgres_ai/-/issues"
+    "url": "https://github.com/postgres-ai/postgresai/issues"
   },
   "bin": {
     "postgresai": "./dist/bin/postgres-ai.js",
@@ -25,7 +27,8 @@
     "dist/",
     "instances.demo.yml",
     "schemas/",
-    "sql/"
+    "sql/",
+    "README.md"
   ],
   "type": "module",
   "engines": {
@@ -34,7 +37,7 @@
   "scripts": {
     "embed-metrics": "bun run scripts/embed-metrics.ts",
     "embed-checkup-dictionary": "bun run scripts/embed-checkup-dictionary.ts",
-    "embed-all": "bun run embed-metrics && bun run embed-checkup-dictionary",
+    "embed-all": "bun run embed-metrics && bun run embed-checkup-dictionary && bun run embed-skills",
     "sync-schemas": "node scripts/sync-schemas.mjs",
     "build": "bun run sync-schemas && bun run embed-all && bun build ./bin/postgres-ai.ts --outdir ./dist/bin --target node && node -e \"const fs=require('fs');const f='./dist/bin/postgres-ai.js';fs.writeFileSync(f,fs.readFileSync(f,'utf8').replace('#!/usr/bin/env bun','#!/usr/bin/env node'))\" && rm -rf ./dist/sql && cp -r ./sql ./dist/sql && node scripts/copy-demo-instances.mjs",
     "prepack": "npm run sync-schemas",
@@ -46,7 +49,8 @@
     "test:fast": "bun run embed-all && bun test --coverage=false",
     "test:coverage": "bun run embed-all && bun test --coverage && echo 'Coverage report: cli/coverage/lcov-report/index.html'",
     "typecheck": "bun run embed-all && bunx tsc --noEmit",
-    "release-notes": "bun run scripts/generate-release-notes.ts"
+    "release-notes": "bun run scripts/generate-release-notes.ts",
+    "embed-skills": "bun run scripts/embed-skills.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
@@ -69,5 +73,26 @@
   },
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "monitoring",
+    "observability",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "supabase",
+    "ash",
+    "wait-events",
+    "cli",
+    "agent-skills",
+    "claude-skills",
+    "postgres-skills",
+    "skills",
+    "postgresql-19",
+    "duckdb"
+  ]
 }

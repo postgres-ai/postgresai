@@ -7,7 +7,7 @@ import { connect, platformDeps, prepareDatabase, unprepareDatabase } from "../li
 
 // `pgai mon deploy`'s prepare step against a real Postgres, with a superuser URL
 // like the one ClickHouse Managed Postgres hands out. CI: the
-// cli:clickhouse-like:tests job (PG 15, 17 and 18), whose server checks passwords
+// cli:clickhouse-like:tests job (PG 15, 17, 18 and 19), whose server checks passwords
 // (scram-sha-256) on every connection, so the refusals below are asserted there.
 const ADMIN = process.env.PGAI_TEST_CLICKHOUSE_LIKE_URL;
 

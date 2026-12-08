@@ -202,6 +202,22 @@
         "max_workers": { "type": ["number", "null"] }
       }
     },
+    "autovacuumWorkersHourly": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["window_seconds", "step_seconds", "active_peak", "active_mean", "max_workers"],
+      "properties": {
+        "window_seconds": { "type": "integer" },
+        "step_seconds": { "type": "integer" },
+        "active_peak": { "$ref": "#/$defs/hourlyPoints" },
+        "active_mean": { "$ref": "#/$defs/hourlyPoints" },
+        "max_workers": { "$ref": "#/$defs/hourlyPoints" }
+      }
+    },
+    "hourlyPoints": {
+      "type": "array",
+      "items": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "number" }], "minItems": 2, "maxItems": 2 }
+    },
     "autovacuumTable": {
       "type": "object",
       "additionalProperties": false,
@@ -251,6 +267,8 @@
             "rows_shown": { "type": "integer" }
           }
         },
+        "autovacuum_workers_hourly": { "$ref": "#/$defs/autovacuumWorkersHourly" },
+        "autovacuum_workers_hourly_error": { "type": "string" },
         "settings_window_seconds": { "type": "integer" },
         "autovacuum_runs_window_seconds": { "type": "integer" },
         "settings_changed_in_window": { "type": "array", "items": { "type": "string" } },

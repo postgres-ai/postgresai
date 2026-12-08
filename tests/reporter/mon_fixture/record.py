@@ -139,6 +139,7 @@ def main():
     gen = eq.make_generator()
     gen.query_instant = instant
     gen.query_range = rng
+    gen._query_range_or_none = rng
     gen.get_queryid_queries_from_sink = eq.sink_query_texts
     gen.get_index_definitions_from_sink = eq.sink_index_definitions
     with tempfile.TemporaryDirectory() as tmp:

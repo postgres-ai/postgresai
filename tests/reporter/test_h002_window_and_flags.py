@@ -185,3 +185,151 @@ def test_h002_table_writes_for_quoted_table_names(monkeypatch: pytest.MonkeyPatc
     db = _db(_gen(monkeypatch, resp).generate_h002_unused_indexes_report("local", "node-1"))
     assert [(t["table_name"], t["n_tup_upd"], t["n_tup_hot_upd"], t["n_tup_ins"]) for t in db["table_writes"]] == [
         ("User", 10, 5, 3)]
+
+
+RESET_METRIC = "pgwatch_pg_stat_all_indexes_stats_reset"
+
+
+def _reset(epoch: Any, index: str = "idx_a", schema: str = "public",
+           table: str = "accounts") -> Dict[str, Any]:
+    return {"metric": {"schemaname": schema, "relname": table, "indexrelname": index},
+            "value": [NOW, str(epoch)]}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("metric", ["pgwatch_unused_indexes_stats_reset", RESET_METRIC, "pgwatch_stat_user_indexes_stats_reset"])
+@pytest.mark.parametrize("epoch", [FIRST + 60, FIRST - 86400])
+def test_h002_individual_reset_excludes_only_matching_candidate(monkeypatch: pytest.MonkeyPatch, metric: str,
+                                                                 epoch: float) -> None:
+    # Even before the first listing, a reset inside the lookback matters.
+    gen = _gen(monkeypatch, _responses(**{metric: [_reset(epoch)]}))
+    db = _db(gen.generate_h002_unused_indexes_report("local", "node-1"))
+    assert [i["index_name"] for i in db["unused_indexes"]] == ["idx_b"]
+    assert db["total_count"] == 1 and db["total_size_bytes"] == 1048576
+    assert 'cluster="local", node_name="node-1", datname="app"' in next(
+        q for q in gen.seen if metric in q)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("epoch", [0, -1, "NaN", "Inf", "-Inf", "null", None, "invalid",
+                                  NOW - 40 * 86400])
+def test_h002_absent_or_old_index_reset_preserves_exact_report(monkeypatch: pytest.MonkeyPatch, epoch: Any) -> None:
+    baseline = _gen(monkeypatch, _responses()).generate_h002_unused_indexes_report("local", "node-1")
+    actual = _gen(monkeypatch, _responses(**{RESET_METRIC: [_reset(epoch)]}))
+    assert actual.generate_h002_unused_indexes_report("local", "node-1")["results"] == baseline["results"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("schema,table,index", [
+    ("other", "accounts", "idx_a"), ("public", "other", "idx_a"),
+    ("public", "accounts", "other"), ("$other$", "$other$", "$other$"),
+    ("", "accounts", "idx_a")])
+def test_h002_reset_identity_does_not_cross_indexes(monkeypatch: pytest.MonkeyPatch, schema: str, table: str,
+                                                   index: str) -> None:
+    gen = _gen(monkeypatch, _responses(**{RESET_METRIC: [_reset(NOW - 60, index, schema, table)]}))
+    assert _db(gen.generate_h002_unused_indexes_report("local", "node-1"))["total_count"] == 2
+
+
+@pytest.mark.unit
+def test_h002_reset_in_window_even_when_db_reset_is_newer(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = _responses(**{RESET_METRIC: [_reset(FIRST + 60)],
+        "pgwatch_stats_reset_stats_reset_epoch{": [{"metric": {}, "value": [NOW, str(NOW - 60)]}]})
+    db = _db(_gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1"))
+    assert [i["index_name"] for i in db["unused_indexes"]] == ["idx_b"]
+
+
+@pytest.mark.unit
+def test_h002_reset_at_lookback_start_is_not_newer(monkeypatch: pytest.MonkeyPatch) -> None:
+    gen = _gen(monkeypatch, _responses(**{RESET_METRIC: [_reset(NOW - 35 * 86400)]}))
+    assert _db(gen.generate_h002_unused_indexes_report("local", "node-1"))["total_count"] == 2
+
+
+# PG19 pgstat_reset() sets the database stats_reset to the index reset time. The
+# collector rounds the database value to whole seconds and keeps the index fraction.
+@pytest.mark.unit
+@pytest.mark.parametrize("index_reset,db_reset,expected", [
+    (FIRST - 3600, None, ["idx_b"]),  # in use, reset, listed 1 h later; no database series
+    (FIRST - 3599.3, FIRST - 3599, ["idx_b"]),  # same instant, fraction on the index side
+    (NOW - 60 * 86400 + 0.3, NOW - 60 * 86400, ["idx_a", "idx_b"]),  # old pg_stat_reset()
+])
+def test_h002_index_reset_bound_does_not_use_db_reset(monkeypatch: pytest.MonkeyPatch, index_reset: float,
+                                                       db_reset: float | None,
+                                                       expected: List[str]) -> None:
+    db_rows = [] if db_reset is None else [{"metric": {}, "value": [NOW, str(db_reset)]}]
+    report = _gen(monkeypatch, _responses(**{RESET_METRIC: [_reset(index_reset)],
+        "pgwatch_stats_reset_stats_reset_epoch{": db_rows})).generate_h002_unused_indexes_report("local", "node-1")
+    assert [i["index_name"] for i in _db(report)["unused_indexes"]] == expected
+
+
+@pytest.mark.unit
+def test_h002_reset_without_window_or_db_reset_is_conservative(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = _responses(**{RESET_METRIC: [_reset(NOW - 60), _reset(NOW - 60, "idx_b", table="orders")],
+        "pgwatch_stats_reset_stats_reset_epoch{": [],
+        "min_over_time(timestamp(pgwatch_unused_indexes_idx_scan": []})
+    report = _gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1")
+    node = report["results"]["node-1"]
+    assert not node["data"]
+    assert node["available"] is False
+    validate_report(report)
+
+
+@pytest.mark.unit
+def test_h002_optional_reset_query_failure_preserves_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = _gen(monkeypatch, _responses()).generate_h002_unused_indexes_report("local", "node-1")
+    gen = _gen(monkeypatch, _responses())
+    original = gen.query_instant
+    monkeypatch.setattr(gen, "query_instant", lambda q: {"status": "error"} if "indexes_stats_reset" in q else original(q))
+    assert gen.generate_h002_unused_indexes_report("local", "node-1")["results"] == baseline["results"]
+
+
+@pytest.mark.unit
+def test_h002_reset_legacy_labels_and_duplicate_series(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"metric": _idx("idx_a"), "value": [NOW, str(NOW - 60)]},
+            {"metric": _idx("idx_a"), "value": [NOW, str(NOW - 40 * 86400)]},
+            {"metric": _idx("idx_b"), "value": []}]
+    gen = _gen(monkeypatch, _responses(pgwatch_stat_user_indexes_stats_reset=rows))
+    assert [i["index_name"] for i in _db(gen.generate_h002_unused_indexes_report("local", "node-1"))["unused_indexes"]] == ["idx_b"]
+
+
+@pytest.mark.unit
+def test_h002_candidate_reset_preferred_and_remaining_window_recomputed(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = _responses(**{
+        "pgwatch_unused_indexes_stats_reset": [_reset(NOW - 60)],
+        RESET_METRIC: [_reset(NOW - 60 * 86400)],
+    })
+    db = _db(_gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1"))
+    assert [i["index_name"] for i in db["unused_indexes"]] == ["idx_b"]
+    assert db["scan_window"]["start_epoch"] == FIRST + 86400
+    assert db["table_writes"][0]["table_name"] == "orders"
+    # A faster fallback collector can observe a second reset before the candidate metric.
+    responses["pgwatch_unused_indexes_stats_reset"] = [_reset(NOW - 60 * 86400)]
+    responses[RESET_METRIC] = [_reset(NOW - 60)]
+    assert _db(_gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1"))["total_count"] == 1
+
+
+@pytest.mark.unit
+def test_h002_reset_just_before_first_lookback_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = NOW - 35 * 86400
+    responses = _responses(**{
+        "pgwatch_unused_indexes_stats_reset": [_reset(start - 60)],
+        "min_over_time(timestamp(pgwatch_unused_indexes_idx_scan": [
+            {"metric": _idx("idx_a"), "value": [NOW, str(start + 60)]},
+            {"metric": _idx("idx_b", "orders"), "value": [NOW, str(FIRST)]},
+        ],
+    })
+    db = _db(_gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1"))
+    assert [i["index_name"] for i in db["unused_indexes"]] == ["idx_b"]
+    responses["pgwatch_unused_indexes_stats_reset"] = [_reset(start - 7200 - 120)]
+    assert _db(_gen(monkeypatch, responses).generate_h002_unused_indexes_report("local", "node-1"))["total_count"] == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("row", [
+    _reset(0), _reset(-1), _reset("NaN"), _reset("Inf"),
+    {"metric": _idx("idx_a"), "value": [NOW, None]},
+    _reset(NOW - 60, "$other$", "$other$", "$other$"),
+    _reset(NOW - 60, schema=""),
+])
+def test_h002_reset_parser_rejects_non_index_epochs(monkeypatch: pytest.MonkeyPatch, row: Dict[str, Any]) -> None:
+    gen = _gen(monkeypatch, _responses(**{"pgwatch_unused_indexes_stats_reset": [row]}))
+    assert gen._h002_index_resets('datname="app"') == {}

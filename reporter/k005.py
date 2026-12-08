@@ -2,8 +2,9 @@
 
 Beside the statements that write the most WAL (with K003's window facts and their full-page
 images and records), the K005 file carries, over the same hourly window: the server's WAL (the
-rise of the WAL position: total, per hour, busiest five minutes), each database's size at the
-start and the end, checkpoints timed and requested, the archiver (segments archived, failures,
+rise of the WAL position: total, per hour, busiest five minutes, and per second every 10 minutes:
+the chart CheckupLoop's K005-S2 draws), each database's size at the start and the end,
+checkpoints timed and requested, the archiver (segments archived, failures,
 the longest time since the last archived segment), the largest `pg_wal` directory, the tables
 with the most updates and their HOT share, and the samples waiting on WAL writes; from the node,
 the WAL and checkpoint settings with their context, the replication slots and the indexes of the
@@ -89,9 +90,11 @@ def segment_bytes(series: Sequence[Dict[str, Any]]) -> Optional[int]:
     return None
 
 
-def window_counter(series: Sequence[Dict[str, Any]], timeline: Sequence[int]) -> Optional[Dict[str, Any]]:
-    """counter_hours over merged series (one counter under several label sets)."""
-    return counter_hours([{"values": merged_points(series)}], timeline)
+def window_counter(series: Sequence[Dict[str, Any]], timeline: Sequence[int],
+                   per_10m: bool = False) -> Optional[Dict[str, Any]]:
+    """counter_hours over merged series (one counter under several label sets); with ``per_10m`` also its
+    ``rate_10m`` (the rise per second every 10 minutes, reporter/k004.counter_hours)."""
+    return counter_hours([{"values": merged_points(series)}], timeline, per_10m=per_10m)
 
 
 #: The span the most WAL written in it is reported for (K005-R2: WAL between two 15-minute checkpoints).
@@ -119,16 +122,19 @@ def peak_span(series: Sequence[Dict[str, Any]], span_s: int = PEAK_SPAN_S) -> Op
 
 def wait_share(samples: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """WAL-write wait samples against all session samples, from an hourly `sum by (wait_event)
-    (sum_over_time(pgwatch_wait_events_total[1h]))` range reply. None with no samples at all."""
-    wal, total, events = 0.0, 0.0, {}
+    (sum_over_time(pgwatch_wait_events_total[1h]))` range reply. None with no samples at all. Samples that are all 0
+    (the sampler's own row, counted as 0 at every scrape, #565) mean no session was active: 0 of 0, not unknown."""
+    wal, total, events, sampled = 0.0, 0.0, {}, False
     for item in samples or []:
         event = str((item.get("metric") or {}).get("wait_event") or "")
-        value = sum(v for v in (_num(x[1]) for x in item.get("values") or []) if v is not None)
+        values = [v for v in (_num(x[1]) for x in item.get("values") or []) if v is not None]
+        sampled = sampled or bool(values)
+        value = sum(values)
         total += value
         if event in WAL_WAIT_EVENTS:
             wal += value
             events[event] = events.get(event, 0.0) + value
-    if total <= 0:
+    if not sampled:
         return None
     return {"wal_samples": wal, "all_samples": total, "wal_events": events}
 

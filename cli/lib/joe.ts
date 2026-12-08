@@ -407,6 +407,7 @@ export interface ListProjectsParams {
   apiBaseUrl: string;
   orgId?: number;
   debug?: boolean;
+  orgScope?: OrgScope;
 }
 
 interface RawProjectRow {
@@ -455,6 +456,7 @@ export async function listProjects(params: ListProjectsParams): Promise<ProjectL
   const rows = await callRpc<RawProjectRow[]>({
     apiKey,
     apiBaseUrl,
+    orgScope: params.orgScope,
     fn: "projects_list",
     body,
     operation: "Failed to list projects",

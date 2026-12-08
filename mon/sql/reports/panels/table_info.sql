@@ -5,8 +5,16 @@
 -- `schemaname` or `schema` and the table label `relname` or `table_name`, depending on the
 -- metric. Differences from Flask: the schema filter applies to both schema labels (Flask
 -- matched `schemaname` only, so the table_size_detailed and table_stats columns were empty
--- whenever a schema was selected), and index relations (relkind i) of
--- pg_class_total_relation_size_bytes are not listed as tables.
+-- whenever a schema was selected), index and view relations (relkind i, v) of
+-- pg_class_total_relation_size_bytes are not listed as tables, table_stats' quote_ident() names
+-- are unquoted (a mixed-case table had its tuple counters on a row of their own), and a
+-- relation with neither a size nor tuple counters is not listed, nor pg_toast and
+-- information_schema (#566): pg_stat_all_tables, pg_statio_all_tables and table_stats also
+-- cover those schemas, which no size metric reports (a TOAST relation is in its
+-- table's TOAST Size), and the tables past the other metrics' top 100 (their sizes are in the
+-- `$other$` row); those rows had only counters, every size cell blank. A
+-- partitioned table, which no size metric reports, keeps its row (table_stats sums its
+-- partitions' counters there).
 -- Params: cluster, node, db_re, schema_re, end_ms.
 WITH v AS (
   SELECT 'total_size' AS m, labels, value
@@ -79,11 +87,20 @@ WITH v AS (
          [['cluster','=',getvariable('cluster')],['node_name','=',getvariable('node')],['datname','=~',getvariable('db_re')]],
          getvariable('end_ms'), getvariable('end_ms'), 60000, 86400000)
 ), k AS (
-  SELECT m, value, coalesce(labels['datname'], '') AS database,
-         coalesce(labels['schemaname'], labels['schema'], '') AS schema,
-         coalesce(labels['relname'], labels['table_name'], labels['tblname'], '') AS table_name
-  FROM v
-  WHERE coalesce(labels['relkind'], '') <> 'i'
+  -- table_stats (the n_tup_* columns) labels its rows with quote_ident() names, the other
+  -- metrics with the names themselves: unquote them so "Order" joins Order's other columns
+  SELECT m, value, database,
+         CASE WHEN m LIKE 'n_tup_%' AND length(s) > 1 AND starts_with(s, '"') AND ends_with(s, '"')
+              THEN replace(substr(s, 2, length(s) - 2), '""', '"') ELSE s END AS schema,
+         CASE WHEN m LIKE 'n_tup_%' AND length(t) > 1 AND starts_with(t, '"') AND ends_with(t, '"')
+              THEN replace(substr(t, 2, length(t) - 2), '""', '"') ELSE t END AS table_name
+  FROM (
+    SELECT m, value, coalesce(labels['datname'], '') AS database,
+           coalesce(labels['schemaname'], labels['schema'], '') AS s,
+           coalesce(labels['relname'], labels['table_name'], labels['tblname'], '') AS t
+    FROM v
+    WHERE coalesce(labels['relkind'], '') NOT IN ('i', 'v')
+  )
 )
 SELECT schema, table_name,
        max(value) FILTER (WHERE m = 'total_size') AS total_size,
@@ -102,5 +119,10 @@ SELECT schema, table_name,
        max(value) FILTER (WHERE m = 'idx_blks_hit') AS idx_blks_hit
 FROM k
 WHERE regexp_full_match(schema, getvariable('schema_re'))
+  -- no size metric reports these (table_size_detailed leaves them out); table_stats ranks
+  -- their relations by size, so without this they had rows of counters only
+  AND schema NOT IN ('pg_toast', 'information_schema')
 GROUP BY database, schema, table_name
+HAVING count(*) FILTER (WHERE m NOT IN ('seq_scan', 'idx_scan', 'heap_blks_read', 'heap_blks_hit',
+                                         'idx_blks_read', 'idx_blks_hit')) > 0
 ORDER BY total_size DESC NULLS LAST, database, schema, table_name

@@ -25,16 +25,18 @@ x-pgai-mon-owner: &pgai_mon_owner "${PGAI_MON_USER:-${INSTANCE_JOBS_USER:-10001:
 
 services:
   # Copies Grafana provisioning, dashboards and demo-DB scripts from the image
-  # into the postgres_ai_configs volume, and hands pgai_mon_data to the user
-  # pgai-mon runs as. Idempotent; exits when done.
+  # into the postgres_ai_configs volume, and hands pgai_mon_data and
+  # pgai_mon_cache to the user pgai-mon runs as. Idempotent; exits when done.
   config-init:
     image: ${PGAI_REGISTRY:-postgresai}/postgres-ai-configs:${PGAI_TAG:?PGAI_TAG is required}
     volumes:
       - postgres_ai_configs:/target
       - pgai_mon_data:/pgai_mon_data
+      - pgai_mon_cache:/pgai_mon_cache
     environment:
       - TARGET_DIR=/target
       - PGAI_MON_DATA_DIR=/pgai_mon_data
+      - PGAI_MON_CACHE_DIR=/pgai_mon_cache
       - PGAI_MON_OWNER=${PGAI_MON_USER:-${INSTANCE_JOBS_USER:-10001:10001}}
 
   # Target Database - The PostgreSQL database being monitored (demo only).
@@ -145,7 +147,18 @@ services:
       # the datasource. Unset: they send the full token.
       PGAI_MON_READ_TOKEN: ${PGAI_MON_READ_TOKEN:-}
       # Empty: the local store in pgai_mon_data. s3://bucket/prefix: the bucket.
-      PGAI_MON_STORE: ${PGAI_MON_STORE:-}
+      # PGAI_MON_MANAGED_STORE is the store the platform gave a box it deployed
+      # (with the PGAI_MON_STORE_AWS_* key below); PGAI_MON_STORE, when set, wins.
+      # Its own name: a stack older than this file ignores it and stays local.
+      # A box switched from its local store moves that store into the bucket at
+      # its first start on an empty prefix (history kept).
+      PGAI_MON_STORE: ${PGAI_MON_STORE:-${PGAI_MON_MANAGED_STORE:-}}
+      # The store's own S3 credentials and region. When any is set, the store
+      # uses these only, and RDS host stats keep the AWS_* ones below: a managed
+      # box's key may only touch its own prefix.
+      PGAI_MON_STORE_AWS_ACCESS_KEY_ID: ${PGAI_MON_STORE_AWS_ACCESS_KEY_ID:-}
+      PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY: ${PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY:-}
+      PGAI_MON_STORE_AWS_REGION: ${PGAI_MON_STORE_AWS_REGION:-}
       # Days of metrics and of query texts kept (empty: 14 and 30; 0: forever).
       PGAI_MON_RETENTION_DAYS: ${PGAI_MON_RETENTION_DAYS:-}
       PGAI_MON_TEXTS_RETENTION_DAYS: ${PGAI_MON_TEXTS_RETENTION_DAYS:-}
@@ -167,9 +180,21 @@ services:
       RDS_POLL_INTERVAL_SECONDS: ${RDS_POLL_INTERVAL_SECONDS:-60}
       PGAI_CLUSTER: ${PGAI_CLUSTER:-}
       PGAI_NODE_NAME: ${PGAI_NODE_NAME:-}
+      # Bearer secret for fetching ephemeral Supabase DB tokens from instance-jobs
+      # (never passed to Grafana).
+      PGAI_SUPABASE_DB_TOKEN_SECRET: ${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       HOME: /var/lib/pgai-mon
     volumes:
       - pgai_mon_data:/var/lib/pgai-mon
+      # S3 store: the cache of chunks read from the bucket (http.s3.cache_dir in
+      # the image config), kept across container recreation. Unused with a local store.
+      # nocopy: an empty volume would otherwise get the image directory's owner
+      # (10001) at every recreate, undoing config-init's chown.
+      - type: volume
+        source: pgai_mon_cache
+        target: /var/cache/pgai-mon
+        volume:
+          nocopy: true
       - ./instances.yml:/etc/pgai-mon/instances.yml:ro
       # Supabase / ClickHouse scrape files written by `mon targets add`.
       # The path the scrape files name their password files under (the CLI writes
@@ -280,6 +305,9 @@ services:
       # production; the reporter sends it only when both are set).
       - CF_ACCESS_CLIENT_ID=${CF_ACCESS_CLIENT_ID:-}
       - CF_ACCESS_CLIENT_SECRET=${CF_ACCESS_CLIENT_SECRET:-}
+      # Bearer secret for fetching ephemeral Supabase DB tokens from instance-jobs
+      # (never passed to Grafana).
+      - PGAI_SUPABASE_DB_TOKEN_SECRET=${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       # Optional overrides:
       # The first report's window ends at its run time; later reports use the
       # hour-aligned window (USE_CURRENT_TIME=true: every report ends now).
@@ -374,6 +402,10 @@ services:
       - ./.pgwatch-config:/app/.pgwatch-config:ro
     environment:
       - PGAI_SUPABASE_HOST_METRICS=${PGAI_SUPABASE_HOST_METRICS:-false}
+      - PGAI_SUPABASE_DB_TOKEN=${PGAI_SUPABASE_DB_TOKEN:-false}
+      # Shared bearer secret required by GET /supabase/db-token (passed only to
+      # instance-jobs, pgai-mon and postgres-reports; never Grafana).
+      - PGAI_SUPABASE_DB_TOKEN_SECRET=${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       # Internal compose listener only; never publish this port.
       - PGAI_SUPABASE_METRICS_LISTEN=:9188
       - PGAI_MON_URL=http://pgai-mon:8765
@@ -400,8 +432,10 @@ volumes:
   postgres_ai_configs:
   target_db_data:
   target_standby_data:
-  # The store (local mode) or the write-ahead log and cache (S3 mode).
+  # The store (local mode) or the write-ahead log and the files not uploaded yet (S3 mode).
   pgai_mon_data:
+  # S3 mode: chunks read from the bucket (at most 2 GB, LRU) and DuckDB's local copies.
+  pgai_mon_cache:
   grafana_data:
 
 networks:

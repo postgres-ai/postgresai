@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import { registerSkillsCommand } from "../lib/skills";
+import { ensureInitAuth } from "../lib/init-auth";
 
 import { Command, Option } from "commander";
 import pkg from "../package.json";
@@ -15,7 +17,7 @@ import { Client } from "pg";
 import { startMcpServer } from "../lib/mcp-server";
 import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PER_REQUEST, fetchIssueComments, createIssueComment, fetchIssue, recordIssueView, cliViewVia, createIssue, updateIssue, describeNotifyOutcome, checkNotifyPossible, updateIssueComment, fetchActionItem, fetchActionItems, createActionItem, updateActionItem, presentIssue, type ConfigChange } from "../lib/issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, renderMarkdownForTerminal, parseFlexibleDate, formatReportsForTerminal, type ReportKind } from "../lib/reports";
-import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
+import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, planArg, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
 import {
   executeJoeCommand,
   listProjects,
@@ -27,6 +29,7 @@ import {
   type JoeCommand,
   type ExecuteJoeOutcome,
 } from "../lib/joe";
+import { registerMcpInstall } from "../lib/mcp-install";
 import {
   resolveDblabInstanceId,
   createClone,
@@ -48,6 +51,8 @@ import { registerBillingCommands } from "../lib/billing";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
 import { DEPLOY_EXIT, databaseUrlArg, jsonOutput as deployJsonOutput, monitoringStatus, pickInstance, sharedDeployOptions, vcpusArg, waitMinutes } from "../lib/deploy-surface";
 import {
+  queryFailureMessage,
+  queryTimeoutSeconds,
   enqueueQuery,
   awaitQueryResult,
   isTerminal,
@@ -68,10 +73,17 @@ import {
   simulateUpgrade,
   type CloudPlatform,
 } from "../lib/cliffs";
+import {
+  fetchMonitoringDashboard,
+  formatDashboardMarkdown,
+  isValidDashboardVarName,
+  orgLabelFromScope,
+  parseDashboardUrl,
+} from "../lib/mon-dashboard";
 import { registerAasCollection, parseVcpus, aasSuccessMessage, aasArmingPath } from "../lib/aas-onboard";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "../lib/storage";
 import { addHostMetrics, removeHostMetrics } from "../lib/clickhouse";
-import { cleanOrphanVolumes, composeDefinesService, composeProjectName, DEFAULT_GRAFANA_PORT, DEFAULT_PGAI_MON_PORT, failedServices, grafanaBindNotice, hostPort, OLD_STACK_KEYSTONE, OLD_STACK_PROFILES, oldStackVolumeNames, parseComposePs, parseProjectPs, PGAI_MON_SERVICE, projectPsArgs, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
+import { cleanOrphanVolumes, composeDefinesService, composeProjectName, DEFAULT_GRAFANA_PORT, effectiveStore, DEFAULT_PGAI_MON_PORT, failedServices, grafanaBindNotice, hostPort, OLD_STACK_KEYSTONE, OLD_STACK_PROFILES, oldStackVolumeNames, parseComposePs, parseProjectPs, PGAI_MON_SERVICE, projectPsArgs, restartLoops, stackProblems, stackSwitchNotice, storeNotice } from "../lib/stack";
 import { PGAI_MON_URL, isNameResolutionError, judgeTargetTestFailure, probePgaiMon } from "../lib/pgai-mon-health";
 import { hostMetricsDir, rdsInstance, renderSupabaseScrapeConfig, writeScrapeFile } from "../lib/host-metrics";
 import { detectProvider, applyInitPlan, applyUninitPlan, buildInitPlan, buildUninitPlan, checkCurrentUserPermissions, connectWithSslFallback, DEFAULT_MONITORING_USER, formatPermissionCheckMessages, KNOWN_PROVIDERS, maskConnectionString, renderInitPlanSql, describeInitScope, type InitPlan, resolveAdminConnection, resolvePrepareDbPassword, monitoringRoleExists, resolveProvider, validateProvider, verifyInitSetup, legacyHelperWarnings } from "../lib/init";
@@ -82,7 +94,6 @@ import { ORG_ENV, ORG_ID_ENV, OrgScopeError, configOrgIdForBody, getActiveOrgSco
 import { maskSecret } from "../lib/util";
 import { raiseConnectAttemptTimeout } from "../lib/connect-timeout";
 import { prepareDbPrivilegeAdvice, terminalDiagnosticLine } from "../lib/prepare-error";
-import { FEEDBACK_SUPPRESS_ENV, FEEDBACK_URL, feedbackJson, feedbackMessage, maybeEmitFeedbackTip } from "../lib/feedback";
 import { createInterface } from "readline";
 import { Writable } from "stream";
 import * as childProcess from "child_process";
@@ -98,6 +109,9 @@ import {
   buildInstance,
   splitChannelBinding,
   collectorConnection,
+  newTargetUrl,
+  testConnectionUrl,
+  withVerifyFull,
   extractSslmode,
   addInstanceToFile,
   removeInstanceFromFile,
@@ -176,11 +190,17 @@ const PGAI_MON_TOKEN_KEY = "PGAI_MON_TOKEN";
  * cannot push samples through the datasource.
  */
 const PGAI_MON_READ_TOKEN_KEY = "PGAI_MON_READ_TOKEN";
+/**
+ * Shared bearer secret for GET /supabase/db-token on instance-jobs. Compose passes
+ * it only to instance-jobs, pgai-mon and postgres-reports (never Grafana).
+ */
+const PGAI_SUPABASE_DB_TOKEN_SECRET_KEY = "PGAI_SUPABASE_DB_TOKEN_SECRET";
 
 const REQUIRED_ENV_KEYS: EnvKeyDefault[] = [
   { key: "REPLICATOR_PASSWORD", defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.13" },
   { key: PGAI_MON_TOKEN_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.18" },
   { key: PGAI_MON_READ_TOKEN_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.18" },
+  { key: PGAI_SUPABASE_DB_TOKEN_SECRET_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.19" },
 ];
 
 /**
@@ -237,7 +257,11 @@ function ensureRequiredEnvVars(projectDir: string): string[] {
     // assignment of a duplicated key, so filling only the first would leave the
     // effective value empty while we reported the key as fixed. The replacement
     // is a function so a `$&` in a future default cannot be re-substituted.
-    if (spec.key === PGAI_MON_TOKEN_KEY || spec.key === PGAI_MON_READ_TOKEN_KEY) {
+    if (
+      spec.key === PGAI_MON_TOKEN_KEY ||
+      spec.key === PGAI_MON_READ_TOKEN_KEY ||
+      spec.key === PGAI_SUPABASE_DB_TOKEN_SECRET_KEY
+    ) {
       const blank = new RegExp(
         `^([ \t]*(?:export[ \t]+)?${spec.key}=)[ \t]*(?:""|'')?[ \t]*\r?$`,
         "gm",
@@ -361,6 +385,8 @@ const LOCAL_INSTALL_MANAGED_ENV_KEYS = [
   "REPLICATOR_PASSWORD",
   PGAI_MON_TOKEN_KEY,
   PGAI_MON_READ_TOKEN_KEY,
+  "PGAI_SUPABASE_DB_TOKEN",
+  PGAI_SUPABASE_DB_TOKEN_SECRET_KEY,
   // Owned here so the managed block writes it once, rather than preserving a
   // stale copy alongside the new one. postgresai#366.
   "PGAI_INSTANCE_ID",
@@ -571,6 +597,10 @@ function buildLocalInstallEnv(
   envLines.push(`${PGAI_MON_TOKEN_KEY}=${monToken ? stripMatchingQuotes(monToken) : crypto.randomBytes(32).toString("hex")}`);
   const monReadToken = readRaw(PGAI_MON_READ_TOKEN_KEY);
   envLines.push(`${PGAI_MON_READ_TOKEN_KEY}=${monReadToken ? stripMatchingQuotes(monReadToken) : crypto.randomBytes(32).toString("hex")}`);
+  const dbToken = readRaw("PGAI_SUPABASE_DB_TOKEN");
+  if (dbToken !== null) envLines.push(`PGAI_SUPABASE_DB_TOKEN=${dbToken}`);
+  const dbTokenSecret = readRaw(PGAI_SUPABASE_DB_TOKEN_SECRET_KEY);
+  envLines.push(`${PGAI_SUPABASE_DB_TOKEN_SECRET_KEY}=${dbTokenSecret ?? crypto.randomBytes(32).toString("hex")}`);
   // The monitoring instance id. It reaches this process as --instance-id or
   // PGAI_INSTANCE_ID and was written nowhere on the box, so a service started
   // by compose could not see it: the systemd unit the AWS install writes is a
@@ -1506,26 +1536,6 @@ function jsonConnectArgv(): boolean {
   return jsonConnect(run.command, run.json);
 }
 
-// Subtle, discoverable feedback line at the bottom of the top-level `--help`
-// only (addHelpText on the program does not propagate to subcommand help).
-program.addHelpText("after", () => `\n💡 Ideas / feedback: ${FEEDBACK_URL}\n`);
-
-// Occasionally surface the feedback link after a successful interactive command
-// (first run, then at most ~weekly). maybeEmitFeedbackTip enforces that it never
-// appears with --json, on a non-TTY, or when suppressed, so agents/CI/scripts
-// never see it. Skipped for `feedback`/`help` themselves and for failed runs.
-program.hook("postAction", (_thisCommand, actionCommand) => {
-  const name = actionCommand.name();
-  if (name === "feedback" || name === "help") return;
-  if (process.exitCode && process.exitCode !== 0) return;
-  const opts = actionCommand.opts<{ json?: boolean }>();
-  maybeEmitFeedbackTip({
-    isTTY: !!process.stdout.isTTY,
-    json: !!opts.json,
-    suppress: process.env[FEEDBACK_SUPPRESS_ENV],
-  });
-});
-
 /**
  * Add the org selector to an org-scoped command (postgresai #327). Applied per
  * registration, not as a root option: `auth`, `mcp`, `prepare-db` and the local
@@ -1575,12 +1585,28 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
         actionCommand.parent?.opts().fixture ||
         actionCommand.opts().listFixtures,
     );
-  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs) {
+  // Local SQL goes directly to pgai-mon, using the project token rather than the platform API.
+  const localSql = actionCommand.parent?.name() === "mon" && actionCommand.name() === "sql" && actionCommand.opts().local === true;
+  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs || localSql) {
     setActiveOrgScope(undefined);
     return;
   }
 
-  const opts = actionCommand.opts<OrgOptions>();
+  const opts = { ...actionCommand.opts<OrgOptions>() };
+  // For `pgai mon dashboard "<console-url>"`, infer --org from the URL ONLY when
+  // no explicit flag or env org selector (--org/--org-id/PGAI_ORG/PGAI_ORG_ID) was given.
+  if (
+    actionCommand.parent?.name() === "mon" &&
+    actionCommand.name() === "dashboard" &&
+    opts.org === undefined &&
+    opts.orgId === undefined &&
+    !process.env[ORG_ENV]?.trim() &&
+    !process.env[ORG_ID_ENV]?.trim() &&
+    typeof actionCommand.args[0] === "string"
+  ) {
+    const parsed = parseDashboardUrl(actionCommand.args[0]);
+    if (parsed?.org) opts.org = parsed.org;
+  }
   const { apiKey } = getConfig(program.opts<CliOptions>());
 
   try {
@@ -1594,29 +1620,8 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
   }
 });
 
-program
-  .command("feedback")
-  .description("share ideas or feedback about the CLI")
-  .option("--open", "open the feedback page in your browser", false)
-  .option("--json", "output the feedback URL as JSON (machine-readable)", false)
-  .action(async (opts: { open?: boolean; json?: boolean }) => {
-    if (opts.json) {
-      console.log(feedbackJson());
-      return;
-    }
-    console.log(feedbackMessage());
-    if (opts.open) {
-      const openCommand =
-        process.platform === "darwin" ? "open" :
-        process.platform === "win32" ? "start" :
-        "xdg-open";
-      try {
-        spawn(openCommand, [FEEDBACK_URL], { detached: true, stdio: "ignore" }).unref();
-      } catch {
-        // Best-effort: the URL is already printed above.
-      }
-    }
-  });
+// Intentionally not registered in ORG_SCOPED_COMMANDS: skills are entirely local.
+registerSkillsCommand(program);
 
 program
   .command("set-default-project <project>")
@@ -3672,16 +3677,6 @@ interface SqlOptions extends OrgOptions {
   json?: boolean;
 }
 
-/**
- * How long to wait when the platform does not tell us the instance's pacing.
- *
- * `instance_job_poll_idle_ms` defaults to 600000, so the first answer can be
- * ten minutes away; a shorter default timed out on a perfectly healthy box.
- * Used only as the fallback now -- when the platform sends an estimate, the
- * wait is sized from that instead.
- */
-const DEFAULT_SQL_TIMEOUT_S = 11 * 60;
-
 /** "90s", "4m", "1h10m" — for telling a human how long they are waiting. */
 function formatSeconds(total: number): string {
   const s = Math.max(0, Math.round(total));
@@ -4176,7 +4171,7 @@ async function switchFromOldStack(
   if (ok) console.log(wayBackNotice(projectDir, oldCompose, oldTag));
   const bindNotice = switchedGrafanaBindNotice(projectDir);
   if (bindNotice) console.log(bindNotice);
-  const store = storeNotice(process.env.PGAI_MON_STORE ?? readEnvValue(projectDir, "PGAI_MON_STORE"));
+  const store = storeNotice(effectiveStore(process.env, (k) => readEnvValue(projectDir, k)));
   if (store) console.log(store);
   return ok;
 }
@@ -4925,7 +4920,7 @@ function signedIn(opts: { yes?: boolean; json?: boolean }): boolean {
 type ConnectOpts = {
   provider?: string; clickhouseKey?: string; selfHosted?: boolean; resetPassword?: boolean; wait?: string | boolean; coupon?: string;
   monitoringUser?: string; yes?: boolean; json?: boolean; debug?: boolean; dbUrl?: string; name?: string; cloud?: string; location?: string; vcpus?: string;
-  supabaseProject?: string; ipFirst?: boolean; ipAllowed?: boolean;
+  plan?: string; supabaseProject?: string; ipFirst?: boolean; ipAllowed?: boolean;
   privatelink?: boolean; vpceService?: string; hostStats?: boolean; hostStatsRole?: string; awsProfile?: string; aws?: boolean; terraform?: boolean;
 };
 
@@ -4945,8 +4940,10 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   const explicit = providerArg(opts.provider);
   // --provider supabase (or --supabase-project) without a URL: the project is picked from the org's list (postgresai#438).
   const projectMode = !urlArg?.trim() && !opts.dbUrl?.trim() && (explicit === "supabase" || (!explicit && !!opts.supabaseProject?.trim()));
+  // --ip-first without a URL: fetch and print the shared monitoring machine allowlist without connecting to a DB.
+  const ipFirstNoUrl = !!opts.ipFirst && !opts.selfHosted && !urlArg?.trim() && !opts.dbUrl?.trim() && !projectMode;
   let url = "";
-  if (!projectMode) {
+  if (!projectMode && !ipFirstNoUrl) {
     try {
       url = databaseUrlArg(urlArg, opts.dbUrl, "pgai mon deploy");
     } catch (err) {
@@ -4956,12 +4953,18 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   // With JSON output, stderr is the event stream: every line of it is a JSON event
   // (console.error and console.warn too, since the preAction hook).
   const json = jsonOutput(opts.json);
-  const name = projectMode ? "" : (() => { try { return databaseName(url); } catch { return ""; } })();
-  if (!projectMode && (!name || !/^postgres(ql)?:\/\//.test(url))) {
+  const name = projectMode || ipFirstNoUrl ? "" : (() => { try { return databaseName(url); } catch { return ""; } })();
+  if (!projectMode && !ipFirstNoUrl && (!name || !/^postgres(ql)?:\/\//.test(url))) {
     return optionError({ status: "failed", provider: "self-managed", name, next: "Pass a URL: pgai mon deploy postgresql://user:password@host:5432/dbname" }, opts.json);
   }
   // Else the host's provider.
-  const provider = projectMode ? "supabase" : PROVIDERS.find((p) => p === explicit) ?? detectCloudProvider(url);
+  const provider = projectMode ? "supabase" : ipFirstNoUrl ? (PROVIDERS.find((p) => p === explicit) ?? "self-managed") : PROVIDERS.find((p) => p === explicit) ?? detectCloudProvider(url);
+  let plan: "startup" | "growth" | "scale" | undefined;
+  try {
+    plan = planArg(opts.plan);
+  } catch (err) {
+    return optionError({ status: "failed", provider, name, next: errorText(err) }, opts.json);
+  }
   let minutes: number;
   try {
     minutes = waitMinutes(opts.wait, 20);
@@ -4989,8 +4992,8 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
     // An RDS over PrivateLink (postgresai#454), said before the price: its steps start with the customer's stack.
     let privateLink = false;
     const steps = stepProgress({
-      json, tty, makeView: () => new StepView(`Deploying monitoring for ${shownName || "the Supabase project"}`,
-        privateLink ? PRIVATELINK_STEPS : monitoringSteps(provider), true),
+      json, tty, makeView: (shared) => new StepView(`Deploying monitoring for ${shownName || "the Supabase project"}`,
+        privateLink ? PRIVATELINK_STEPS : monitoringSteps(provider, shared), true),
       writeLine: (line) => console.error(line), writeEvent, onId: (id) => { createdId = id; },
     });
     shownView = () => steps.view() as StepView | undefined;
@@ -5029,7 +5032,7 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
       // RDS over PrivateLink (postgresai#454): the printed SQL ran, with this password and nonce.
       // Only for an RDS: a value left in the shell from one resume never stops another database's deploy.
       const resumed = provider === "rds" && process.env.PGAI_MON_NONCE ? { nonce: process.env.PGAI_MON_NONCE, monitoringPassword: process.env.PGAI_MON_PASSWORD } : {};
-      result = await connect(url, { ...opts, ...resumed, vcpus, waitMs: minutes * 60_000 }, {
+      result = await connect(url, { ...opts, ...resumed, plan, vcpus, waitMs: minutes * 60_000 }, {
         ...api,
         selfHosted: async (monitoringUrl, env) => {
           // A child `mon local-install`: the URL, API key and ClickHouse key ride in its
@@ -5464,7 +5467,8 @@ const mon = program.command("mon").description("monitoring services management")
 sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (default: host[:port]/database)",
   "the box's region on its cloud (default: the database's region when that cloud has it; see below)",
   "where the monitoring box runs: aws or hetzner (default: the database's cloud, else aws)")
-  .description("deploy PostgresAI Cloud monitoring for a database: prepare it, provision the monitoring box, print its Database health and dashboard")
+  .description("deploy PostgresAI Cloud monitoring for a database: prepare it, start monitoring (shared machine for Starter/14-day free trial, or a dedicated Scale box), print Database health and dashboards")
+  .option("--plan <plan>", "monitoring plan: starter ($16/mo), growth ($128/mo, shared machine), or scale ($512/mo, dedicated box) — all include a 14-day free trial with no card required; not yet supported for AWS PrivateLink")
   .option("--provider <provider>", "generic (direct PostgreSQL URL; alias: self-managed) | clickhouse | rds | supabase (default: detected from the host)")
   .option("--clickhouse-key <id:secret>", "ClickHouse Cloud API key (Basic Service API Reader) for CPU, memory and disk; or CLICKHOUSE_KEY_ID + CLICKHOUSE_KEY_SECRET")
   .option("--self-hosted", "run the monitoring stack on this machine (mon local-install) instead of PostgresAI Cloud")
@@ -5473,7 +5477,7 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   .option("--coupon <code>", "promotion code for the organization's monitoring subscription (applies when it is first created)")
   .option("--vcpus <n>", "vCPUs of the database server; without it there is no AAS (database load) data (asked at a terminal; Supabase: from the project's compute size)")
   .option("--supabase-project <name|project-id>", "the Supabase project to monitor (its exact name, or its project ID), instead of a URL; implies --provider supabase")
-  .option("--ip-first", "reserve the monitoring box's IP and stop before the box: the IP is kept for a week, so you can allow it on the database and continue the deploy afterwards with --ip-allowed (PostgresAI Cloud only)")
+  .option("--ip-first", "reserve the monitoring box's IP and stop before the box: the IP is kept for a week, so you can allow it on the database and continue the deploy afterwards with --ip-allowed (PostgresAI Cloud only); on the shared monitoring machine, prints the fixed IPv4/IPv6 allowlist without requiring a URL")
   .option("--ip-allowed", "the database now allows the reserved IP: create the box with it")
   .option("--privatelink", "RDS: monitor over AWS PrivateLink (the instance is not publicly accessible; default: decided from AWS or public DNS)")
   .option("--no-privatelink", "RDS: monitor directly (the instance is publicly accessible)")
@@ -5486,12 +5490,22 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   .addHelpText("after", [
     "",
     "Steps (each skipped when already done; safe to re-run): sign in, prepare the database",
-    "(an admin URL creates the postgres_ai_mon role; otherwise the SQL is printed), provision",
-    "the monitoring box, wait, print Database health (health_url) and Grafana, signed in with",
-    "your PostgresAI account (dashboard_url). The box runs its first checkup at first_checkup_eta",
-    "at the earliest (3 minutes after it is ready), once every target has data (at most 30 minutes).",
+    "(an admin URL creates the postgres_ai_mon role; otherwise the SQL is printed), start",
+    "monitoring, wait, print Database health (health_url) and dashboards (console_url on the",
+    "shared machine; Grafana dashboard_url on a dedicated box). The first checkup runs at",
+    "first_checkup_eta at the earliest (3 minutes after it is ready), once every target has",
+    "data (at most 30 minutes).",
     "",
-    "Where the box runs: the platform decides, as the console does, and deploy prints it before the",
+    "Shared monitoring machine (Starter / 14-day free trial): new organizations start with a",
+    "14-day free trial on the Starter plan (no card required) on PostgresAI's shared monitoring",
+    "machine, with native Console dashboards (console_url) and fixed IPv4/IPv6 egress addresses.",
+    "TLS is required on the shared machine (use sslmode=require or verify-full; sslmode=disable,",
+    "allow, and prefer are rejected). Run `pgai mon deploy --ip-first` (with or without a URL)",
+    "to print the shared allowlist (step \"allow_shared\"; exits 0 without a URL, exit 3 with a URL)",
+    "before connecting. Pass --plan scale to deploy a dedicated monitoring box instead (not yet",
+    "supported for AWS PrivateLink).",
+    "",
+    "Where a dedicated box runs (--plan scale or Scale orgs): the platform decides, as the console does, and deploy prints it before the",
     "price (\"Monitoring box: AWS, us-east-2 (same region as your database)\"). Without --cloud and",
     "--location: the database's cloud and region (a Supabase project's region, an RDS, Aurora, EC2,",
     "Neon or Supabase pooler host), else AWS us-east-1. --location is a region of that cloud; a cloud",
@@ -5502,13 +5516,16 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "place, the price and the choices (\"choices\" in the JSON result): re-run with --yes, and with",
     "--cloud/--location to pick another place.",
     "",
-    "Network: the database must be reachable from this machine. The monitoring box connects from its",
-    "own static IP, shown before the box is created when PostgresAI can't reach the database the way",
-    "an IP allowlist refuses (timeout, refused, no pg_hba.conf entry), or with --ip-first: deploy then",
-    "stops at the IP (\"step\":\"allow_ip\" with ip, cidr, host, port, reserved_until; exit 3 when not",
-    "at a terminal). Allow it on the database, then re-run with --ip-allowed (at a terminal: Enter).",
-    "The IP is held 7 days and stays the box's for its life. If the box still can't connect, it waits",
-    "up to 90 minutes, then is removed and the IP kept: allow it and re-run with --ip-allowed.",
+    "Network: the database must be reachable from this machine (except for --ip-first, Supabase, or",
+    "AWS PrivateLink). On the shared machine, allow the fixed IPv4/IPv6 addresses shown by --ip-first",
+    "(step \"allow_shared\") and connect over TLS (sslmode=require or verify-full). For a dedicated",
+    "box, the box connects from its own static IP,",
+    "shown before the box is created when PostgresAI can't reach the database the way an IP allowlist",
+    "refuses (timeout, refused, no pg_hba.conf entry), or with --ip-first: deploy then stops at the",
+    "IP (\"step\":\"allow_ip\" with ip, cidr, host, port, reserved_until; exit 3 when not at a terminal).",
+    "Allow it on the database, then re-run with --ip-allowed (at a terminal: Enter). The IP is held",
+    "7 days and stays the box's for its life. If the box still can't connect, it waits up to",
+    "90 minutes, then is removed and the IP kept: allow it and re-run with --ip-allowed.",
     "",
     "Amazon RDS that is not publicly accessible: over AWS PrivateLink (nothing becomes public, no",
     "port is opened). Run deploy anywhere (where it can't reach the database, it prints the setup SQL",
@@ -5561,21 +5578,25 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "PGAI_MON_NONCE (RDS over PrivateLink: with PGAI_MON_PASSWORD, the printed SQL ran; see above).",
     "",
     "Examples:",
+    "  pgai mon deploy --ip-first",
+    "  pgai mon deploy 'postgresql://postgres:<password>@<host>:5432/postgres?sslmode=require'",
+    "  pgai mon deploy '<url>' --plan scale --cloud hetzner --location nbg1",
     "  pgai mon deploy 'postgresql://postgres:<password>@<host>.pg.clickhouse.cloud:5432/postgres?sslmode=require'",
     "  CLICKHOUSE_KEY_ID=... CLICKHOUSE_KEY_SECRET=... pgai mon deploy '<url>'",
     "  pgai mon deploy --provider supabase",
     "  pgai mon deploy --supabase-project <name|project-id> --yes --json",
     "  pgai mon deploy 'postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres'",
-    "  pgai mon deploy '<url>' --cloud hetzner --location nbg1",
     "  pgai mon deploy '<url>' --self-hosted",
     "  pgai mon deploy 'postgresql://postgres:<password>@<instance>.<id>.<region>.rds.amazonaws.com:5432/app'",
     "  pgai mon deploy '<rds-url>' --yes --json --vpce-service com.amazonaws.vpce.<region>.vpce-svc-<id>",
   ].join("\n"))
   .action((urlArg: string | undefined, opts: ConnectOpts, cmd: Command) => {
-    // The URL is the argument or --db-url (not needed for a Supabase project, postgresai#438):
+    // The URL is the argument or --db-url (not needed for a Supabase project, postgresai#438,
+    // or for --ip-first to print the shared monitoring machine allowlist):
     // without any, Commander's own error for a missing argument.
     const supabase = providerArg(opts.provider) === "supabase" || (!opts.provider && !!opts.supabaseProject?.trim());
-    if (!urlArg?.trim() && !opts.dbUrl?.trim() && !supabase) {
+    const ipFirstNoUrl = !!opts.ipFirst && !opts.selfHosted && !supabase;
+    if (!urlArg?.trim() && !opts.dbUrl?.trim() && !supabase && !ipFirstNoUrl) {
       return cmd.error("error: missing required argument 'database-url' (or --provider supabase to pick a Supabase project)");
     }
     return runConnect(urlArg, opts);
@@ -5591,11 +5612,22 @@ function jsonOutput(json?: boolean): boolean {
 withOrgOptions(program.command("init"))
   .description("first run for a person at a terminal: sign in, ask for the database URL, then pgai mon deploy")
   .option("--json", "JSON output (init is interactive: prints the pgai mon deploy command to use instead)")
-  .action(async (opts: { json?: boolean }) => {
-    if (!interactive(opts.json)) {
+  .action(async (opts: { json?: boolean } & OrgOptions) => {
+    const authState = await ensureInitAuth(interactive(opts.json), {
+      signedIn: () => !!cloudApi().apiKey,
+      login: () => runAuthLogin({ continueAfterLogin: true }),
+    });
+    if (authState === "non-interactive") {
       return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "pgai init is for a person at a terminal; agents and scripts: pgai mon deploy <database-url>" }, opts.json);
     }
-    if (!signedIn({})) return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "Sign in: pgai auth login, then re-run pgai init" });
+    if (authState !== "ready") return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: "Sign in: pgai auth login, then re-run pgai init" });
+    // Login can introduce a global token; enforce org selection again with the new credential.
+    try {
+      setActiveOrgScope(requireOrgScope(opts, cloudApi().apiKey));
+    } catch (err) {
+      if (!(err instanceof OrgScopeError)) throw err;
+      return emitConnect({ status: "action_required", provider: "self-managed", name: "", next: `${err.message}\nRe-run: pgai init --org <alias> (pgai orgs lists them)` });
+    }
     process.exitCode = 130; // Ctrl-C / Ctrl-D at a prompt; runConnect sets the real code
     // The URL carries the admin password: not shown, as the key (deploy prints it masked).
     const url = (await questionHidden("Database URL (postgresql://...; not shown): ")).trim();
@@ -5784,6 +5816,7 @@ mon
   .option("--org <alias>", `organization alias (or ${ORG_ENV}); required to register with a global token`)
   .option("--org-id <id>", `organization id (or ${ORG_ID_ENV}); alternative to --org`)
   .option("--db-url <url>", "PostgreSQL connection URL to monitor (or PGAI_DB_URL)")
+  .option("--password-url <url>", "HTTP(S) URL returning ephemeral DB password (or PGAI_PASSWORD_URL)")
   .option("--tag <tag>", "Docker image tag to use (e.g., 0.14.0, 0.14.0-dev.33)")
   .option("--project <name>", "Docker Compose project name (default: postgres_ai)")
   .option(
@@ -5820,7 +5853,7 @@ mon
     false,
   )
   .option("-y, --yes", "accept all defaults and skip interactive prompts", false)
-  .action(async (opts: { demo: boolean; apiKey?: string; dbUrl?: string; tag?: string; project?: string; instanceId?: string; vcpus?: string; instanceJobs?: boolean; grafana?: boolean; prestart: boolean; continuePrestarted: boolean; yes: boolean; org?: string; orgId?: string }) => {
+  .action(async (opts: { demo: boolean; apiKey?: string; dbUrl?: string; passwordUrl?: string; tag?: string; project?: string; instanceId?: string; vcpus?: string; instanceJobs?: boolean; grafana?: boolean; prestart: boolean; continuePrestarted: boolean; yes: boolean; org?: string; orgId?: string }) => {
     // Get apiKey from global program options (--api-key is defined globally)
     // This is needed because Commander.js routes --api-key to the global option, not the subcommand's option
     const globalOpts = program.opts<CliOptions>();
@@ -6074,30 +6107,37 @@ mon
         // Same path as `mon targets add`, so ClickHouse host metrics are set up too;
         // the stack is started below, so nothing is applied here.
         const connStr = opts.dbUrl;
-        if (!(await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false }))) {
+        const passwordUrl = (opts.passwordUrl ?? process.env.PGAI_PASSWORD_URL ?? "").trim() || undefined;
+        const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false, passwordUrl });
+        if (!saved) {
           console.error("✗ The monitoring target was not saved");
           process.exitCode = 1;
           return;
         }
         console.log();
 
-        // Test connection
-        console.log("Testing connection to the added instance...");
-        {
-          let testClient: InstanceType<typeof Client> | null = null;
-          try {
-            warnIfLaxSslmode(connStr);
-            warnIfTransactionPoolerPort(connStr);
-            testClient = new Client(buildClientConfig(connStr, { connectionTimeoutMillis: 10000 }));
-            await testClient.connect();
-            const result = await testClient.query("select version();");
-            console.log("✓ Connection successful");
-            console.log(`${result.rows[0].version}\n`);
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            console.error(`✗ Connection failed: ${message}\n`);
-          } finally {
-            if (testClient) await testClient.end();
+        if (passwordUrl) {
+          console.log("Skipping pre-start connection test (ephemeral password will be fetched from password_url once instance-jobs starts)\n");
+        } else {
+          // Test connection
+          console.log("Testing connection to the added instance...");
+          {
+            let testClient: InstanceType<typeof Client> | null = null;
+            try {
+              const testUrl = testConnectionUrl(connStr, saved);
+              warnIfLaxSslmode(testUrl);
+              warnIfTransactionPoolerPort(testUrl);
+              testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
+              await testClient.connect();
+              const result = await testClient.query("select version();");
+              console.log("✓ Connection successful");
+              console.log(`${result.rows[0].version}\n`);
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              console.error(`✗ Connection failed: ${message}\n`);
+            } finally {
+              if (testClient) await testClient.end();
+            }
           }
         }
       } else if (opts.yes) {
@@ -6118,7 +6158,8 @@ mon
           const connStr = await question("Enter connection string (or press Enter to skip): ");
 
           if (connStr.trim()) {
-            if (!(await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false }))) {
+            const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false });
+            if (!saved) {
               console.error("✗ The monitoring target was not saved");
               process.exitCode = 1;
               return;
@@ -6130,9 +6171,10 @@ mon
             {
               let testClient: InstanceType<typeof Client> | null = null;
               try {
-                warnIfLaxSslmode(connStr);
-                warnIfTransactionPoolerPort(connStr);
-                testClient = new Client(buildClientConfig(connStr, { connectionTimeoutMillis: 10000 }));
+                const testUrl = testConnectionUrl(connStr, saved);
+                warnIfLaxSslmode(testUrl);
+                warnIfTransactionPoolerPort(testUrl);
+                testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
                 await testClient.connect();
                 const result = await testClient.query("select version();");
                 console.log("✓ Connection successful");
@@ -6407,7 +6449,7 @@ mon
     if (grafanaOn) console.log("  ✅ Grafana dashboards (with secure password)");
     console.log("  ✅ Automated report generation (every 24h)\n");
     if (!grafanaOn) console.log("Grafana is left out (GRAFANA_SCALE=0 in .env); 'postgresai mon local-install --grafana' adds it back.\n");
-    const store = storeNotice(process.env.PGAI_MON_STORE ?? readEnvValue(projectDir, "PGAI_MON_STORE"));
+    const store = storeNotice(effectiveStore(process.env, (k) => readEnvValue(projectDir, k)));
     if (store) console.log(`${store}\n`);
     if (switchedFrom !== null) {
       console.log(`${stackSwitchNotice(await existingOldStackVolumes(projectDir))}\n`);
@@ -7136,7 +7178,7 @@ mon
 const CONN_STR_FORMAT = "Invalid connection string format: use postgresql://user:password@host[:port]/database";
 
 /** `<host>-<db>` for a postgres:// URL with user:password@host[:port]/db, else why it is refused. */
-function defaultTargetName(connStr: string): { name: string } | { error: string } {
+function defaultTargetName(connStr: string, { allowPasswordless = false }: { allowPasswordless?: boolean } = {}): { name: string } | { error: string } {
   if (!/^postgres(ql)?:\/\//.test(connStr)) return { error: CONN_STR_FORMAT };
   // WHATWG drops a tab, a newline and a trailing CR; pgx refuses the URL.
   if (/[\x00-\x1f\x7f]/.test(connStr)) return { error: "Invalid connection string format: remove the control character (such as a CR from a CRLF file), or percent-encode it" };
@@ -7161,7 +7203,7 @@ function defaultTargetName(connStr: string): { name: string } | { error: string 
   // user:password encoded as one unit is all user name to WHATWG and pgx, and
   // decodes to user:password: it would be printed as the user.
   if (/%3a/i.test(url.username)) return { error: "Invalid connection string format: percent-encode the user name and the password one at a time, with a raw ':' between them" };
-  if (!url.password) return { error: "Invalid connection string format: put the password in the URL: postgresql://user:password@host[:port]/database" };
+  if (!allowPasswordless && !url.password) return { error: "Invalid connection string format: put the password in the URL: postgresql://user:password@host[:port]/database" };
   // An IPv6 host has no name form.
   if (url.hostname.includes(":")) return { error: "Invalid connection string format: an IPv6 address is not supported as the host; use a host name" };
   const db = url.pathname.slice(1);
@@ -7284,18 +7326,33 @@ const looksLikeConnStr = (value: string): boolean => /^postgres(ql)?:\/\//i.test
 // other string may be a mistyped connection string, and would print its password.
 const isPlainTargetName = (value: string): boolean => /^[A-Za-z0-9._=-]+$/.test(value) && !/(password|pwd)\s*=/i.test(value);
 
-/** Returns whether the Postgres target is saved in `file` (host metrics may still have failed). */
+/**
+ * Returns the connection string saved in `file`, or false if the Postgres target is not saved (host metrics may still have failed).
+ * `verifyTls` replaces both TLS checks: the full login check for channel_binding=require, and the handshake-only probe of a new URL without TLS parameters.
+ */
 export async function addTarget(
   file: string, projectDir: string, connStr: string | undefined, name: string | undefined,
-  env: NodeJS.ProcessEnv, { apply = true, verifyTls, cluster }: { apply?: boolean; verifyTls?: (url: string) => Promise<void>; cluster?: string } = {},
-): Promise<boolean> {
+  env: NodeJS.ProcessEnv, { apply = true, verifyTls, cluster, passwordUrl }: { apply?: boolean; verifyTls?: (url: string) => Promise<void>; cluster?: string; passwordUrl?: string } = {},
+): Promise<string | false> {
   if (!connStr) {
     console.error("Connection string required: postgresql://user:pass@host:port/db");
     process.exitCode = 1;
     return false;
   }
+  const effectivePasswordUrl = (passwordUrl ?? env.PGAI_PASSWORD_URL ?? "").trim() || undefined;
+  let existingWithPasswordUrl = false;
+  try {
+    const existingList = loadInstances(file);
+    existingWithPasswordUrl = existingList.some(
+      (i) => i.conn_str === connStr && Boolean(i.password_url) && (!name || !name.trim() || i.name === name.trim()),
+    );
+  } catch {
+    // Parse errors are surfaced in the main try block below.
+  }
   const channelBinding = splitChannelBinding(connStr);
-  const defaultName = defaultTargetName(channelBinding.uri);
+  const defaultName = defaultTargetName(channelBinding.uri, {
+    allowPasswordless: Boolean(effectivePasswordUrl) || existingWithPasswordUrl,
+  });
   if ("error" in defaultName) {
     console.error(defaultName.error);
     process.exitCode = 1;
@@ -7328,10 +7385,26 @@ export async function addTarget(
     if (existing && cluster !== undefined && existing.custom_tags?.cluster !== cluster) {
       throw new Error("Target already exists with a different cluster; edit custom_tags.cluster in instances.yml");
     }
-    const instance = existing?.conn_str === connStr ? existing : buildInstance(instanceName, connStr);
+    // A retry with the URL a new target was saved from keeps that target.
+    const verified = withVerifyFull(connStr);
+    if (existing && verified !== undefined && existing.conn_str === verified) {
+      connStr = verified;
+    } else if (!existing) {
+      const target = await newTargetUrl(connStr, verifyTls);
+      connStr = target.url;
+      if (target.warning) console.error(`Warning: ${target.warning}`);
+    }
+    const instance = existing?.conn_str === connStr ? existing : buildInstance(instanceName, connStr, effectivePasswordUrl);
     if (cluster !== undefined) instance.custom_tags = { ...instance.custom_tags, cluster };
     if (existing && existing.conn_str === connStr) {
-      console.log(`Monitoring target '${instanceName}' already exists`);
+      if (effectivePasswordUrl && existing.password_url !== effectivePasswordUrl) {
+        existing.password_url = effectivePasswordUrl;
+        removeInstanceFromFile(file, instanceName);
+        addInstanceToFile(file, existing);
+        console.log(`Monitoring target '${instanceName}' updated`);
+      } else {
+        console.log(`Monitoring target '${instanceName}' already exists`);
+      }
     } else {
       addInstanceToFile(file, instance);
       console.log(`Monitoring target '${instanceName}' added`);
@@ -7347,11 +7420,11 @@ export async function addTarget(
     if (!(await setUpHostMetrics(projectDir, instance, connStr, env))) {
       process.exitCode = 1;
       console.error("The Postgres target was added; host metrics were not. Fix the error above and re-run this command.");
-      return true;
+      return connStr;
     }
 
     if (apply) await applyMonitoringTargetsConfig(projectDir, true);
-    return true;
+    return connStr;
   } catch (err) {
     // Surface InstancesParseError as-is so we don't silently overwrite a
     // corrupted file (which could discard several targets, including the
@@ -7362,6 +7435,22 @@ export async function addTarget(
     return false;
   }
 }
+
+// Shared monitoring machine (#1378): the tenant manager, a host service run by systemd.
+const tenants = mon
+  .command("tenants")
+  .description("shared monitoring machine: run the tenant manager (PostgresAI-operated hosts only)");
+
+tenants
+  .command("run")
+  .description("sync the platform's desired tenant set and run every tenant on this machine (runs until stopped)")
+  .requiredOption("--config <file>", "the shared host's config (YAML)", "/etc/pgai/shared-host.yml")
+  .option("--recover", "first start on a replacement machine: rebuild the journal from the platform and take each active tenant's store over once (only after the old machine is terminated)")
+  .action(async (opts: { config: string; recover?: boolean }) => {
+    const { loadConfig, TenantManager } = await import("../lib/tenants/manager");
+    const m = new TenantManager(loadConfig(opts.config), { recover: !!opts.recover });
+    await m.run();
+  });
 
 // Monitoring targets (databases to monitor)
 const targets = mon.command("targets").description("manage databases to monitor");
@@ -7410,6 +7499,7 @@ targets
   .description("add monitoring target database")
   .option("--cluster <name>", "cluster label for this target (default: default)")
   .option("--name <name>", "explicit target name (supports spaces and Unicode with PGAI_DB_URL)")
+  .option("--password-url <url>", "HTTP(S) URL returning ephemeral DB password (or PGAI_PASSWORD_URL)")
   .addHelpText("after", `
 ClickHouse host metrics (non-interactive):
   export CLICKHOUSE_ORG_ID='<org-id>' CLICKHOUSE_KEY_ID='<key-id>' CLICKHOUSE_KEY_SECRET='<secret>'
@@ -7438,12 +7528,15 @@ Environment:
                  sudo sh -c \\
                    'IFS= read -r PGAI_DB_URL < /path/to/db-url; export PGAI_DB_URL; exec postgres-ai mon targets add my-db'
 `)
-  .action(async (connStr: string | undefined, name: string | undefined, options: { name?: string; cluster?: string }) => {
+  .action(async (connStr: string | undefined, name: string | undefined, options: { name?: string; cluster?: string; passwordUrl?: string }) => {
     const { instancesFile: file, projectDir } = await resolveOrInitPaths();
     // Automation passes the URL here, not in argv, where `ps` and the sudo
     // log would show the password. A connection string in argv still wins.
     const envUrl = process.env.PGAI_DB_URL || undefined;
     delete process.env.PGAI_DB_URL; // not for docker and compose
+    const envPasswordUrl = process.env.PGAI_PASSWORD_URL?.trim() || undefined;
+    delete process.env.PGAI_PASSWORD_URL;
+    const passwordUrl = options.passwordUrl?.trim() || envPasswordUrl;
     if (options.name !== undefined) {
       if (name !== undefined || (connStr !== undefined && !looksLikeConnStr(connStr))) {
         console.error("--name cannot be combined with a positional target name");
@@ -7465,7 +7558,7 @@ Environment:
       // PGAI_DB_URL is the admin URL for prepare-db: show whose URL is saved,
       // once it is accepted (a refused one may hold the password in the user).
       let user = "";
-      if (!("error" in defaultTargetName(splitChannelBinding(envUrl).uri))) {
+      if (!("error" in defaultTargetName(splitChannelBinding(envUrl).uri, { allowPasswordless: Boolean(passwordUrl) }))) {
         try {
           user = decodeURIComponent(new URL(envUrl).username);
         } catch {
@@ -7474,7 +7567,7 @@ Environment:
       }
       console.error(`Using PGAI_DB_URL${user ? ` (user ${user})` : ""}`);
     }
-    await addTarget(file, projectDir, connStr, name, process.env, { cluster: options.cluster });
+    await addTarget(file, projectDir, connStr, name, process.env, { cluster: options.cluster, passwordUrl });
   });
 targets
   .command("remove <name>")
@@ -7585,7 +7678,7 @@ targets
 
 const auth = program.command("auth").description("authentication and API key management");
 
-type AuthLoginOptions = { setKey?: string; port?: number; debug?: boolean };
+type AuthLoginOptions = { setKey?: string; port?: number; debug?: boolean; continueAfterLogin?: boolean };
 
 async function runAuthLogin(opts: AuthLoginOptions) {
     // If --set-key is provided, store it directly without OAuth
@@ -7851,6 +7944,7 @@ async function runAuthLogin(opts: AuthLoginOptions) {
             console.log("  pgai issues list --org <alias>       # or --org-id <id>");
             console.log("  PGAI_ORG=<alias> pgai issues list    # for scripts and agents");
             console.log("\nRun 'pgai orgs' to list the organizations this token can reach.");
+            if (opts.continueAfterLogin) return;
             process.exit(0);
           }
 
@@ -7876,6 +7970,7 @@ async function runAuthLogin(opts: AuthLoginOptions) {
             console.log(`Default project: ${existingProject} (preserved)`);
           }
           console.log(`\nYou can now use the CLI without specifying an API key.`);
+          if (opts.continueAfterLogin) return;
           process.exit(0);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -8293,9 +8388,7 @@ Example:
       // does not send it -- falls back to the default, never to zero.
       const timeoutS =
         explicitTimeoutS ??
-        (firstAnswerEstimateS === null
-          ? DEFAULT_SQL_TIMEOUT_S
-          : Math.min(Math.max(Math.ceil(firstAnswerEstimateS * 1.5) + 30, 60), 1800));
+        queryTimeoutSeconds(firstAnswerEstimateS);
 
       // One line, not three: the id makes the answer recoverable if the user
       // interrupts, and the pacing is why the wait is long. Both on stderr so
@@ -8334,8 +8427,7 @@ Example:
       if (res.status !== "done" || res.outcome !== "ok") {
         // Verbatim: the box's own words about what went wrong are the useful
         // part, and paraphrasing them loses the store's error text.
-        console.error(`Query ${res.status}${res.failure_class ? ` (${res.failure_class})` : ""}.`);
-        if (res.error) console.error(res.error);
+        console.error(queryFailureMessage(res));
         process.exitCode = 1;
         return;
       }
@@ -8352,6 +8444,145 @@ Example:
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       if (queuedJobId) console.error(`Job ${queuedJobId} was queued; it was not re-sent.`);
+      process.exitCode = 1;
+    }
+  });
+
+withOrgOptions(mon.command("dashboard"))
+  .description("inspect a Monitoring v4 dashboard or panel (cached time-series + filled DuckDB SQL) from a Console URL or flags")
+  .argument("[url]", "Console dashboard URL (carries org, instance, dashboard uid, from/to, var-*, and optional panel=<id>)")
+  .option("--instance <uuid>", "monitoring instance UUID (overrides URL)")
+  .option("--project <id|alias>", "project id, alias or name (when no URL or --instance is passed)")
+  .option("--uid <uid>", "dashboard UID (default: first dashboard; overrides URL)")
+  .option("--panel <id>", "numeric panel ID to focus on (default: first 12 panels; overrides URL)", (v) => (/^\d+$/.test(v) ? Number(v) : NaN))
+  .option("--from <time>", "start time: ISO UTC, epoch ms/s, or relative like now-6h (default: now-6h; overrides URL)")
+  .option("--to <time>", "end time: ISO UTC, epoch ms/s, or relative like now or now-1h (default: now; overrides URL)")
+  .option("--var <key=value>", "dashboard filter variable (overrides URL var; repeatable for multi-value)", (val: string, prev: string[] = []) => [...prev, val], [] as string[])
+  .option("--no-sql", "omit filled DuckDB SQL from output")
+  .option("--raw", "include all series, rows, and un-downsampled points (default caps: 8 series, 20/15 table rows)")
+  .option("--timeout <duration>", "wait budget for uncached panels (default: 90s; max: 1800s)")
+  .option("--json", "output structured JSON instead of Markdown")
+  .addHelpText("after", `
+Examples:
+  pgai mon dashboard "https://console.postgres.ai/acme/monitoring/instances/<uuid>/dashboards/node-overview?from=now-6h&to=now&panel=14"
+  pgai mon dashboard --org acme --project my-db --uid node-overview --panel 14 --from now-1h --to now
+`)
+  .action(async (urlArg: string | undefined, opts: OrgOptions & {
+    instance?: string;
+    project?: string;
+    uid?: string;
+    panel?: number;
+    from?: string;
+    to?: string;
+    var?: string[];
+    sql?: boolean;
+    raw?: boolean;
+    timeout?: string;
+    json?: boolean;
+  }) => {
+    try {
+      const rootOpts = program.opts<CliOptions>();
+      const cfg = config.readConfig();
+      const { apiKey } = getConfig(rootOpts);
+      if (!apiKey) {
+        console.error("API key is required. Run 'pgai auth' first or set --api-key.");
+        process.exitCode = 1;
+        return;
+      }
+      const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+
+      const parsed = urlArg ? parseDashboardUrl(urlArg) : null;
+      if (urlArg && !parsed) {
+        console.error(`Invalid PostgresAI Console dashboard URL: ${urlArg}`);
+        process.exitCode = 1;
+        return;
+      }
+
+      if (opts.instance && opts.project) {
+        console.error("Pass --instance or --project, not both.");
+        process.exitCode = 1;
+        return;
+      }
+
+      const instanceId =
+        opts.instance ||
+        parsed?.instanceId ||
+        (opts.project
+          ? await resolveMonitoringInstanceId({
+              apiKey,
+              apiBaseUrl,
+              project: opts.project,
+              orgId: configOrgIdForBody(apiKey, cfg.orgId),
+            })
+          : readInstanceIdFromProject());
+      if (!instanceId) {
+        console.error("No monitoring instance. Pass a Console dashboard URL, --instance <uuid>, or --project <id|alias>.");
+        process.exitCode = 1;
+        return;
+      }
+
+      const vars: Record<string, string | string[]> = { ...(parsed?.vars ?? {}) };
+      const flagVars: Record<string, string[]> = Object.create(null);
+      for (const entry of opts.var ?? []) {
+        const eq = entry.indexOf("=");
+        if (eq <= 0) {
+          console.error(`Invalid --var "${entry}": expected key=value.`);
+          process.exitCode = 1;
+          return;
+        }
+        const k = entry.slice(0, eq).trim();
+        const v = entry.slice(eq + 1);
+        if (!isValidDashboardVarName(k)) {
+          console.error(`Invalid --var name "${k}": expected letters, digits, and underscores.`);
+          process.exitCode = 1;
+          return;
+        }
+        if (!Object.prototype.hasOwnProperty.call(flagVars, k)) flagVars[k] = [];
+        flagVars[k]!.push(v);
+      }
+      for (const [k, list] of Object.entries(flagVars)) {
+        vars[k] = list.length === 1 ? list[0]! : list;
+      }
+
+      const panelId = opts.panel !== undefined ? opts.panel : parsed?.panelId;
+      if (panelId !== undefined && (!Number.isSafeInteger(panelId) || panelId < 0)) {
+        console.error(`Invalid --panel value: expected a non-negative integer.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const timeoutS = opts.timeout ? parseDurationSeconds(opts.timeout) : 90;
+      if (timeoutS === null || timeoutS < 1 || timeoutS > 1800) {
+        console.error(`Invalid --timeout ${opts.timeout}: expected a duration between 1s and 1800s (e.g. 60s or 2m).`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const result = await fetchMonitoringDashboard({
+        apiKey,
+        apiBaseUrl,
+        org: orgLabelFromScope(getActiveOrgScope()),
+        instanceId,
+        uid: opts.uid ?? parsed?.uid,
+        panelId,
+        from: opts.from ?? parsed?.from,
+        to: opts.to ?? parsed?.to,
+        vars,
+        includeSql: opts.sql !== false,
+        raw: !!opts.raw,
+        timeoutMs: timeoutS * 1000,
+      });
+
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(formatDashboardMarkdown(result));
+      }
+      if (result.incomplete) {
+        process.exitCode = 1;
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
       process.exitCode = 1;
     }
   });
@@ -10096,155 +10327,7 @@ mcp
     await startMcpServer(rootOpts, { debug: !!opts.debug });
   });
 
-mcp
-  .command("install [client]")
-  .description("install MCP server configuration for AI coding tool")
-  .action(async (client?: string) => {
-    const supportedClients = ["cursor", "claude-code", "windsurf", "codex"];
-
-    // If no client specified, prompt user to choose
-    if (!client) {
-      console.log("Available AI coding tools:");
-      console.log("  1. Cursor");
-      console.log("  2. Claude Code");
-      console.log("  3. Windsurf");
-      console.log("  4. Codex");
-      console.log("");
-
-      const answer = await question("Select your AI coding tool (1-4): ");
-
-      const choices: Record<string, string> = {
-        "1": "cursor",
-        "2": "claude-code",
-        "3": "windsurf",
-        "4": "codex"
-      };
-
-      client = choices[answer.trim()];
-      if (!client) {
-        console.error("Invalid selection");
-        process.exitCode = 1;
-        return;
-      }
-    }
-
-    client = client.toLowerCase();
-
-    if (!supportedClients.includes(client)) {
-      console.error(`Unsupported client: ${client}`);
-      console.error(`Supported clients: ${supportedClients.join(", ")}`);
-      process.exitCode = 1;
-      return;
-    }
-
-    try {
-      // Get the path to the current pgai executable
-      let pgaiPath: string;
-      try {
-        const execPath = await execFilePromise("which", ["pgai"]);
-        pgaiPath = execPath.stdout.trim();
-      } catch {
-        // Fallback to just "pgai" if which fails
-        pgaiPath = "pgai";
-      }
-
-      // Claude Code uses its own CLI to manage MCP servers
-      if (client === "claude-code") {
-        console.log("Installing PostgresAI MCP server for Claude Code...");
-
-        try {
-          const { stdout, stderr } = await execFilePromise(
-            "claude", ["mcp", "add", "-s", "user", "postgresai", pgaiPath, "mcp", "start"]
-          );
-
-          if (stdout) console.log(stdout);
-          if (stderr) console.error(stderr);
-
-          console.log("");
-          console.log("Successfully installed PostgresAI MCP server for Claude Code");
-          console.log("");
-          console.log("Next steps:");
-          console.log("  1. Restart Claude Code to load the new configuration");
-          console.log("  2. The PostgresAI MCP server will be available as 'postgresai'");
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          console.error("Failed to install MCP server using Claude CLI");
-          console.error(message);
-          console.error("");
-          console.error("Make sure the 'claude' CLI tool is installed and in your PATH");
-          console.error("See: https://docs.anthropic.com/en/docs/build-with-claude/mcp");
-          process.exitCode = 1;
-        }
-        return;
-      }
-
-      // For other clients (Cursor, Windsurf, Codex), use JSON config editing
-      const homeDir = os.homedir();
-      let configPath: string;
-      let configDir: string;
-
-      // Determine config file location based on client
-      switch (client) {
-        case "cursor":
-          configPath = path.join(homeDir, ".cursor", "mcp.json");
-          configDir = path.dirname(configPath);
-          break;
-
-        case "windsurf":
-          configPath = path.join(homeDir, ".windsurf", "mcp.json");
-          configDir = path.dirname(configPath);
-          break;
-
-        case "codex":
-          configPath = path.join(homeDir, ".codex", "mcp.json");
-          configDir = path.dirname(configPath);
-          break;
-
-        default:
-          console.error(`Configuration not implemented for: ${client}`);
-          process.exitCode = 1;
-          return;
-      }
-
-      // Ensure config directory exists
-      if (!fs.existsSync(configDir)) {
-        fs.mkdirSync(configDir, { recursive: true });
-      }
-
-      // Read existing config or create new one
-      let config: any = { mcpServers: {} };
-      if (fs.existsSync(configPath)) {
-        try {
-          const content = fs.readFileSync(configPath, "utf8");
-          config = JSON.parse(content);
-          if (!config.mcpServers) {
-            config.mcpServers = {};
-          }
-        } catch (err) {
-          console.error(`Warning: Could not parse existing config, creating new one`);
-        }
-      }
-
-      // Add or update PostgresAI MCP server configuration
-      config.mcpServers.postgresai = {
-        command: pgaiPath,
-        args: ["mcp", "start"]
-      };
-
-      // Write updated config
-      fs.writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
-
-      console.log(`✓ PostgresAI MCP server configured for ${client}`);
-      console.log(`  Config file: ${configPath}`);
-      console.log("");
-      console.log("Please restart your AI coding tool to activate the MCP server");
-
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`Failed to install MCP server: ${message}`);
-      process.exitCode = 1;
-    }
-  });
+registerMcpInstall(mcp, { question });
 
 // Only parse argv when run as the CLI entrypoint (npx / `bun postgres-ai.ts`).
 // When the module is imported (e.g. unit tests exercising the exported helpers),

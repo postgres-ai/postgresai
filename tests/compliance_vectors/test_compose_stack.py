@@ -62,7 +62,9 @@ needs_compose = pytest.mark.skipif(not _docker_compose(), reason="docker compose
 
 _RESOURCE_VARS = {v for spec in SERVICE_LIMITS.values() for v in (spec[0], spec[2])}
 _STRIPPED = _RESOURCE_VARS | {"GRAFANA_BIND_HOST", "GRAFANA_PORT", "PGAI_MON_PORT", "GRAFANA_SCALE", "PGAI_MON_USER", "INSTANCE_JOBS_USER",
-                              "PGAI_MON_STORE", "COMPOSE_PROFILES", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME",
+                              "PGAI_MON_STORE", "PGAI_MON_MANAGED_STORE", "PGAI_MON_STORE_AWS_ACCESS_KEY_ID",
+                              "PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY", "PGAI_MON_STORE_AWS_REGION",
+                              "COMPOSE_PROFILES", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME",
                               "PGAI_MON_RETENTION_DAYS", "PGAI_MON_TEXTS_RETENTION_DAYS",
                               "VM_RETENTION_PERIOD", "QUERYID_RETENTION_HOURS"}
 
@@ -140,6 +142,19 @@ def test_pgai_mon_service_contract():
     assert "no-new-privileges:true" in svc["security_opt"]
     vols = svc["volumes"]
     assert "pgai_mon_data:/var/lib/pgai-mon" in vols
+    # the S3 chunk cache (image config http.s3.cache_dir) on its own volume: kept on recreate
+    # nocopy: Docker copies the image's /var/cache/pgai-mon (uid 10001) over an EMPTY volume
+    # each time a container is created, undoing config-init's chown. The cache stays empty
+    # until the first S3 read, so `up -d --no-deps pgai-mon` at the switch to S3 left a box
+    # whose pgai-mon runs as the install user unable to write it (Permission denied, a
+    # restart loop; found on a real box, platform-all#1397).
+    cache = [v for v in vols if isinstance(v, dict) and v.get("target") == "/var/cache/pgai-mon"]
+    assert cache == [{"type": "volume", "source": "pgai_mon_cache", "target": "/var/cache/pgai-mon",
+                      "volume": {"nocopy": True}}], vols
+    assert "pgai_mon_cache" in raw()["volumes"]
+    init = raw()["services"]["config-init"]
+    assert "pgai_mon_cache:/pgai_mon_cache" in init["volumes"]
+    assert "PGAI_MON_CACHE_DIR=/pgai_mon_cache" in init["environment"]
     assert "./instances.yml:/etc/pgai-mon/instances.yml:ro" in vols
     assert "./host-metrics:/etc/pgai/host-metrics:ro" in vols
     assert svc["depends_on"]["config-init"]["condition"] == "service_completed_successfully"
@@ -317,6 +332,28 @@ def test_store_defaults_to_the_local_volume():
     assert env_of(services["pgai-mon"])["PGAI_MON_STORE"] == ""
     store = "s3://bucket/pgai-mon/x"
     assert env_of(rendered({"PGAI_MON_STORE": store})["services"]["pgai-mon"])["PGAI_MON_STORE"] == store
+
+
+@needs_compose
+def test_managed_store_and_its_scoped_key_reach_pgai_mon():
+    """A box the platform deploys gets PGAI_MON_MANAGED_STORE and a key for its prefix only
+    (#1397): pgai-mon gets it as its store, with the key under the store-scoped names (host
+    stats keep the plain AWS_* chain). An operator's PGAI_MON_STORE wins."""
+    managed = {
+        "PGAI_MON_MANAGED_STORE": "s3://pgai-store/tenants/abc",
+        "PGAI_MON_STORE_AWS_ACCESS_KEY_ID": "store-key",
+        "PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY": "store-secret",
+        "PGAI_MON_STORE_AWS_REGION": "us-east-1",
+    }
+    env = env_of(rendered(managed)["services"]["pgai-mon"])
+    assert env["PGAI_MON_STORE"] == "s3://pgai-store/tenants/abc"
+    for k in ("PGAI_MON_STORE_AWS_ACCESS_KEY_ID", "PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY", "PGAI_MON_STORE_AWS_REGION"):
+        assert env[k] == managed[k], k
+    assert env["AWS_ACCESS_KEY_ID"] == "" and env["AWS_REGION"] == ""
+    env = env_of(rendered({**managed, "PGAI_MON_STORE": "s3://mine/x"})["services"]["pgai-mon"])
+    assert env["PGAI_MON_STORE"] == "s3://mine/x"
+    env = env_of(rendered()["services"]["pgai-mon"])
+    assert [env[k] for k in ("PGAI_MON_STORE_AWS_ACCESS_KEY_ID", "PGAI_MON_STORE_AWS_REGION")] == ["", ""]
 
 
 @needs_compose

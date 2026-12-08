@@ -474,6 +474,8 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
         kept(cfg.store.retention_days),
         kept(cfg.store.texts_retention_days)
     );
+    // a read-only config (a frozen tenant's reader) reads the bucket directly: open it first
+    objstore::open_for_read_only(&cfg.store_dir, cfg.read_only, &cfg.http.s3)?;
     // store_dir s3://bucket/prefix: the writer works in store.s3.local_dir and commits to the
     // bucket (bucket.rs); its reader reads the bucket with that directory as the overlay
     let bucket = if objstore::is_remote(&cfg.store_dir) && !cfg.read_only {

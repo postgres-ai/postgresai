@@ -5,6 +5,7 @@
 //! - `is_instance_level`: run once per node (on the configured database), not per database.
 //! - `node_status`: primary | standby: run only on that role.
 //! - `statement_timeout_seconds` per metric.
+//! - `null_rows_keep_last` (pgai-mon only): see `MetricDef::null_rows_keep_last`.
 //! - Columns named `tag_*` become labels (prefix stripped); `epoch_ns` is the timestamp;
 //!   int4/int8/float/bool columns become `pgwatch_<metric>_<column>` series; other text columns
 //!   become labels too (pgwatch's Prometheus sink); see collector::PgVal for every type.
@@ -40,6 +41,13 @@ pub struct MetricDef {
     pub node_status: Option<String>,
     #[serde(default)]
     pub statement_timeout_seconds: Option<u64>,
+    /// pgai-mon only: a row whose columns other than `epoch_ns` and `tag_*` are all NULL
+    /// (collector::is_null_row; an object that exists but could not be read this run, e.g. a
+    /// table under an AccessExclusiveLock) repeats the previous run's samples of the series that
+    /// carry all of its labels, instead of them going stale (collector::carried_series). They
+    /// repeat for as long as such rows come back.
+    #[serde(default)]
+    pub null_rows_keep_last: bool,
     /// pgwatch v3 spells it `storage_name`; `metric_storage_name` is accepted too.
     #[serde(default, alias = "storage_name")]
     pub metric_storage_name: Option<String>,

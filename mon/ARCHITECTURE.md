@@ -50,7 +50,7 @@ an S3 store uploads and commits once more and releases the writer lease.
 | | `lib.rs` | Module list and the `Msg` type sent to the store thread. |
 | | `config.rs` | The YAML config, its defaults, and the environment overrides. |
 | Producers | `collector.rs` | Runs the SQL of `metrics.yml` per source and database; emits samples with pgwatch's names and labels. |
-| | `metricdefs.rs` | Parses `metrics.yml` (SQL per Postgres major version, gauges, presets, intervals). |
+| | `metricdefs.rs` | Parses `metrics.yml` (SQL per Postgres major version, gauges, presets, intervals, `null_rows_keep_last`). |
 | | `pgconn.rs` | Connection strings, `PG*` variables, `.pgpass`, TLS with libpq's `sslmode` values. |
 | | `structure.rs` | Snapshots of object definitions (changes only) and `pg_stat_statements` query texts. |
 | | `logs.rs` | Tails PostgreSQL jsonlog files and parses auto_explain plans. |
@@ -392,11 +392,18 @@ there is no retry polling. Outage recovery still uses the separate `lost` state.
 - A job that runs every 60 s or more often is not retried after a lock timeout
   (`collector.lock_timeout_ms`, 100 ms by default, as in pgwatch): its chart misses that run's
   point. The 30-second jobs that read relation sizes (`pg_class`, `pg_total_relation_size`,
-  `db_size`, `table_stats`, `table_size_detailed`) hit it while a relation or index they read
-  is held by an `ACCESS EXCLUSIVE` lock (most `ALTER TABLE` forms, `TRUNCATE`, `VACUUM FULL`,
-  `REINDEX`). `table_stats` and `table_size_detailed` first leave out a table that is itself
-  so locked, so for that run their totals omit it instead of failing; a lock on one of its
-  indexes still cancels them.
+  `db_size`, `table_stats`) hit it while a relation or index they read is held by an
+  `ACCESS EXCLUSIVE` lock (most `ALTER TABLE` forms, `TRUNCATE`, `VACUUM FULL`, `REINDEX`).
+  `table_stats` first leaves out a table that is itself so locked, so for that run its totals
+  omit it instead of failing; a lock on one of its indexes still cancels it.
+  `table_size_detailed` does not read a table with such a lock, granted or queued, on the
+  table, its TOAST table or one of their indexes. It ranks such a table by an estimate from
+  `relpages` (as of the last vacuum or analyze, no fsm/vm forks). In the top 100 it returns
+  the table's row with no sizes, and `null_rows_keep_last` repeats the table's last sizes, for
+  as long as the lock lasts and with nothing that marks them as repeated; past the top 100 the
+  estimate goes into the `$other$` sums (#562). A locked table whose estimate is far below its
+  size (never vacuumed) can drop out of the top 100 and go stale for the run. A lock taken
+  between the query's look at `pg_locks` and its size functions still cancels the run.
 - Object history (`objects`) is a snapshot every `collector.objects_interval_s` (600 s):
   `valid_from` and `valid_to` are snapshot times, up to 10 minutes after the change, and an
   object created and dropped between two snapshots is not recorded.
@@ -434,10 +441,12 @@ there is no retry polling. Outage recovery still uses the separate `lost` state.
   idle session is reused only for its own database, so the oldest is closed to make room.
   Raise the setting for nodes with many monitored databases.
 - A database that goes away gets no staleness markers: its series end at the last sample.
-- Sampled metrics (wait_events, pg_stat_activity) include the collector's own sessions: the
-  sampling query itself always (the metric SQL has no filter on its own pid, as in pgwatch),
-  and another collector query when one runs at that instant. Job phases are spread to keep
-  the second kind rare.
+- Sampled metrics include the collector's own sessions. pg_stat_activity counts its sampling
+  query itself always (its SQL has no filter on its own pid, as in pgwatch); wait_events counts
+  it as 0 (`count(*) filter (where pid <> pg_backend_pid())`, #565) and keeps its row
+  (CPU*:CPU*, no query_id), so an idle node still has a sample at 0, in the sampler's
+  database, at every scrape. Both count another collector query when one runs at that
+  instant. Job phases are spread to keep that rare.
 - The `scrape:` section of the config (file list, inline jobs) and the `rds:` targets are read
   at start only; a change needs a restart. Only the scrape-config files themselves are re-read.
 - On exit or when a source changes, queries already running are not cancelled: they run to

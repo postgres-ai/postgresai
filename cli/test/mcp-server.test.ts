@@ -2980,3 +2980,436 @@ describe("MCP Server", () => {
   });
 
 });
+
+describe("mon_sql", () => {
+  let configSpy: ReturnType<typeof spyOn>;
+  const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+  beforeEach(() => {
+    calls.length = 0;
+    delete process.env.PGAI_API_KEY;
+    configSpy = spyOn(config, "readConfig").mockReturnValue({ apiKey: "per-org-key", baseUrl: null, storageBaseUrl: null, orgId: 7, defaultProject: null, projectName: null });
+    globalThis.fetch = mock(async (url: any, opts: any) => {
+      calls.push({ url: String(url), headers: opts.headers, body: JSON.parse(opts.body) });
+      if (String(url).endsWith("projects_list")) return Response.json([{ project_id: 12, name: "app", alias: "app", monitoring_instance_ids: ["instance-1"] }]);
+      if (String(url).endsWith("instance_query_enqueue")) return Response.json({ job_id: "job-1", first_answer_estimate_s: 1 });
+      return new Response('{"status":"done","outcome":"ok","result":{"columns":["queryid"],"rows":[[9223372036854775807],[42]],"row_count":2,"truncated":false},"error":null,"failure_class":null}');
+    }) as any;
+  });
+  afterEach(() => { configSpy.mockRestore(); globalThis.fetch = originalFetch; process.env = { ...originalEnv }; });
+
+  test("project discovery, enqueue and polling preserve SQL and 64-bit IDs", async () => {
+    const query = "select queryid from query_text_names where query = 'a\\nb'";
+    const res = await handleToolCall(createRequest("mon_sql", { query, project: "app" }));
+    expect(res.isError).not.toBe(true);
+    expect(getResponseText(res)).toContain("9223372036854775807");
+    expect(calls.map(c => c.url.split('/').pop())).toEqual(["projects_list", "instance_query_enqueue", "instance_query_result"]);
+    expect(calls[0]!.body.org_id).toBe(7);
+    expect(calls[1]!.body).toEqual({ p_instance_id: "instance-1", p_kind: "sql", p_query: query });
+  });
+  test("global token org selection reaches every remote request", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", project: "app", org_id: 23 }), { apiKey: "pai_global_test" });
+    expect(res.isError).not.toBe(true);
+    expect(calls).toHaveLength(3);
+    for (const call of calls) expect(call.headers['x-pgai-org-id']).toBe('23');
+  });
+  test("global token requires explicit org before sending anything", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }), { apiKey: "pai_global_test" });
+    expect(res.isError).toBe(true); expect(getResponseText(res)).toContain("org_id is required"); expect(calls).toHaveLength(0);
+  });
+  test.each([
+    {}, { query: "" }, { query: 42, instance_id: "i" }, { query: "select 1" },
+    { query: "select 1", project: "app", instance_id: "i" },
+    { query: "select 1", instance_id: "i", limit: 0 },
+    { query: "select 1", instance_id: "i", timeout_seconds: "2" },
+    { query: "select 1", instance_id: "i", timeout_seconds: 0.5 },
+    { query: "select 1", instance_id: "i", timeout_seconds: 1801 },
+    { query: "select 1", instance_id: "i", timeout_seconds: Number.MAX_SAFE_INTEGER },
+  ])("rejects invalid input before any RPC: %j", async args => {
+    expect((await handleToolCall(createRequest("mon_sql", args))).isError).toBe(true); expect(calls).toHaveLength(0);
+  });
+  test("optional result limit preserves total and marks truncation", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", limit: 1 }));
+    expect(res.isError).not.toBe(true);
+    const payload = JSON.parse(getResponseText(res));expect(payload.rows).toHaveLength(1);expect(payload.row_count).toBe(2);expect(payload.truncated).toBe(true);
+  });
+  test("null optionals are absent; successful results are compact lossless JSON", async () => {
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", project: "app", instance_id: null, limit: null, timeout_seconds: null }));
+    expect(res.isError).not.toBe(true);
+    expect(getResponseText(res)).not.toContain("\n");
+    expect(getResponseText(res)).toContain("9223372036854775807");
+  });
+  test("malformed remote results get an actionable error, not a TypeError", async () => {
+    globalThis.fetch = mock(async (url: any) => String(url).endsWith("instance_query_enqueue")
+      ? Response.json({ job_id: "bad-result" })
+      : Response.json({ status: "done", outcome: "ok", result: { columns: [], rows: null } })) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", limit: 1 }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("expected columns and rows arrays");expect(getResponseText(res)).not.toContain("was queued");
+  });
+  test("oversized non-JSON HTTP errors are redacted and bounded", async () => {
+    globalThis.fetch = mock(async () => new Response('password=supersecret ' + 'x'.repeat(200000), {status: 502})) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }));
+    expect(res.isError).toBe(true);expect(getResponseText(res).length).toBeLessThanOrEqual(500);expect(getResponseText(res)).not.toContain("supersecret");
+  });
+  test("unknown_kind explains v3 to v4 upgrade and retains job id", async () => {
+    globalThis.fetch = mock(async (url: any) => String(url).endsWith("instance_query_enqueue")
+      ? Response.json({ job_id: "upgrade-job" })
+      : Response.json({ status: "failed", outcome: "error", result: null, failure_class: "unknown_kind", error: "unsupported sql" })) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i" }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("v3 VictoriaMetrics");expect(getResponseText(res)).toContain("v4");expect(getResponseText(res)).not.toContain("was queued");
+  });
+  test("queued timeout is actionable and does not enqueue again", async () => {
+    let enqueued = 0;
+    globalThis.fetch = mock(async (url: any) => {
+      if (String(url).endsWith("instance_query_enqueue")) { enqueued++; return Response.json({ job_id: "slow-job" }); }
+      return Response.json({ status: "queued", outcome: null, result: null });
+    }) as any;
+    const res = await handleToolCall(createRequest("mon_sql", { query: "select 1", instance_id: "i", timeout_seconds: 1 }));
+    expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("slow-job");expect(getResponseText(res)).toContain("instance-jobs");expect(enqueued).toBe(1);
+  });
+});
+
+describe("mon_dashboard", () => {
+  let configSpy: ReturnType<typeof spyOn>;
+  const calls: { rpc: string; headers: Record<string, string>; body: any }[] = [];
+  const INST = "01a251ed-1423-7946-a3f0-4eb0e76b44d1";
+  const URL_WITH_ORG = `https://console.postgres.ai/acme/monitoring/instances/${INST}/dashboards/node-overview?from=1733610000000&to=1733620800000&var-db_name=app&panel=14`;
+
+  beforeEach(() => {
+    calls.length = 0;
+    delete process.env.PGAI_API_KEY;
+    configSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(async (url: any, opts: any) => {
+      const rpc = String(url).split("/rpc/")[1] ?? "";
+      calls.push({ rpc, headers: opts.headers, body: JSON.parse(opts.body) });
+      if (rpc === "monitoring_dashboard_get") {
+        return Response.json({
+          available: true,
+          version: "4.0.0",
+          defaults: { cluster_name: "prod", node_name: "pg-01" },
+          dashboards: [{ uid: "node-overview", title: "01. Node Overview" }],
+          dashboard: {
+            uid: "node-overview",
+            title: "01. Node Overview",
+            layout: {
+              panels: [
+                { id: 14, type: "timeseries", title: "Sessions", targets: [{ refId: "A" }] },
+              ],
+            },
+          },
+        });
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        return Response.json({
+          job_id: null,
+          kind: null,
+          keys: [],
+          cached: {
+            "p14.A": {
+              outcome: "ok",
+              columns: ["__series", "__t", "__v"],
+              rows: [["active", [1733610000000, 1733613600000], [2, 9]]],
+            },
+          },
+        });
+      }
+      if (rpc === "monitoring_dashboard_sql") {
+        return Response.json({
+          uid: "node-overview",
+          version: "4.0.0",
+          sql: { "p14.A": "SELECT 1" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+  });
+
+  afterEach(() => {
+    configSpy.mockRestore();
+    globalThis.fetch = originalFetch;
+    process.env = { ...originalEnv };
+  });
+
+  test("rejects invalid URL with no fetch", async () => {
+    const res = await handleToolCall(createRequest("mon_dashboard", { url: "https://console.postgres.ai/acme/issues/123" }));
+    expect(res.isError).toBe(true);
+    expect(getResponseText(res)).toContain("valid PostgresAI Console monitoring dashboard URL");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("URL org sends x-pgai-org header under a global token without org_id", async () => {
+    const res = await handleToolCall(createRequest("mon_dashboard", { url: URL_WITH_ORG }), { apiKey: "pai_global_test" });
+    expect(res.isError).not.toBe(true);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    for (const c of calls) {
+      expect(c.headers["x-pgai-org"]).toBe("acme");
+      expect(c.headers["x-pgai-org-id"]).toBeUndefined();
+      expect(c.headers["x-pgai-include-hidden"]).toBe("true");
+    }
+    expect(getResponseText(res)).toContain("Org: `acme`");
+  });
+
+  test("explicit org_id beats URL org and labels output with explicit org", async () => {
+    const res = await handleToolCall(
+      createRequest("mon_dashboard", { url: URL_WITH_ORG, org_id: 42 }),
+      { apiKey: "pai_global_test" },
+    );
+    expect(res.isError).not.toBe(true);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    for (const c of calls) {
+      expect(c.headers["x-pgai-org-id"]).toBe("42");
+      expect(c.headers["x-pgai-org"]).toBeUndefined();
+    }
+    const text = getResponseText(res);
+    expect(text).toContain("Org: `42`");
+    expect(text).not.toContain("Org: `acme`");
+  });
+
+  test("global token without url and without org_id fails before any RPC", async () => {
+    const res = await handleToolCall(
+      createRequest("mon_dashboard", { instance_id: INST }),
+      { apiKey: "pai_global_test" },
+    );
+    expect(res.isError).toBe(true);
+    expect(getResponseText(res)).toContain("org_id is required");
+    expect(calls).toHaveLength(0);
+  });
+
+  test.each([
+    { project: "app", instance_id: INST },
+    { instance_id: INST, panel: -1 },
+    { instance_id: INST, panel: 1.5 },
+    { instance_id: INST, timeout_seconds: 0 },
+    { instance_id: INST, timeout_seconds: 1801 },
+    { instance_id: INST, timeout_seconds: "10" },
+    {},
+  ])("rejects invalid arguments before any fetch: %j", async (args) => {
+    const res = await handleToolCall(createRequest("mon_dashboard", args));
+    expect(res.isError).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("ignores null optional arguments", async () => {
+    const res = await handleToolCall(
+      createRequest("mon_dashboard", {
+        url: URL_WITH_ORG,
+        org_id: null,
+        project: null,
+        instance_id: null,
+        uid: null,
+        panel: null,
+        from: null,
+        to: null,
+        vars: null,
+        include_sql: null,
+        raw: null,
+        format: null,
+        timeout_seconds: null,
+      }),
+    );
+    expect(res.isError).not.toBe(true);
+    expect(getResponseText(res)).toContain("## Panel 14: Sessions");
+  });
+
+  test("vars replaces URL var in p_vars", async () => {
+    const res = await handleToolCall(
+      createRequest("mon_dashboard", {
+        url: URL_WITH_ORG,
+        vars: { db_name: "billing" },
+      }),
+    );
+    expect(res.isError).not.toBe(true);
+    const enq = calls.find((c) => c.rpc === "monitoring_dashboard_enqueue");
+    expect(enq?.body.p_vars.db_name).toBe("billing");
+  });
+
+  test("PGAI_ORG env overrides URL org under a global token and sends x-pgai-org", async () => {
+    const globalToken = `${config.GLOBAL_TOKEN_PREFIX}${"a".repeat(43)}`;
+    configSpy.mockReturnValue({ apiKey: globalToken, baseUrl: "https://api.example.com" });
+    process.env.PGAI_ORG = "env-org";
+    try {
+      const res = await handleToolCall(createRequest("mon_dashboard", { url: URL_WITH_ORG, format: "json" }));
+      expect(res.isError).not.toBe(true);
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      for (const c of calls) {
+        expect(c.headers["x-pgai-org"]).toBe("env-org");
+      }
+      const parsed = JSON.parse(getResponseText(res));
+      expect(parsed.org).toBe("env-org");
+    } finally {
+      delete process.env.PGAI_ORG;
+    }
+  });
+
+  test("explicit org_id beats PGAI_ORG env, and PGAI_ORG_ID beats URL org under a global token", async () => {
+    const globalToken = `${config.GLOBAL_TOKEN_PREFIX}${"a".repeat(43)}`;
+    configSpy.mockReturnValue({ apiKey: globalToken, baseUrl: "https://api.example.com" });
+    process.env.PGAI_ORG = "env-org";
+    try {
+      const res1 = await handleToolCall(
+        createRequest("mon_dashboard", { url: URL_WITH_ORG, org_id: 99, format: "json" }),
+      );
+      expect(res1.isError).not.toBe(true);
+      for (const c of calls) {
+        expect(c.headers["x-pgai-org-id"]).toBe("99");
+        expect(c.headers["x-pgai-org"]).toBeUndefined();
+      }
+    } finally {
+      delete process.env.PGAI_ORG;
+    }
+
+    calls.length = 0;
+    process.env.PGAI_ORG_ID = "42";
+    try {
+      const res2 = await handleToolCall(createRequest("mon_dashboard", { url: URL_WITH_ORG, format: "json" }));
+      expect(res2.isError).not.toBe(true);
+      for (const c of calls) {
+        expect(c.headers["x-pgai-org-id"]).toBe("42");
+        expect(c.headers["x-pgai-org"]).toBeUndefined();
+      }
+    } finally {
+      delete process.env.PGAI_ORG_ID;
+    }
+  });
+
+  test("format: 'json' outputs valid structured JSON", async () => {
+    const res = await handleToolCall(
+      createRequest("mon_dashboard", { url: URL_WITH_ORG, format: "json" }),
+    );
+    expect(res.isError).not.toBe(true);
+    const parsed = JSON.parse(getResponseText(res));
+    expect(parsed.instance_id).toBe(INST);
+    expect(parsed.dashboard.uid).toBe("node-overview");
+    expect(parsed.incomplete).toBe(false);
+    expect(parsed.panels[0].series[0].peak).toBe(9);
+  });
+});
+
+describe("orgs_list MCP tool", () => {
+  beforeEach(() => {
+    delete process.env.PGAI_API_KEY;
+    delete process.env.PGAI_API_BASE_URL;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    process.env = { ...originalEnv };
+  });
+
+  test("returns organizations as JSON under a global token without org_id or org headers", async () => {
+    const globalToken = `${config.GLOBAL_TOKEN_PREFIX}${"a".repeat(43)}`;
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: globalToken,
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: 9999,
+      defaultProject: null,
+      projectName: null,
+    });
+    const mockOrgs = [
+      { org_id: 1, alias: "acme", name: "Acme", is_active: true },
+      { org_id: 5225, alias: "globex", name: "Globex", is_active: true },
+    ];
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedHeaders: Record<string, string> = {};
+    globalThis.fetch = mock((url: string, options?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedMethod = String(options?.method ?? "");
+      capturedHeaders = (options?.headers as Record<string, string>) ?? {};
+      return Promise.resolve(
+        new Response(JSON.stringify(mockOrgs), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list", {}));
+      expect(response.isError).toBeUndefined();
+      expect(capturedUrl).toBe("https://api.example.com/rpc/orgs_list");
+      expect(capturedMethod).toBe("POST");
+      expect(capturedHeaders["access-token"]).toBe(globalToken);
+      expect(capturedHeaders["x-pgai-org"]).toBeUndefined();
+      expect(capturedHeaders["x-pgai-org-id"]).toBeUndefined();
+      expect(JSON.parse(getResponseText(response))).toEqual(mockOrgs);
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns empty JSON array when credential reaches no organizations", async () => {
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "test-key",
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }))
+    ) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBeUndefined();
+      expect(JSON.parse(getResponseText(response))).toEqual([]);
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns clear error when unauthenticated", async () => {
+    delete process.env.PGAI_API_KEY;
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: null,
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("API key is required");
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns isError on HTTP failure", async () => {
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "bad-key",
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(() =>
+      Promise.resolve(
+        new Response('{"message":"Unauthorized"}', {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+    ) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("401");
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+});

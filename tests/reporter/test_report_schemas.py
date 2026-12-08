@@ -185,6 +185,7 @@ def test_schema_f001(
     fixed_pg_version,
     prom_result,
 ) -> None:
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args, **kwargs: fixed_pg_version)
 
     resp = prom_result(
@@ -256,9 +257,11 @@ def test_schema_f002(
         return prom_result([])
 
     monkeypatch.setattr(generator, "query_instant", fake_query)
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *args, **kwargs: [])  # the 7-day window: no readings
     report = generator.generate_f002_wraparound_report("local", "node-1")
     validate_report(report)
     assert report["generation_mode"] == "full"
+    assert report["results"]["node-1"]["data"]["wraparound_window"]["xid_age"] == []
     assert report["results"]["node-1"]["data"]["severity"] == "warning"
     assert report["results"]["node-1"]["data"]["multixact_size"]["bytes"] == 1_572_864
 
@@ -288,6 +291,7 @@ def test_f002_handles_missing_monitoring_data(
         },
     )
     monkeypatch.setattr(generator, "query_instant", lambda query: prom_result([]))
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *args, **kwargs: [])  # the 7-day window: no readings
     report = generator.generate_f002_wraparound_report("local", "node-1")
     validate_report(report)
     data = report["results"]["node-1"]["data"]
@@ -319,6 +323,7 @@ def test_f002_deduplicates_stale_rank_labels(
         return prom_result([])
 
     monkeypatch.setattr(generator, "query_instant", fake_query)
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *args, **kwargs: [])  # the 7-day window: no readings
     data = generator.generate_f002_wraparound_report("local", "node-1")["results"]["node-1"]["data"]
     assert len(data["tables"]) == 1
     assert data["tables"][0]["ranked_by"] == ["multixact", "xid"]
@@ -368,6 +373,7 @@ def test_schema_f005(
 ) -> None:
     monkeypatch.setattr(generator, "_get_postgres_version_info", lambda *args, **kwargs: fixed_pg_version)
     monkeypatch.setattr(generator, "get_all_databases", lambda *args, **kwargs: ["db1"])
+    monkeypatch.setattr(generator, "_query_range_or_none", lambda *a, **k: [])  # F005's bloat window: no readings, no network
 
     responses = {
         "pgwatch_db_size_size_b": prom_result([{"metric": {"datname": "db1"}, "value": [0, "2048"]}]),

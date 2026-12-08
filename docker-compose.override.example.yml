@@ -16,6 +16,7 @@ services:
       - ./config:/src/config:ro
       - ./mon/grafana/dashboards:/src/dashboards:ro
       - pgai_mon_data:/pgai_mon_data
+      - pgai_mon_cache:/pgai_mon_cache
     environment:
       - TARGET_DIR=/target
       - PGAI_MON_OWNER=${PGAI_MON_USER:-${INSTANCE_JOBS_USER:-10001:10001}}
@@ -30,7 +31,7 @@ services:
          cp -a /src/dashboards/. /target/grafana/dashboards/; \
          cp -a /src/config/target-db/. /target/target-db/; \
          cp -a /src/config/scripts/. /target/scripts/; \
-         chown \"$${PGAI_MON_OWNER}\" /pgai_mon_data; \
+         chown \"$${PGAI_MON_OWNER}\" /pgai_mon_data /pgai_mon_cache; \
          echo \"config-init (local): copied ./config and mon/grafana/dashboards -> postgres_ai_configs volume\""
       ]
 

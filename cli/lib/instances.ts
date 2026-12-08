@@ -9,6 +9,8 @@
  */
 
 import * as fs from "fs";
+import * as net from "net";
+import * as tls from "tls";
 import * as yaml from "js-yaml";
 import { redactTextSecrets } from "./util";
 import { parse as parseConnString } from "pg-connection-string";
@@ -17,6 +19,7 @@ import { Client, type ClientConfig } from "pg";
 export interface Instance {
   name: string;
   conn_str?: string;
+  password_url?: string;
   preset_metrics?: string;
   custom_metrics?: any;
   is_enabled?: boolean;
@@ -66,8 +69,8 @@ export function loadInstances(file: string): Instance[] {
   return parsed as Instance[];
 }
 
-export function buildInstance(name: string, connStr: string): Instance {
-  return {
+export function buildInstance(name: string, connStr: string, passwordUrl?: string): Instance {
+  const inst: Instance = {
     name,
     conn_str: connStr,
     preset_metrics: "full",
@@ -85,6 +88,10 @@ export function buildInstance(name: string, connStr: string): Instance {
       sink_type: "~sink_type~",
     },
   };
+  if (passwordUrl && passwordUrl.trim()) {
+    inst.password_url = passwordUrl.trim();
+  }
+  return inst;
 }
 
 /**
@@ -266,6 +273,123 @@ export function warnIfTransactionPoolerPort(connStr: string): void {
       `42P05 (prepared statement already exists) and metrics stop silently. ` +
       `Use port ${SUPABASE_POOLER_SESSION_PORT} on the same host for session mode.`,
   );
+}
+
+/** Error codes that a probe warning shows; it shows no other error text. */
+const PROBE_ERROR_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+  "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID",
+]);
+
+function probeFailure(err: unknown): string {
+  const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
+  const message = err instanceof Error ? err.message : "";
+  let reason = "the TLS check did not complete";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") reason = "the host name did not resolve on this machine";
+  else if (code === "ECONNREFUSED") reason = "the connection was refused";
+  else if (code === "ETIMEDOUT" || /timeout/i.test(message)) reason = "the connection timed out";
+  else if (message === "The server does not support SSL connections") reason = "the server does not accept TLS";
+  else if (/CERT|SELF_SIGNED|UNABLE_TO/.test(code)) reason = "the server certificate was not verified";
+  return PROBE_ERROR_CODES.has(code) ? `${reason}, ${code}` : reason;
+}
+
+/**
+ * `url` with sslmode=verify-full appended as text, or undefined when the URL has a
+ * TLS parameter, does not parse, has a "#" (libpq reads it as part of the last value,
+ * the collector as a fragment), has whitespace (a trailing space becomes part of the
+ * database name), names an endpoint that the probe cannot check (host, hostaddr or
+ * port parameter, several hosts, no host, a socket path), has an IP-address host
+ * (the CLI's own verify-full connection checks another identity for it), or has a
+ * host name that ends with a dot (Node's host-name check drops the dot, libpq's does not).
+ */
+export function withVerifyFull(url: string): string | undefined {
+  if (/\s/.test(url)) return undefined;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return undefined;
+  }
+  const keys = [...u.searchParams.keys()];
+  if (url.includes("#") || keys.some((key) => /^ssl/i.test(key) || ["requiressl", "host", "hostaddr", "port"].includes(key))) return undefined;
+  let host: string;
+  try {
+    host = decodeURIComponent(u.hostname);
+  } catch {
+    return undefined;
+  }
+  if (!host || /[,/\s]|\.$/.test(host)) return undefined;
+  // Also the short, octal and hexadecimal IPv4 forms (inet_aton) that getaddrinfo reads as addresses.
+  if (net.isIP(host.replace(/^\[(.*)\]$/, "$1")) !== 0 || /^(?:0x[\da-f]*|0[0-7]*|[1-9]\d*)(?:\.(?:0x[\da-f]*|0[0-7]*|[1-9]\d*)){0,3}$/i.test(host)) return undefined;
+  const query = url.indexOf("?");
+  const separator = query < 0 ? "?" : query === url.length - 1 || url.endsWith("&") ? "" : "&";
+  return `${url}${separator}sslmode=verify-full`;
+}
+
+const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+
+/**
+ * Checks the server certificate and host name with a PostgreSQL SSLRequest and a TLS
+ * handshake only: it sends no startup packet and reads no user, password or database.
+ * Node uses neither its default roots nor NODE_EXTRA_CA_CERTS when `ca` is given.
+ */
+export function probeTls(url: string, { ca = tls.rootCertificates, timeoutMs = 5_000 }: { ca?: readonly string[]; timeoutMs?: number } = {}): Promise<void> {
+  const u = new URL(url);
+  const host = decodeURIComponent(u.hostname);
+  return new Promise((resolve, reject) => {
+    let socket: net.Socket = net.connect({ host, port: Number(u.port || 5432) });
+    const timer = setTimeout(() => done(Object.assign(new Error("TLS probe timeout"), { code: "ETIMEDOUT" })), timeoutMs);
+    function done(err?: Error) {
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    }
+    const closed = () => done(new Error("The server closed the connection"));
+    socket.on("error", done);
+    socket.once("close", closed);
+    socket.once("connect", () => socket.write(SSL_REQUEST));
+    socket.once("data", (answer) => {
+      socket.off("close", closed);
+      if (answer.length === 1 && answer[0] === 0x4e) return done(new Error("The server does not support SSL connections"));
+      if (answer.length !== 1 || answer[0] !== 0x53) return done(new Error("Unexpected answer to SSLRequest"));
+      const secure = tls.connect({ socket, ca: [...ca], rejectUnauthorized: true, ALPNProtocols: ["postgresql"], servername: host });
+      socket = secure;
+      secure.on("error", done);
+      secure.once("secureConnect", () => done());
+    });
+  });
+}
+
+/**
+ * The URL a new monitoring target is saved with: sslmode=verify-full appended when the
+ * URL has no TLS parameter and the server certificate verifies now. Else the URL as
+ * given, with a warning when the check failed.
+ */
+export async function newTargetUrl(
+  url: string, verifyTls: (target: string) => Promise<void> = probeTls,
+): Promise<{ url: string; warning?: string }> {
+  const verified = withVerifyFull(url);
+  if (!verified) return { url };
+  try {
+    await verifyTls(verified);
+    return { url: verified };
+  } catch (err) {
+    return {
+      url,
+      warning: `TLS was not verified (${probeFailure(err)}). The target is saved as given, without sslmode: the collector then uses TLS when the server offers it, without certificate verification, and can connect without TLS when the server does not offer it. To verify the server certificate, add sslmode=verify-full to the URL.`,
+    };
+  }
+}
+
+/**
+ * The URL for the CLI's own test connection: the URL as typed (channel_binding
+ * included), with sslmode=verify-full when the saved target got it appended.
+ */
+export function testConnectionUrl(typed: string, saved: string): string {
+  const verified = withVerifyFull(typed);
+  return verified !== undefined && saved === withVerifyFull(splitChannelBinding(typed).uri) ? verified : typed;
 }
 
 /**

@@ -1,5 +1,7 @@
 # pgai-mon
 
+Supported database versions: **PostgreSQL 14–19**.
+
 PostgresAI monitoring collector, Parquet store and SQL endpoint in one Rust binary with
 embedded DuckDB.
 
@@ -410,6 +412,7 @@ the same labels as `pgai_mon_timeouts_total`.
 | `PGAI_MON_AUTH_USERNAME`, `PGAI_MON_AUTH_PASSWORD`, `PGAI_MON_AUTH_PASSWORD_FILE` | Basic auth. |
 | `PGAI_MON_AUTH_DISABLED` | `1`, `true`, `yes` or `on`: serve without authentication. |
 | `AWS_*` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, ...) | Credentials and region for an S3 store and for RDS host stats. Without keys, the instance or container role is used. |
+| `PGAI_MON_STORE_AWS_*` (`PGAI_MON_STORE_AWS_ACCESS_KEY_ID`, `..._SECRET_ACCESS_KEY`, `..._REGION`, ...) | Credentials and region for the S3 store only. When any is set, the store uses these alone and RDS host stats keep `AWS_*`: a key for one prefix never signs a host stats call. |
 | `RDS_DB_INSTANCE_IDENTIFIER`, `RDS_POLL_INTERVAL_SECONDS`, `RDS_ROLE_ARN`, `RDS_EXTERNAL_ID`, `PGAI_CLUSTER`, `PGAI_NODE_NAME` | One RDS host stats target, used when the `rds` list is empty. |
 | `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGOPTIONS`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGHOSTADDR`, `PGTARGETSESSIONATTRS` | libpq defaults for values a `conn_str` leaves out. |
 | `PGAI_NO_COMPACT` | Set: the compactor thread does not run. |
@@ -473,7 +476,11 @@ uploaded yet, cache) and commits to the bucket every `store.s3.upload_interval_s
 on its own thread: a lost machine loses at most that interval plus one upload round. One writer
 per prefix: a writer that has not committed for `store.s3.lease_intervals` (default 3) upload
 intervals is taken over at start; a fresher one refuses the start (`store.s3.takeover: true`
-forces it). A clean stop releases the lease with its last commit, so a new machine on the same
+forces it). Switching an install from its local store to a bucket keeps its history: when the
+prefix holds no store, the working directory has no catalog and `<local_dir>/store` holds a local
+store (the compose layout), `run` moves that store into the working directory before it starts,
+and the first commit uploads it; a name present in both places refuses the start and moves
+nothing. A clean stop releases the lease with its last commit, so a new machine on the same
 prefix starts at once. A copy or an older snapshot of a writer's directory counts as another
 writer while that writer's lease is fresh. At start the store must answer within 30 s, or the process exits with the
 reason (credentials, region, network). A writer whose commit finds another owner exits with
@@ -504,3 +511,19 @@ python3 grafana/test_compile.py       # offline dashboard checks
 The tests need no network, and no PostgreSQL except `tests/collector_pg.rs`, which runs only
 when `PGAI_TEST_PG_URL` names a throwaway server and prints a skip message otherwise. The
 others build their stores in temp dirs (and in-memory object stores). `kill9.rs` and `rowcache.rs` run the built binary.
+
+### PostgreSQL 19 compatibility gate
+
+The `mon:pg19:metrics` CI job runs `quality/scripts/pg19-metrics.py` against a
+disposable `postgres:19` service. It runs real `prepare-db`, every selected metric
+as both superuser and `postgres_ai_mon`, the `pg_stat_statements` 1.10 → 1.12 → 1.13 upgrade, and the
+`pgai-mon` binary from `mon:build`. It also checks CLI express reports, reporter
+reads, numeric storage, row bounds and top-N aggregate tails. It starts a streaming
+standby inside the CI service to test native recovery and synchronized logical
+slots as both roles. Results are retained
+in the job's `pg19-evidence/` artifacts. Retry the job to reproduce it.
+
+The script creates roles, databases, extensions, tables, subscriptions and replication
+slots, and runs `pg_basebackup`/`pg_ctl` on the database host to start/stop a standby;
+never point `PGAI_TEST_PG_URL` at a production or shared database. It refuses to
+run unless `CI=true` or `--allow-destructive` is supplied explicitly.

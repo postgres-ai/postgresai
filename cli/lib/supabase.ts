@@ -509,7 +509,7 @@ export function extractProjectRefFromUrl(dbUrl: string): string | undefined {
 
     // Modern pooler URLs: project ref is in the username as <user>.<ref>
     // Example: postgresql://postgres_ai_mon.abcdefghij:password@aws-0-us-east-1.pooler.supabase.com:6543/postgres
-    if (host.endsWith(".pooler.supabase.com")) {
+    if (/\.pooler\.supabase\.(?:com|co)$/i.test(host)) {
       const username = decodeURIComponent(url.username);
       const userMatch = username.match(/^[^.]+\.([a-z0-9]+)$/i);
       if (userMatch && userMatch[1]) {
@@ -518,7 +518,7 @@ export function extractProjectRefFromUrl(dbUrl: string): string | undefined {
     }
 
     // Legacy pooler URLs: <project-ref>.pooler.supabase.com (fallback)
-    const poolerMatch = host.match(/^([a-z0-9]+)\.pooler\.supabase\.com$/i);
+    const poolerMatch = host.match(/^([a-z0-9]+)\.pooler\.supabase\.(?:com|co)$/i);
     if (poolerMatch && poolerMatch[1] && !poolerMatch[1].startsWith("aws-")) {
       return poolerMatch[1];
     }

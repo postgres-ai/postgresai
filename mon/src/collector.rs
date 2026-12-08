@@ -3,6 +3,7 @@
 use crate::config::{CollectorCfg, Config, Source};
 use crate::metricdefs::{prom_name, Scheduled};
 use crate::model::*;
+use crate::pgconn::AuthFailure;
 use crate::store::Shared;
 use crate::Msg;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -200,9 +201,30 @@ pub const APPLICATION_NAME: &str = "pgai-mon";
 
 /// Connect (libpq-style string, TLS per sslmode: pgconn.rs) and apply the session settings.
 pub async fn connect(conn_str: &str, cc: &CollectorCfg) -> anyhow::Result<Client> {
-    let client = crate::pgconn::connect(conn_str, APPLICATION_NAME).await?;
+    connect_with_password(conn_str, cc, None).await
+}
+
+async fn connect_with_password(
+    conn_str: &str,
+    cc: &CollectorCfg,
+    password_override: Option<&str>,
+) -> anyhow::Result<Client> {
+    let client = crate::pgconn::connect_with_password(conn_str, APPLICATION_NAME, password_override).await?;
     setup_session(&client, cc).await?;
     Ok(client)
+}
+
+const PG_STATISTIC_FALLBACK: &str =
+    "(select schemaname, tablename, attname, null_frac, avg_width, inherited from pg_catalog.pg_stats where not inherited)";
+
+/// Rewrite `join postgres_ai.pg_statistic` to a `pg_catalog.pg_stats WHERE NOT inherited`
+/// subquery when `postgres_ai.pg_statistic` is absent or unreadable (e.g. Supabase Database
+/// Token Access without `prepare-db`, or a pre-existing schema lacking EXECUTE).
+pub(crate) fn rewrite_pg_statistic_fallback(sql: &str) -> String {
+    sql.replace(
+        "join postgres_ai.pg_statistic",
+        &format!("join {PG_STATISTIC_FALLBACK}"),
+    )
 }
 
 /// Session settings for monitoring a production database, in one round trip:
@@ -222,6 +244,8 @@ pub async fn setup_session(c: &Client, cc: &CollectorCfg) -> anyhow::Result<()> 
     let st = format!("{}s", cc.default_statement_timeout_s);
     c.query_one(sql, &[&lock, &st, &APPLICATION_NAME, &cc.search_path])
         .await?;
+    // Apply separately so a proxy rejecting this optional GUC cannot break session setup.
+    let _ = c.batch_execute("SET jit = off").await;
     Ok(())
 }
 
@@ -384,6 +408,51 @@ pub struct MetricState {
     pub cut: u64,
     /// Runs whose result hit max_rows_per_query (pgai_mon_rows_cut_total).
     pub rows_cut: u64,
+    /// Series of the previous successful run with their values, kept only for a metric with
+    /// `null_rows_keep_last` (see carried_series).
+    pub last: HashMap<u64, LastSeries>,
+}
+
+/// A series of a metric's previous run: what carried_series repeats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastSeries {
+    pub metric: String,
+    pub labels: Vec<(String, String)>,
+    pub value: f64,
+}
+
+/// A NULL row: it has at least one column that is neither the
+/// timestamp nor a tag, and every such column is NULL (what `null_rows_keep_last` repeats).
+pub fn is_null_row(cols: &[(&str, PgVal)]) -> bool {
+    let mut values = cols
+        .iter()
+        .filter(|(n, _)| *n != "epoch_ns" && !n.starts_with("tag_"))
+        .peekable();
+    values.peek().is_some() && values.all(|(_, v)| matches!(v, PgVal::Null))
+}
+
+/// `null_rows_keep_last`: the series of the previous run to write again in this run, for the
+/// run's NULL rows (an object that exists but could not be read, e.g. a table under an
+/// AccessExclusiveLock). A previous series is repeated when this run did not write it and its
+/// labels include every label of one NULL row (the row's other tags, e.g. a size class computed
+/// from the value it could not read, are NULL and so not among them). A NULL row with no
+/// such series repeats nothing. Sorted by series id.
+pub fn carried_series<'a>(
+    null_rows: &[Vec<(String, String)>],
+    last: &'a HashMap<u64, LastSeries>,
+    cur: &HashMap<u64, f64>,
+) -> Vec<(u64, &'a LastSeries)> {
+    if null_rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, &LastSeries)> = last
+        .iter()
+        .filter(|(id, _)| !cur.contains_key(id))
+        .filter(|(_, s)| null_rows.iter().any(|row| row.iter().all(|kv| s.labels.contains(kv))))
+        .map(|(id, s)| (*id, s))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
 }
 
 /// One row turned into labels and numeric fields, the way pgwatch's Prometheus sink does it.
@@ -465,6 +534,8 @@ pub async fn collect_metric(
     let mut defs = Vec::new();
     let mut vals: HashMap<u64, f64> = HashMap::new();
     let mut cut = 0u64;
+    let keep_last = m.def.null_rows_keep_last;
+    let mut null_rows: Vec<Vec<(String, String)>> = Vec::new();
     for row in &rows {
         let cols: Vec<(&str, PgVal)> = row
             .columns()
@@ -474,6 +545,10 @@ pub async fn collect_metric(
             .collect();
         let (labels, fields) = row_fields(&m.name, &cols, &em.cfg.text_columns, em.cfg.drop_numeric, &mut ts);
         let labels = series_labels(base_labels, labels);
+        if keep_last && is_null_row(&cols) {
+            null_rows.push(labels);
+            continue;
+        }
         for (f, x) in fields {
             let metric = prom_name(&storage, &f);
             let id = series_id(&metric, &labels);
@@ -485,6 +560,27 @@ pub async fn collect_metric(
                 defs.push((id, metric, labels.clone()));
             }
         }
+    }
+    if keep_last {
+        for (id, s) in carried_series(&null_rows, &st.last, &vals) {
+            if vals.len() >= em.cfg.max_series_per_query {
+                cut += 1;
+                continue;
+            }
+            vals.insert(id, s.value);
+            defs.push((id, s.metric.clone(), s.labels.clone()));
+        }
+        st.last = defs
+            .iter()
+            .map(|(id, metric, labels)| {
+                let s = LastSeries {
+                    metric: metric.clone(),
+                    labels: labels.clone(),
+                    value: vals[id],
+                };
+                (*id, s)
+            })
+            .collect();
     }
     let n = vals.len();
     // Staleness markers, as Prometheus/VictoriaMetrics scraping writes them: a series present
@@ -675,16 +771,28 @@ fn is_timeout(e: &anyhow::Error) -> bool {
 }
 
 fn pg_code(e: &anyhow::Error) -> Option<String> {
-    e.downcast_ref::<tokio_postgres::Error>()
-        .and_then(|pe| pe.as_db_error())
-        .map(|d| d.code().code().to_string())
+    for cause in e.chain() {
+        if let Some(code) = cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(|pe| pe.as_db_error())
+            .map(|d| d.code().code().to_string())
+        {
+            return Some(code);
+        }
+    }
+    None
 }
 
 fn err_text(e: &anyhow::Error) -> String {
-    e.downcast_ref::<tokio_postgres::Error>()
-        .and_then(|pe| pe.as_db_error())
-        .map(|d| format!("{}: {}", d.code().code(), d.message()))
-        .unwrap_or_else(|| format!("{e:#}"))
+    for cause in e.chain() {
+        if let Some(d) = cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(|pe| pe.as_db_error())
+        {
+            return format!("{}: {}", d.code().code(), d.message());
+        }
+    }
+    format!("{e:#}")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -698,9 +806,45 @@ pub struct PgConn {
 
 impl PgConn {
     pub async fn open(conn_str: &str, cc: &CollectorCfg) -> anyhow::Result<Self> {
-        let client = tokio::time::timeout(Duration::from_secs(30), connect(conn_str, cc))
-            .await
-            .map_err(|_| anyhow::anyhow!("connect: timed out"))??;
+        Self::open_with_password_url(conn_str, cc, None, &|| false).await
+    }
+
+    /// With a password_url, the password is fetched from it. A rejected token is fetched
+    /// again with `?refresh=1` only when `may_refresh` agrees (it records the refresh).
+    pub async fn open_with_password_url(
+        conn_str: &str,
+        cc: &CollectorCfg,
+        password_url: Option<&str>,
+        may_refresh: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<Self> {
+        let client = match password_url {
+            None => tokio::time::timeout(Duration::from_secs(30), connect(conn_str, cc))
+                .await
+                .map_err(|_| anyhow::anyhow!("connect: timed out"))??,
+            Some(url) => {
+                let bearer = std::env::var("PGAI_SUPABASE_DB_TOKEN_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let pw = crate::pgconn::fetch_password(url, false, bearer.as_deref()).await?;
+                match tokio::time::timeout(Duration::from_secs(30), connect_with_password(conn_str, cc, Some(&pw)))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("connect: timed out"))?
+                {
+                    Ok(c) => c,
+                    Err(e) if crate::pgconn::classify_auth_error(&e) == Some(AuthFailure::Refresh) && may_refresh() => {
+                        let pw2 = crate::pgconn::fetch_password(url, true, bearer.as_deref()).await?;
+                        if pw2 == pw {
+                            return Err(e);
+                        }
+                        tokio::time::timeout(Duration::from_secs(30), connect_with_password(conn_str, cc, Some(&pw2)))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("connect: timed out"))??
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
         Ok(Self {
             client,
             timeout_s: cc.default_statement_timeout_s,
@@ -723,9 +867,12 @@ struct Idle {
 /// session is reused by its database; when the cap is reached, the session idle longest (of
 /// another database) is closed for the one that needs it. Sessions idle for 10 minutes are
 /// closed. A database whose connect failed is not retried before its backoff passes
-/// (exponential, with jitter).
+/// (exponential, with jitter). A login the pooler blocks, one that needs setup, and a
+/// rejected token (password_url) back off the whole node, and its connects go one at a time
+/// (see `acquire`).
 pub struct NodePool {
     cfg: CollectorCfg,
+    password_url: Option<String>,
     sem: Arc<Semaphore>,
     /// Jobs with a long statement_timeout (or the object snapshot) take one of these first:
     /// at most cap - 1 at a time, so a short job always finds a session.
@@ -733,9 +880,38 @@ pub struct NodePool {
     idle: Mutex<Vec<Idle>>,
     notify: tokio::sync::Notify,
     backoff: Mutex<HashMap<String, (u32, tokio::time::Instant)>>,
+    /// No connect to any database of the node before this; the text names the cause.
+    node_backoff: Mutex<Option<(tokio::time::Instant, &'static str)>>,
+    /// Held across a connect while connects go one at a time.
+    connect_gate: tokio::sync::Mutex<()>,
+    /// The last `?refresh=1` of the password_url.
+    last_refresh: Mutex<Option<tokio::time::Instant>>,
 }
 
 const IDLE_CLOSE: Duration = Duration::from_secs(600);
+
+/// Supavisor blocks a client IP for 2 minutes after 10 failed logins within 150 s: after a
+/// login it blocked or rejected, the node waits that long; at most one `?refresh=1` (it
+/// rotates the customer's refresh token) per that long.
+const AUTH_BACKOFF: Duration = Duration::from_secs(150);
+/// After a login that needs setup (token access off, connection string options).
+const AUTH_SETUP_BACKOFF: Duration = Duration::from_secs(300);
+const TOKEN_REJECTED: &str = "the database token was rejected";
+
+/// How long the whole node waits after a connect failed with this login error (None: only
+/// the database backs off, as for any other connect error).
+fn node_backoff_for(class: Option<AuthFailure>, password_url: bool) -> Option<(Duration, &'static str)> {
+    // Plain-password sources keep the per-database backoff they always had: the node-wide
+    // wait is for token logins, whose failures count toward the pooler's lockout together.
+    if !password_url {
+        return None;
+    }
+    match class? {
+        AuthFailure::Throttled(why) => Some((AUTH_BACKOFF, why)),
+        AuthFailure::Setup(why) => Some((AUTH_SETUP_BACKOFF, why)),
+        AuthFailure::Refresh => Some((AUTH_BACKOFF, TOKEN_REJECTED)),
+    }
+}
 
 /// A session lent to a job. Back to the pool when dropped, unless the connection broke.
 pub struct Lease {
@@ -805,15 +981,46 @@ enum Take {
 
 impl NodePool {
     pub fn new(cfg: CollectorCfg) -> Arc<Self> {
+        Self::with_password_url(cfg, None)
+    }
+
+    pub fn with_password_url(cfg: CollectorCfg, password_url: Option<String>) -> Arc<Self> {
         let cap = cfg.max_sessions_per_node.max(1);
         Arc::new(Self {
             sem: Arc::new(Semaphore::new(cap)),
             heavy: Arc::new(Semaphore::new(cap.saturating_sub(1).max(1))),
             cfg,
+            password_url,
             idle: Mutex::new(Vec::new()),
             notify: tokio::sync::Notify::new(),
             backoff: Mutex::new(HashMap::new()),
+            node_backoff: Mutex::new(None),
+            connect_gate: tokio::sync::Mutex::new(()),
+            last_refresh: Mutex::new(None),
         })
+    }
+
+    /// True (and recorded) when no `?refresh=1` was made within AUTH_BACKOFF.
+    fn take_refresh(&self) -> bool {
+        let mut last = self.last_refresh.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        if last.is_some_and(|t| now - t < AUTH_BACKOFF) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// When the database may be tried again, and the node-wide cause if that is what waits.
+    fn backoff_until(&self, conn_str: &str) -> Option<(tokio::time::Instant, Option<&'static str>)> {
+        let now = tokio::time::Instant::now();
+        let db = self.backoff.lock().unwrap().get(conn_str).map(|(_, t)| (*t, None));
+        let node = self.node_backoff.lock().unwrap().map(|(t, why)| (t, Some(why)));
+        [db, node]
+            .into_iter()
+            .flatten()
+            .filter(|(t, _)| *t > now)
+            .max_by_key(|(t, _)| *t)
     }
 
     fn try_take(&self, conn_str: &str) -> Option<Take> {
@@ -833,10 +1040,7 @@ impl NodePool {
 
     /// When the database may be tried again (None: now).
     pub fn backing_off(&self, conn_str: &str) -> Option<tokio::time::Instant> {
-        let b = self.backoff.lock().unwrap();
-        b.get(conn_str)
-            .map(|(_, t)| *t)
-            .filter(|t| *t > tokio::time::Instant::now())
+        self.backoff_until(conn_str).map(|(t, _)| t)
     }
 
     pub async fn acquire(self: &Arc<Self>, conn_str: &str) -> anyhow::Result<Lease> {
@@ -860,17 +1064,33 @@ impl NodePool {
             }
             Take::Permit(p) => p,
         };
-        if let Some(t) = self.backing_off(conn_str) {
+        // One connect at a time for token logins (every connect is one; failures count toward
+        // the pooler's lockout together). The backoff is checked under the gate, so connects
+        // waiting on a failed one get its backoff, not a login. Plain-password sources are not
+        // gated. Trade-off: a slow token connect (bounded by the fetch and connect timeouts)
+        // delays the node's other new connects.
+        let gated = self.password_url.is_some();
+        let _gate = match gated {
+            true => Some(self.connect_gate.lock().await),
+            false => None,
+        };
+        if let Some((t, why)) = self.backoff_until(conn_str) {
             drop(permit);
             self.notify.notify_waiters();
-            anyhow::bail!(
-                "not reconnecting for another {:.0} s (backoff)",
-                t.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64()
-            );
+            let left = t.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
+            match why {
+                Some(why) => anyhow::bail!("not reconnecting to this node for another {left:.0} s (backoff): {why}"),
+                None => anyhow::bail!("not reconnecting for another {left:.0} s (backoff)"),
+            }
         }
-        match PgConn::open(conn_str, &self.cfg).await {
+        match PgConn::open_with_password_url(conn_str, &self.cfg, self.password_url.as_deref(), &|| {
+            self.take_refresh()
+        })
+        .await
+        {
             Ok(conn) => {
                 self.backoff.lock().unwrap().remove(conn_str);
+                *self.node_backoff.lock().unwrap() = None;
                 Ok(Lease {
                     pool: self.clone(),
                     conn_str: conn_str.to_string(),
@@ -879,14 +1099,29 @@ impl NodePool {
                 })
             }
             Err(e) => {
+                let now = tokio::time::Instant::now();
                 {
                     let mut b = self.backoff.lock().unwrap();
-                    let now = tokio::time::Instant::now();
                     if let Some(n) = next_attempt(b.get(conn_str).copied(), now, self.cfg.reconnect_max_s) {
                         let d = backoff_delay(self.cfg.reconnect_min_s, self.cfg.reconnect_max_s, n);
                         b.insert(conn_str.to_string(), (n, now + d));
                     }
                 }
+                let class = crate::pgconn::classify_auth_error(&e);
+                let e = match node_backoff_for(class, self.password_url.is_some()) {
+                    Some((d, why)) => {
+                        *self.node_backoff.lock().unwrap() = Some((now + d, why));
+                        let node = crate::pgconn::ConnParams::parse(conn_str)
+                            .map(|p| p.redacted())
+                            .unwrap_or_default();
+                        eprintln!(
+                            "collector {node}: login failed: {why}; no connects to this node for {} s",
+                            d.as_secs()
+                        );
+                        e.context(why)
+                    }
+                    None => e,
+                };
                 drop(permit);
                 self.notify.notify_waiters();
                 Err(e)
@@ -963,6 +1198,8 @@ pub struct DbCtx {
     pub ctx: CollectorCtx,
     pub primary: Arc<Vec<Scheduled>>,
     pub standby: Arc<Vec<Scheduled>>,
+    /// Per-database probe cache: whether `postgres_ai.pg_statistic` is readable here.
+    pub pg_statistic_usable: std::sync::RwLock<Option<bool>>,
     /// A job got a session while the database was down: wakes `run_db` to run the jobs whose
     /// last run found no session.
     pub back: tokio::sync::Notify,
@@ -1092,14 +1329,42 @@ struct Slot {
 /// A job's fixed offset in [0, min(interval, 60 s)) ms: FNV-1a of its name, so it is the
 /// same after a restart. Spreads the jobs of one tick over time: a sampler of instantaneous
 /// state (wait_events, pg_stat_activity, locks) then rarely sees a sibling job's query, and
-/// the database gets no burst of all jobs at once.
-fn job_phase_ms(name: &str, interval_s: u64) -> u64 {
+/// the database gets no burst of all jobs at once. With a schedule seed (a shared machine's
+/// tenant id), the seed is hashed in too, so two tenants rarely share a phase.
+fn job_phase_ms(seed: &str, name: &str, interval_s: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if !seed.is_empty() {
+        mix(seed.as_bytes());
+        mix(b"/");
+    }
+    mix(name.as_bytes());
+    h % (interval_s.clamp(1, 60) * 1000)
+}
+
+/// Jobs at least this long are anchored to the wall clock when a schedule seed is set.
+const WALL_CLOCK_MIN_INTERVAL_S: u64 = 3600;
+
+/// For a seeded job of an hour or longer: the wait until its next slot, where slots are the
+/// wall-clock instants with (epoch_ms mod interval) == hash(seed, name) mod interval. The
+/// first run waits for that slot instead of running at start, so a mass restart (a machine
+/// reboot, a rolling upgrade) does not run every tenant's bloat and index checks at once, and
+/// a restart never pushes a run past its slot.
+fn wall_clock_delay_ms(seed: &str, name: &str, interval_s: u64, now_epoch_ms: u64) -> u64 {
+    let period = interval_s.max(1) * 1000;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.bytes().chain(std::iter::once(b'/')).chain(name.bytes()) {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h % (interval_s.clamp(1, 60) * 1000)
+    let target = h % period;
+    let pos = now_epoch_ms % period;
+    (target + period - pos) % period
 }
 
 impl Slot {
@@ -1239,8 +1504,24 @@ fn build_slots(
                     }))
                 })
                 .clone();
+            let seed = cfg.schedule_seed.as_str();
+            if !seed.is_empty() && interval_s >= WALL_CLOCK_MIN_INTERVAL_S {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let delay = wall_clock_delay_ms(seed, &kind.name(), interval_s, now_ms);
+                return Slot {
+                    phase: Duration::ZERO,
+                    first: false,
+                    kind,
+                    interval_s,
+                    next: start + Duration::from_millis(delay),
+                    state,
+                };
+            }
             Slot {
-                phase: Duration::from_millis(job_phase_ms(&kind.name(), interval_s)),
+                phase: Duration::from_millis(job_phase_ms(seed, &kind.name(), interval_s)),
                 first: true,
                 kind,
                 interval_s,
@@ -1435,7 +1716,32 @@ async fn run_job(
         let c = &mut lease.client;
         match (&kind, &mut state.data) {
             (JobKind::Metric(m), JobData::Metric(st)) => {
-                collect_metric(c, m, sql.as_deref().unwrap(), &base, em, st).await?;
+                let mut effective_sql = sql.as_deref().unwrap().to_string();
+                if effective_sql.contains("join postgres_ai.pg_statistic") {
+                    let cached = *db.pg_statistic_usable.read().unwrap();
+                    let usable = match cached {
+                        Some(v) => v,
+                        None => match c.simple_query("select 1 from postgres_ai.pg_statistic limit 0").await {
+                            Ok(_) => {
+                                *db.pg_statistic_usable.write().unwrap() = Some(true);
+                                true
+                            }
+                            Err(e) => {
+                                let code = e.as_db_error().map(|d| d.code().code());
+                                if matches!(code, Some("42P01" | "42501")) {
+                                    *db.pg_statistic_usable.write().unwrap() = Some(false);
+                                    false
+                                } else {
+                                    return Err(e.into());
+                                }
+                            }
+                        },
+                    };
+                    if !usable {
+                        effective_sql = rewrite_pg_statistic_fallback(&effective_sql);
+                    }
+                }
+                collect_metric(c, m, &effective_sql, &base, em, st).await?;
             }
             (JobKind::QueryTexts, JobData::Texts(texts)) => {
                 let v =
@@ -1619,7 +1925,7 @@ pub async fn run_source(
     mut stop: watch::Receiver<bool>,
 ) {
     let cc = ctx.em.cfg.clone();
-    let pool = NodePool::new(cc.clone());
+    let pool = NodePool::with_password_url(cc.clone(), src.password_url.clone());
     let node = Arc::new(NodeState::default());
     let primary = Arc::new(primary);
     let standby = Arc::new(standby);
@@ -1644,6 +1950,7 @@ pub async fn run_source(
             ctx: ctx.clone(),
             primary: primary.clone(),
             standby: standby.clone(),
+            pg_statistic_usable: std::sync::RwLock::new(None),
             back: Default::default(),
         })
     };
@@ -2109,20 +2416,60 @@ mod tests {
 
     #[test]
     fn job_phase_is_stable_bounded_and_spread() {
-        assert_eq!(job_phase_ms("wait_events", 15), job_phase_ms("wait_events", 15));
-        assert_ne!(job_phase_ms("wait_events", 30), job_phase_ms("pg_stat_activity", 30));
+        assert_eq!(job_phase_ms("", "wait_events", 15), job_phase_ms("", "wait_events", 15));
+        assert_ne!(
+            job_phase_ms("", "wait_events", 30),
+            job_phase_ms("", "pg_stat_activity", 30)
+        );
         for name in ["wait_events", "pg_stat_activity", "locks", "up", ""] {
-            assert!(job_phase_ms(name, 15) < 15_000);
-            assert!(job_phase_ms(name, 3600) < 60_000, "capped at 60 s");
-            assert!(job_phase_ms(name, 1) < 1_000);
-            assert!(job_phase_ms(name, 0) < 1_000, "interval 0 runs every second");
+            assert!(job_phase_ms("", name, 15) < 15_000);
+            assert!(job_phase_ms("", name, 3600) < 60_000, "capped at 60 s");
+            assert!(job_phase_ms("", name, 1) < 1_000);
+            assert!(job_phase_ms("", name, 0) < 1_000, "interval 0 runs every second");
         }
+    }
+
+    #[test]
+    fn a_schedule_seed_spreads_tenants_and_keeps_the_old_phase_without_it() {
+        // without a seed the phase is exactly the pre-seed value (dedicated boxes unchanged)
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in "wait_events".bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(job_phase_ms("", "wait_events", 15), h % 15_000);
+        // with seeds, 100 tenants do not all land on one phase for the same job
+        let phases: std::collections::HashSet<u64> = (0..100)
+            .map(|t| job_phase_ms(&format!("tenant-{t}"), "wait_events", 15))
+            .collect();
+        assert!(phases.len() > 90, "seeded phases collide too often: {}", phases.len());
+        for t in 0..100 {
+            assert!(job_phase_ms(&format!("tenant-{t}"), "wait_events", 15) < 15_000);
+        }
+    }
+
+    #[test]
+    fn a_long_seeded_job_waits_for_its_wall_clock_slot() {
+        let iv = 7200;
+        let now = 1_700_000_000_123u64;
+        let d = wall_clock_delay_ms("tenant-1", "pg_table_bloat", iv, now);
+        assert!(d < iv * 1000);
+        // the slot is the same wall-clock instant whatever the start time
+        let slot = now + d;
+        let later = now + 1_234_567;
+        let d2 = wall_clock_delay_ms("tenant-1", "pg_table_bloat", iv, later);
+        assert_eq!((later + d2) % (iv * 1000), slot % (iv * 1000));
+        // tenants get different slots for the same job
+        let slots: std::collections::HashSet<u64> = (0..100)
+            .map(|t| (now + wall_clock_delay_ms(&format!("tenant-{t}"), "pg_table_bloat", iv, now)) % (iv * 1000))
+            .collect();
+        assert!(slots.len() > 95);
     }
 
     #[test]
     fn a_slot_runs_first_at_once_then_at_its_phase() {
         let start = tokio::time::Instant::now();
-        let phase = Duration::from_millis(job_phase_ms("locks", 30));
+        let phase = Duration::from_millis(job_phase_ms("", "locks", 30));
         let mut s = Slot {
             kind: JobKind::QueryTexts,
             interval_s: 30,
@@ -2462,5 +2809,272 @@ mod tests {
         status().lock().unwrap().remove("ghost");
         with_db("ghost", "ghost", |d| d.up = true);
         assert!(source_status("ghost").is_none());
+    }
+
+    #[test]
+    fn pg_statistic_fallback_rewrites_bloat_queries_with_not_inherited() {
+        let mf = crate::metricdefs::load(std::path::Path::new("metrics.yml")).unwrap();
+        for name in ["pg_btree_bloat", "pg_table_bloat"] {
+            let def = mf.metrics.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            let sql = def.sql_for(17).unwrap();
+            assert!(
+                sql.contains("join postgres_ai.pg_statistic"),
+                "{name} should join postgres_ai.pg_statistic"
+            );
+            let rewritten = rewrite_pg_statistic_fallback(sql);
+            assert!(
+                !rewritten.contains("join postgres_ai.pg_statistic"),
+                "{name} fallback still joins postgres_ai.pg_statistic"
+            );
+            assert!(
+                rewritten.contains("from pg_catalog.pg_stats where not inherited"),
+                "{name} fallback must filter where not inherited"
+            );
+        }
+    }
+
+    #[test]
+    fn password_url_deserializes_on_source_and_changes_fingerprint() {
+        let s1: Source = serde_yaml::from_str("{name: sb, conn_str: 'postgresql://u.ref@h:5432/postgres'}").unwrap();
+        let s2: Source = serde_yaml::from_str(
+            "{name: sb, conn_str: 'postgresql://u.ref@h:5432/postgres', password_url: 'http://instance-jobs:9188/supabase/db-token'}",
+        )
+        .unwrap();
+        assert_eq!(s1.password_url, None);
+        assert_eq!(
+            s2.password_url.as_deref(),
+            Some("http://instance-jobs:9188/supabase/db-token")
+        );
+        let cc = CollectorCfg::default();
+        assert_ne!(fingerprint(&s1, &[], &[], &cc), fingerprint(&s2, &[], &[], &cc));
+    }
+
+    /// A pooler that refuses every login with `code`/`message`; counts the logins.
+    async fn refusing_pooler(code: &'static str, message: &'static str) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let logins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = logins.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    loop {
+                        let len = sock.read_i32().await.unwrap() as usize;
+                        let mut body = vec![0u8; len - 4];
+                        sock.read_exact(&mut body).await.unwrap();
+                        // SSLRequest / GSSENCRequest: not supported
+                        if body.len() == 4 && body[..2] == [0x04, 0xd2] {
+                            sock.write_all(b"N").await.unwrap();
+                            continue;
+                        }
+                        break;
+                    }
+                    // slow enough that the other connects arrive meanwhile
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut fields = Vec::new();
+                    for (k, v) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', message)] {
+                        fields.push(k);
+                        fields.extend_from_slice(v.as_bytes());
+                        fields.push(0);
+                    }
+                    fields.push(0);
+                    let mut msg = vec![b'E'];
+                    msg.extend_from_slice(&(fields.len() as i32 + 4).to_be_bytes());
+                    msg.extend_from_slice(&fields);
+                    let _ = sock.write_all(&msg).await;
+                });
+            }
+        });
+        (port, logins)
+    }
+
+    /// A token relay: "t1", or "t2" for `?refresh=1`. Counts (requests, refreshes).
+    async fn token_relay() -> (String, Arc<Mutex<(usize, usize)>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/supabase/db-token", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new((0, 0)));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let refresh = String::from_utf8_lossy(&buf[..n]).contains("refresh=1");
+                {
+                    let mut s = s.lock().unwrap();
+                    s.0 += 1;
+                    s.1 += refresh as usize;
+                }
+                let body = if refresh {
+                    r#"{"token":"t2"}"#
+                } else {
+                    r#"{"token":"t1"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// Four sessions of two databases of one node connect at once to a pooler that refuses
+    /// the login: one login is tried (two with the refresh of a rejected token), the others
+    /// get the node's backoff, and the cause decides refresh and backoff.
+    #[tokio::test]
+    async fn token_login_failures_connect_single_flight_and_back_off_the_node() {
+        let cases: [(&str, &str, usize, usize, u64, &str); 3] = [
+            (
+                "XX000",
+                "Too many authentication failures from 127.0.0.1, new connections are temporarily blocked",
+                1,
+                0,
+                150,
+                "temporarily blocks this client",
+            ),
+            (
+                "28P01",
+                "password authentication failed for user \"postgresai_user_1.ref\"",
+                2,
+                1,
+                150,
+                TOKEN_REJECTED,
+            ),
+            (
+                "28000",
+                "JIT authentication is not enabled for user \"postgresai_user_1.ref\"",
+                1,
+                0,
+                300,
+                "Database Token Access is not enabled",
+            ),
+        ];
+        for (code, message, want_logins, want_refreshes, backoff_s, cause) in cases {
+            let (port, logins) = refusing_pooler(code, message).await;
+            let (url, relay) = token_relay().await;
+            let cfg = CollectorCfg {
+                max_sessions_per_node: 4,
+                ..CollectorCfg::default()
+            };
+            let pool = NodePool::with_password_url(cfg, Some(url));
+            let dsn = |db: &str| format!("host=127.0.0.1 port={port} user=u dbname={db} sslmode=disable");
+            let (a, b) = (dsn("a"), dsn("b"));
+            let tasks: Vec<_> = [&a, &b, &a, &b]
+                .map(|c| {
+                    let (pool, c) = (pool.clone(), c.clone());
+                    tokio::spawn(async move { pool.acquire(&c).await.map(|_| ()) })
+                })
+                .into_iter()
+                .collect();
+            let mut errs: Vec<String> = Vec::new();
+            for t in tasks {
+                errs.push(format!("{:#}", t.await.unwrap().unwrap_err()));
+            }
+            assert_eq!(
+                logins.load(std::sync::atomic::Ordering::SeqCst),
+                want_logins,
+                "{message}: {errs:?}"
+            );
+            assert_eq!(
+                *relay.lock().unwrap(),
+                (1 + want_refreshes, want_refreshes),
+                "{message}"
+            );
+            let (backing_off, failed): (Vec<_>, Vec<_>) = errs.iter().partition(|e| e.contains("(backoff)"));
+            assert_eq!(failed.len(), 1, "{message}: {errs:?}");
+            assert!(failed[0].contains(cause), "{message}: {}", failed[0]);
+            for e in backing_off {
+                assert!(e.contains("to this node") && e.contains(cause), "{message}: {e}");
+            }
+            // both databases wait the node's backoff
+            for c in [&a, &b] {
+                let left = pool.backing_off(c).unwrap() - tokio::time::Instant::now();
+                assert!(left > Duration::from_secs(backoff_s - 5), "{message}: {left:?}");
+                assert!(left <= Duration::from_secs(backoff_s), "{message}: {left:?}");
+            }
+            assert_eq!(pool.open_sessions(), 0);
+        }
+    }
+
+    #[test]
+    fn token_refresh_at_most_once_per_auth_backoff() {
+        let pool = NodePool::with_password_url(CollectorCfg::default(), Some("http://127.0.0.1:1/t".into()));
+        assert!(pool.take_refresh());
+        assert!(!pool.take_refresh());
+        *pool.last_refresh.lock().unwrap() = tokio::time::Instant::now().checked_sub(AUTH_BACKOFF);
+        assert!(pool.take_refresh());
+        assert!(!pool.take_refresh());
+    }
+
+    #[test]
+    fn node_backoff_by_login_error() {
+        let blocked = AuthFailure::Throttled("blocked");
+        let setup = AuthFailure::Setup("setup");
+        assert_eq!(node_backoff_for(Some(blocked), true), Some((AUTH_BACKOFF, "blocked")));
+        // plain-password sources back off the database only, for every login error
+        assert_eq!(node_backoff_for(Some(blocked), false), None);
+        assert_eq!(node_backoff_for(Some(setup), false), None);
+        assert_eq!(node_backoff_for(Some(setup), true), Some((AUTH_SETUP_BACKOFF, "setup")));
+        assert_eq!(
+            node_backoff_for(Some(AuthFailure::Refresh), true),
+            Some((AUTH_BACKOFF, TOKEN_REJECTED))
+        );
+        // without a token, a wrong password backs off its database only, as before
+        assert_eq!(node_backoff_for(Some(AuthFailure::Refresh), false), None);
+        assert_eq!(node_backoff_for(None, true), None);
+        assert!(AUTH_BACKOFF >= Duration::from_secs(150) && AUTH_SETUP_BACKOFF >= AUTH_BACKOFF);
+    }
+
+    #[test]
+    fn a_null_row_has_only_null_values() {
+        let ts = ("epoch_ns", PgVal::Int(1));
+        let tag = ("tag_table_name", PgVal::Text("t".into()));
+        let all_null = [ts.clone(), tag.clone(), ("a", PgVal::Null), ("b", PgVal::Null)];
+        assert!(is_null_row(&all_null));
+        assert!(!is_null_row(&[tag.clone(), ("a", PgVal::Null), ("b", PgVal::Int(0))]));
+        assert!(!is_null_row(&[ts, tag.clone()]), "no value column");
+        assert!(!is_null_row(&[("tag_x", PgVal::Null), ("a", PgVal::Int(1))]));
+    }
+
+    fn labels(kv: &[(&str, &str)]) -> Vec<(String, String)> {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_null_row_repeats_the_previous_series_of_its_object() {
+        // a series of table `t` in schema `sch`, size class `c`
+        let s = |metric: &str, sch: &str, c: &str, t: &str, value: f64| LastSeries {
+            metric: metric.into(),
+            labels: labels(&[("schema", sch), ("size_class", c), ("table_name", t)]),
+            value,
+        };
+        let last: HashMap<u64, LastSeries> = [
+            (1, s("m_size", "a", "3", "big", 9e8)),
+            (2, s("m_idx", "a", "3", "big", 5e8)),
+            (3, s("m_size", "a", "0", "small", 8e3)),
+            (4, s("m_size", "b", "3", "big", 7e8)),
+        ]
+        .into_iter()
+        .collect();
+        // big in schema a could not be read: no size class, no values
+        let null_rows = vec![labels(&[("schema", "a"), ("table_name", "big")])];
+        let cur: HashMap<u64, f64> = [(3, 8e3), (4, 7e8)].into_iter().collect();
+        let got: Vec<(u64, f64)> = carried_series(&null_rows, &last, &cur)
+            .into_iter()
+            .map(|(id, s)| (id, s.value))
+            .collect();
+        assert_eq!(got, vec![(1, 9e8), (2, 5e8)]);
+        // a series this run wrote itself is not repeated
+        let cur: HashMap<u64, f64> = [(1, 1.0)].into_iter().collect();
+        let carried = carried_series(&null_rows, &last, &cur);
+        assert_eq!(carried.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2]);
+        // a NULL row of an object the previous run did not have repeats nothing
+        let new = vec![labels(&[("schema", "a"), ("table_name", "new")])];
+        assert!(carried_series(&new, &last, &HashMap::new()).is_empty());
+        assert!(carried_series(&[], &last, &HashMap::new()).is_empty());
     }
 }

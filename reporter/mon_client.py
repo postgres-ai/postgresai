@@ -157,13 +157,18 @@ class MonClient:
 
     def query_range(self, query: str, start: float, end: float, step: str) -> List[Dict[str, Any]]:
         """/api/v1/query_range's data.result: [{'metric': {...}, 'values': [[t, 'v'], ...]}]; [] on error."""
+        rows = self.query_range_or_none(query, start, end, step)
+        return rows if rows is not None else []
+
+    def query_range_or_none(self, query: str, start: float, end: float, step: str) -> Optional[List[Dict[str, Any]]]:
+        """/api/v1/query_range's data.result: [{'metric': {...}, 'values': [[t, 'v'], ...]}]; None on error."""
         step_ms = promsql.duration_ms(step)
         try:
             series = self._series(promsql.compile_range(query, int(round(start * 1000)), int(round(end * 1000)), step_ms),
                                   "a range query")
         except (promsql.Unsupported, MonError) as e:
             logger.error(f"Range query failed: {e} (query: {query})")
-            return []
+            return None
         result = [{"metric": s["metric"], "values": [[_ts(t), format_value(v)] for t, v in sorted(s["points"])]}
                   for s in series.values()]
         result.sort(key=lambda r: sorted(r["metric"].items()))

@@ -11,10 +11,16 @@ database that accepts connections is read over its own short connection; a
 database that is not read is listed with the reason. A connection string or a
 password never reaches a log line or the file.
 """
+import functools
+import json
 import os
 import re
 import ssl
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import quote
 from typing import Any, Callable, Dict, List, Optional
 
@@ -153,7 +159,200 @@ class InvalidConnection(ValueError):
     """A conn_str libpq cannot parse: its own message may quote a password."""
 
 
-def open_database(conn_str: str, database: Optional[str] = None):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects are not allowed", headers, fp)
+
+
+def _is_internal_token_relay_host(host: str) -> bool:
+    return host.rstrip(".").lower() in ("127.0.0.1", "::1", "[::1]", "localhost", "instance-jobs")
+
+
+def validate_password_url(raw: str) -> str:
+    """Restrict password_url to HTTPS, or plain HTTP only on loopback / instance-jobs."""
+    url = raw.strip()
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("password_url must not contain credentials")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("password_url has no host")
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and _is_internal_token_relay_host(host):
+        return url
+    raise ValueError(f"password_url over {parsed.scheme or 'unknown'} to {host} is not allowed")
+
+
+def fetch_password(password_url: str, *, refresh: bool = False) -> str:
+    """Fetch an ephemeral Postgres password from password_url with bearer auth only for the internal relay."""
+    url = validate_password_url(password_url)
+    parts = urllib.parse.urlsplit(url)
+    if refresh:
+        q = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        q.append(("refresh", "1"))
+        url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(q), parts.fragment))
+    headers = {"Accept": "application/json"}
+    bearer = os.environ.get("PGAI_SUPABASE_DB_TOKEN_SECRET", "").strip()
+    internal = _is_internal_token_relay_host(parts.hostname or "")
+    if bearer and internal:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    handlers = [_NoRedirect()]
+    if internal:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        reason = ""
+        try:
+            body = json.loads(err.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("status"):
+                reason = f" ({body['status']})"
+        except Exception:
+            pass
+        raise RuntimeError(f"password_url returned HTTP {err.code}{reason}") from None
+    except Exception as err:
+        raise RuntimeError(f"password_url request failed: {err}") from None
+    token = data.get("token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError("password_url returned an empty token")
+    return token
+
+
+# Supabase's shared pooler (Supavisor) blocks the client IP for 2 minutes after 10
+# failed logins within 150 s (rejected tokens count), and every ?refresh=1 rotates
+# the customer's refresh token: only a rejected token is worth a fresh one
+# (https://supabase.com/docs/guides/platform/database-token-access).
+AUTH_REFRESH = "refresh"
+AUTH_THROTTLED = "throttled"
+AUTH_SETUP = "setup"
+# After a blocked or rejected token login: no login to that node for this long,
+# and at most one ?refresh=1 per node within it.
+TOKEN_AUTH_BACKOFF_S = 150
+TOKEN_SETUP_BACKOFF_S = 300
+
+_POOLER_BLOCKED = "the Supabase pooler temporarily blocks this client after too many failed logins"
+_JIT_RATE_LIMIT = "the Supabase token login rate limit was reached (120 token connections per minute per project)"
+# Checked first, in this order: none of these is fixed by a fresh token.
+_AUTH_NO_REFRESH = (
+    ("temporarily blocked", AUTH_THROTTLED, _POOLER_BLOCKED),
+    ("too many authentication failures", AUTH_THROTTLED, _POOLER_BLOCKED),
+    ("failed to reach jit provider", AUTH_THROTTLED, _JIT_RATE_LIMIT),
+    ("ejitrequestfailed", AUTH_THROTTLED, _JIT_RATE_LIMIT),
+    ("jit authentication is not enabled", AUTH_SETUP,
+     "Database Token Access is not enabled on the Supabase project"),
+    ("eauthquery", AUTH_SETUP, "the connection string lacks the jit=true option (options=-c jit=true)"),
+    ("ssl connection is required", AUTH_SETUP, "the Supabase pooler requires SSL: set sslmode=require or stricter"),
+)
+# A rejected token or password.
+_AUTH_REJECTED = (
+    "password authentication failed", "pam authentication failed", "authentication credentials are invalid",
+)
+_TOKEN_REJECTED = "the database token was rejected"
+
+
+class TokenLoginBlocked(RuntimeError):
+    """A token login to the node is not tried again in this run (for a while)."""
+
+
+def classify_auth_error(err: BaseException):
+    """(class, cause) of a failed login, or None when it is not a login error.
+
+    class: AUTH_REFRESH (one ?refresh=1 may fix it), AUTH_THROTTLED (wait, do not
+    refresh) or AUTH_SETUP (a fresh token does not help: token access is off or
+    the connection string is wrong).
+    """
+    msg = str(err).lower()
+    for phrase, kind, cause in _AUTH_NO_REFRESH:
+        if phrase in msg:
+            return kind, cause
+    if any(p in msg for p in _AUTH_REJECTED):
+        return AUTH_REFRESH, _TOKEN_REJECTED
+    if _is_auth_error(err):  # any other login error: a refresh, at most one per backoff
+        return AUTH_REFRESH, _TOKEN_REJECTED
+    return None
+
+
+# password_url -> (monotonic time until which no login is tried, cause)
+_token_blocks: Dict[str, Any] = {}
+# password_url -> monotonic time of its last ?refresh=1
+_token_refreshes: Dict[str, float] = {}
+_token_lock = threading.Lock()
+
+
+def _check_token_block(password_url: str) -> None:
+    with _token_lock:
+        until, cause = _token_blocks.get(password_url, (0.0, ""))
+    left = until - time.monotonic()
+    if left > 0:
+        raise TokenLoginBlocked(f"not connecting to this node for another {left:.0f} s: {cause}")
+
+
+def _take_refresh(password_url: str) -> bool:
+    now = time.monotonic()
+    with _token_lock:
+        last = _token_refreshes.get(password_url)
+        if last is not None and now - last < TOKEN_AUTH_BACKOFF_S:
+            return False
+        _token_refreshes[password_url] = now
+        return True
+
+
+def _token_login_failed(password_url: str, err: BaseException, token: str) -> BaseException:
+    """The error to raise for a failed token login; a login error blocks the node."""
+    redacted = _redact_exc(err, token)
+    found = classify_auth_error(err)
+    if found is None:
+        return redacted
+    kind, cause = found
+    backoff = TOKEN_SETUP_BACKOFF_S if kind == AUTH_SETUP else TOKEN_AUTH_BACKOFF_S
+    with _token_lock:
+        _token_blocks[password_url] = (time.monotonic() + backoff, cause)
+    return TokenLoginBlocked(f"{cause}; not connecting to this node for {backoff} s: {redacted}")
+
+
+def _is_auth_error(err: BaseException) -> bool:
+    code = getattr(err, "pgcode", None)
+    msg = str(err).lower()
+    if "circuit breaker" in msg or "max client connections" in msg:
+        return False
+    if code in ("28P01", "28000"):
+        return True
+    if any(k in msg for k in ("tenant", "paused", "restoring", "unavailable")):
+        return False
+    if code in ("XX000", "08P01"):
+        return any(k in msg for k in (
+            "authentication", "password", "token", "sasl", "unauthorized", "jwt", "expired", "invalid", "access denied",
+        ))
+    # libpq connection failures may arrive without a SQLSTATE.
+    if code is not None:
+        return False
+    return any(k in msg for k in (
+        "password authentication failed", "authentication error", "authentication failed",
+        "invalid token", "token expired", "expired token", "jwt", "unauthorized", "access denied", "sasl",
+    ))
+
+
+def _redact_exc(err: BaseException, token: str) -> BaseException:
+    if not token:
+        return err
+    text = str(err)
+    if token in text:
+        return RuntimeError(text.replace(token, "[REDACTED]"))
+    return err
+
+
+def make_opener(password_url: Optional[str]) -> Callable:
+    """Return an open_database callable bound to password_url when set."""
+    if not password_url:
+        return open_database
+    return functools.partial(open_database, password_url=password_url)
+
+
+def open_database(conn_str: str, database: Optional[str] = None, *, password_url: Optional[str] = None):
     """A connection to `database` (default: the one in conn_str) of the node.
 
     The conn_str is used as pgwatch uses it: its own options stay. A verify-*
@@ -176,7 +375,29 @@ def open_database(conn_str: str, database: Optional[str] = None):
             kwargs["sslrootcert"] = ca
     if database is not None:
         kwargs["dbname"] = database
-    conn = psycopg2.connect(conn_str, **kwargs)
+    if password_url:
+        # A blocked or rejected token login blocks the node for a while: the
+        # pooler counts failed logins, and a refresh rotates the customer's token.
+        _check_token_block(password_url)
+        tok = fetch_password(password_url, refresh=False)
+        try:
+            conn = psycopg2.connect(conn_str, password=tok, **kwargs)
+        except Exception as err:
+            found = classify_auth_error(err)
+            if not (found and found[0] == AUTH_REFRESH and _take_refresh(password_url)):
+                raise _token_login_failed(password_url, err, tok) from None
+            try:
+                tok2 = fetch_password(password_url, refresh=True)
+            except Exception as fetch_err:
+                raise _redact_exc(fetch_err, tok) from None
+            if tok2 == tok:
+                raise _token_login_failed(password_url, err, tok) from None
+            try:
+                conn = psycopg2.connect(conn_str, password=tok2, **kwargs)
+            except Exception as err2:
+                raise _token_login_failed(password_url, err2, tok2) from None
+    else:
+        conn = psycopg2.connect(conn_str, **kwargs)
     try:
         conn.set_session(readonly=True, autocommit=False)
     except Exception:

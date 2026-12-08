@@ -368,15 +368,45 @@ pub fn open(url: &str, cfg: &S3Cfg) -> anyhow::Result<Arc<Remote>> {
     register(url, store, cfg.clone())
 }
 
+/// A read-only config on a remote store (a frozen shared tenant's reader, platform-all#1378): open
+/// the object store, as `serve --store` does before it builds its config. The writer opens it through
+/// `Bucket::open`; without this a read-only `run` fails with "no object store registered".
+pub fn open_for_read_only(store_dir: &Path, read_only: bool, cfg: &S3Cfg) -> anyhow::Result<()> {
+    if read_only && is_remote(store_dir) {
+        open(&store_dir.to_string_lossy(), cfg)?;
+    }
+    Ok(())
+}
+
+/// Variables that configure the store's S3 client only: `PGAI_MON_STORE_AWS_ACCESS_KEY_ID`,
+/// `PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY`, `PGAI_MON_STORE_AWS_REGION`, ... (any `AWS_*` name
+/// with this prefix). A managed box gets a key that may only touch its own prefix; host stats
+/// (RDS) read the plain `AWS_*` chain and its region, so the two must not share variables.
+pub const STORE_AWS_PREFIX: &str = "PGAI_MON_STORE_";
+
 /// `AmazonS3Builder::from_env` without the empty variables: Compose passes `AWS_*: ${AWS_*:-}`,
 /// and an empty AWS_ACCESS_KEY_ID would count as a static credential and hide the instance role.
+/// When any `PGAI_MON_STORE_AWS_*` variable is set, the store uses those only (prefix removed)
+/// and ignores every plain `AWS_*` one.
 pub fn s3_builder(vars: impl Iterator<Item = (String, String)>) -> object_store::aws::AmazonS3Builder {
+    let vars: Vec<(String, String)> = vars.filter(|(_, v)| !v.is_empty()).collect();
+    let scoped: Vec<(String, String)> = vars
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix(STORE_AWS_PREFIX)
+                .filter(|k| k.starts_with("AWS_"))
+                .map(|k| (k.to_string(), v.clone()))
+        })
+        .collect();
+    let chosen = if scoped.is_empty() {
+        vars.into_iter().filter(|(k, _)| k.starts_with("AWS_")).collect()
+    } else {
+        scoped
+    };
     let mut b = object_store::aws::AmazonS3Builder::new();
-    for (k, v) in vars {
-        if k.starts_with("AWS_") && !v.is_empty() {
-            if let Ok(key) = k.to_ascii_lowercase().parse() {
-                b = b.with_config(key, v);
-            }
+    for (k, v) in chosen {
+        if let Ok(key) = k.to_ascii_lowercase().parse() {
+            b = b.with_config(key, v);
         }
     }
     b
@@ -1876,6 +1906,42 @@ mod tests {
         assert_eq!(b.get_config_value(&K::AccessKeyId).as_deref(), Some("k"));
     }
 
+    #[test]
+    fn store_scoped_variables_replace_the_aws_chain() {
+        use object_store::aws::AmazonS3ConfigKey as K;
+        let v = |k: &str, v: &str| (k.to_string(), v.to_string());
+        // A managed box on AWS with RDS host stats: the plain AWS_* chain is host stats' (its
+        // region is the database's); the store has its own key and region.
+        let b = s3_builder(
+            [
+                v("AWS_ACCESS_KEY_ID", "host-stats-key"),
+                v("AWS_SECRET_ACCESS_KEY", "host-stats-secret"),
+                v("AWS_SESSION_TOKEN", "host-stats-token"),
+                v("AWS_REGION", "eu-central-1"),
+                v("PGAI_MON_STORE_AWS_ACCESS_KEY_ID", "store-key"),
+                v("PGAI_MON_STORE_AWS_SECRET_ACCESS_KEY", "store-secret"),
+                v("PGAI_MON_STORE_AWS_REGION", "us-east-1"),
+                v("PGAI_MON_STORE", "s3://b/tenants/x"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(b.get_config_value(&K::AccessKeyId).as_deref(), Some("store-key"));
+        assert_eq!(b.get_config_value(&K::SecretAccessKey).as_deref(), Some("store-secret"));
+        assert_eq!(b.get_config_value(&K::Region).as_deref(), Some("us-east-1"));
+        assert_eq!(b.get_config_value(&K::Token), None);
+        // Compose passes the scoped keys empty on boxes without them: the AWS_* chain applies.
+        let b = s3_builder(
+            [
+                v("AWS_REGION", "us-west-2"),
+                v("PGAI_MON_STORE_AWS_ACCESS_KEY_ID", ""),
+                v("PGAI_MON_STORE_AWS_REGION", ""),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(b.get_config_value(&K::AccessKeyId), None);
+        assert_eq!(b.get_config_value(&K::Region).as_deref(), Some("us-west-2"));
+    }
+
     fn data(n: usize) -> Vec<u8> {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         (0..n)
@@ -2267,6 +2333,21 @@ mod tests {
         assert_eq!(l(&r.stats.gets) - g0, 2);
         assert_eq!(l(&r.stats.bytes) - b0, 300_000, "nothing the disk holds");
         assert_eq!(l(&r.stats.demand_gets), 0);
+    }
+
+    #[test]
+    fn a_read_only_config_on_a_remote_store_opens_it() {
+        // found by story F1/F2: the frozen tenant's reader (config, read_only) found no object store
+        let url = "file:///tmp/pgai-mon-test-readonly-remote";
+        let p = Path::new(url);
+        assert!(lookup(&p.join("catalog.json")).is_none());
+        open_for_read_only(p, false, &S3Cfg::default()).unwrap();
+        assert!(
+            lookup(&p.join("catalog.json")).is_none(),
+            "a writer's config opens its bucket itself"
+        );
+        open_for_read_only(p, true, &S3Cfg::default()).unwrap();
+        assert!(lookup(&p.join("catalog.json")).is_some());
     }
 
     #[test]

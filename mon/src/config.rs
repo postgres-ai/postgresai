@@ -78,6 +78,10 @@ pub struct Source {
     pub name: String,
     #[serde(default)]
     pub conn_str: String,
+    /// Optional HTTP(S) endpoint returning `{"token":"..."}` used as the Postgres password
+    /// on every new connection (e.g. `http://instance-jobs:9188/supabase/db-token`).
+    #[serde(default)]
+    pub password_url: Option<String>,
     /// Labels added to every series (pgwatch `custom_tags`). Non-string YAML values are
     /// written as text; null values are left out.
     #[serde(default, deserialize_with = "de_tags")]
@@ -486,6 +490,11 @@ pub struct CollectorCfg {
     pub role_check_interval_s: u64,
     /// Seconds between writes of the collector's own series (pgai_mon_source_up, ...).
     pub self_metrics_interval_s: u64,
+    /// Seeds every job's phase (a shared machine sets it to the tenant id, so tenants do not
+    /// run the same job in the same second). Empty: phases depend on the job name only, as
+    /// before. When set, jobs of an hour or longer are also anchored to the wall clock (see
+    /// `collector.rs`, `Slot`), so a restart neither bunches nor delays them.
+    pub schedule_seed: String,
 }
 impl Default for CollectorCfg {
     fn default() -> Self {
@@ -506,6 +515,7 @@ impl Default for CollectorCfg {
             discovery_interval_s: 120,
             role_check_interval_s: 30,
             self_metrics_interval_s: 15,
+            schedule_seed: String::new(),
             drop_numeric: true,
             query_texts_interval_s: 300,
             objects_interval_s: 600,

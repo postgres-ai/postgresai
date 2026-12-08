@@ -1,10 +1,45 @@
 # SQL dashboards for pgai-mon
 
-`dashboards/` holds the 16 ported dashboards, one per dashboard in `old/config/grafana/dashboards/`.
+`dashboards/` holds the 16 ported dashboards plus the standalone PostgreSQL 19 dashboard, with one ported dashboard per dashboard in `old/config/grafana/dashboards/`.
 They are generated; do not edit them by hand. Each file is one line of JSON, so a recompile
 does not add thousands of lines to a diff; `python3 -m json.tool <file>` prints one for reading. Each keeps the original's panels, layout, units
-and legends, and the original's uid and title, so links and bookmarks keep working. The exception is
-the self-monitoring dashboard (below).
+and legends, and the original's uid and title, so links and bookmarks keep working, except for what
+`compile.py` adds to the original first (`source()`, #566):
+- `ADDED_PANELS`: panels with no original, Dashboard 10's "Invalid indexes" row and table
+  (`../sql/reports/panels/invalid_indexes.sql`); the panels below them move down;
+- `NOT_EXPOSED`: an empty-state text (`noValue`) on the host panels a provider does not expose
+  (Dashboards 01 and 99);
+- an organize transformation in its columns' order on a `TABLE_PANELS` table that has none
+  (Dashboard 8's table stats, Dashboard 10's "Invalid indexes"): Infinity returns the fields of a
+  `format=objects` row in name order.
+
+The exception is the self-monitoring dashboard (below).
+
+## PostgreSQL 19 observability
+
+`pg19.py` writes `Dashboard_15_PostgreSQL_19_pgai_mon.json` (uid
+`postgresql-19-observability`), independently of the legacy parity list. `compile.py`
+also runs this standard-library generator. Its six rows cover lock fast-path overflows
+and waits; query plans, parallel workers and WAL buffers; WAL full-page image bytes
+and share; autovacuum priorities; REPACK/CLUSTER/VACUUM FULL progress; recovery, slot sync and replication.
+Cluster/node/database selectors follow the node overview dashboard. Instance-wide panels
+ignore the database selector. Query-plan/worker totals describe collected statements
+(the collector's bounded top queries), not every statement executed.
+
+Unsupported metrics render **No data**, including generic/custom plans before
+`pg_stat_statements` 1.13. PG 18 can display parallel-worker and WAL-buffer metrics.
+Primary nodes have no recovery state; idle databases have no REPACK rows. Instant tables use a five-minute lookback, except autovacuum scores (ten minutes to
+allow slack around its five-minute collection interval). Finished rewrite operations clear
+at the next collection through staleness markers. Lock/statement/WAL counters use rates;
+rare slot/subscription/conflict events use increases over at least two minutes. Rewrite
+fields remain gauges; scanned percentage is NULL when total blocks is zero. Recovery
+includes byte-offset replay positions, timeline and last transaction timestamp in UTC. Empty/zero WAL denominators produce no FPI percentage. All axes are linear from
+zero, throughput uses IEC units, and panels have no one-sided accent borders.
+
+Regenerate with `python3 mon/grafana/pg19.py`; validate with
+`python3 mon/grafana/test_compile.py` and `pytest tests/grafana_dashboards` with
+`PGAI_MON_BIN` set. The fixture suite executes both populated and absent PG 19 metrics
+through the real SQL endpoint; its synthetic data is not a live workload capture.
 
 ## Self-monitoring
 
@@ -52,12 +87,13 @@ SQL. A variable holding one value is written `${x:sqlstring}`, so Grafana quotes
 quote inside it; a filter matched as a regex is written `'${x:regex}'`. No panel calls the Flask backend
 or the pgwatch Postgres sink: the four tables that did (Dashboard 2's pg_stat_statements table,
 Dashboard 3's query text, Dashboard 8's table stats, Dashboard 10's B-tree bloat) run the SQL in
-`../sql/reports/panels/` (`TABLE_PANELS` in `compile.py`), keeping their column names.
+`../sql/reports/panels/` (`TABLE_PANELS` in `compile.py`), keeping their column names. Dashboard 10's
+"Invalid indexes" table (`ADDED_PANELS`) is one too, with no original.
 
 Compiled PromQL targets begin with `-- pgai-window-v1 from to interval range|instant`.
 pgai-mon expands `$__pgai_*` window parameters into BIGINT literals before cache lookup and
 execution. Equal aligned windows therefore reuse results even when Grafana's raw times move.
-The four raw SQL tables keep their exact bounds. Deploy regenerated dashboards with the matching
+The five raw SQL tables keep their exact bounds. Deploy regenerated dashboards with the matching
 pgai-mon binary; older binaries do not understand these parameters.
 
 The grouped ASH charts use `ash_by.sql`'s `r(k,t,value)` and `names(k,labels)` relations.
@@ -121,8 +157,11 @@ narrow the range or filter, or raise that limit together with Grafana's `GRAFANA
 ## Inputs
 
 - `old/config/grafana/dashboards/Dashboard_<n>_*.json`: the PromQL originals (read only);
+- `compile.py`'s `ADDED_PANELS`, `NOT_EXPOSED` and `TABLE_PANELS`: what it adds to an original
+  before porting it (`source()`; `test_compile.py` holds the emitted dashboards to that);
 - `cases.py`: maps each PromQL target to its ported SQL file and parameters;
-- `../sql/reports/`: the ported SQL (`panels/`: the tables that were not PromQL).
+- `../sql/reports/`: the ported SQL (`panels/`: the tables that were not PromQL, and the added
+  invalid-indexes table).
 
 ## Recompile
 
@@ -150,13 +189,16 @@ python3 mon/grafana/compile.py --probe-url http://127.0.0.1:8765
 #   --target-url URL   the URL baked into targets (default http://pgai-mon:8765/sql?format=objects)
 #   --out DIR          default mon/grafana/dashboards
 
-# also run every emitted query and variable against the probe and compare with the
+# run the parity-compiled queries and variables against the probe and compare with the
 # reference inlining of cases.py (exit 1 on any failure)
 python3 mon/grafana/compile.py --probe-url http://127.0.0.1:8765 --check \
     [--instance cluster,node,db,second_db]
 
-# compile.py also writes the self-monitoring dashboard; alone (no pgai-mon needed):
+# compile.py also writes both standalone dashboards; alone (no pgai-mon needed):
 python3 mon/grafana/self_monitoring.py
+python3 mon/grafana/pg19.py
+# Dashboard 15 SQL execution is covered by tests/grafana_dashboards/test_sql_panels_run.py,
+# not the parity compiler's --check loop.
 
 # offline checks of the emitted JSON (no pgai-mon, no Grafana)
 python3 mon/grafana/test_compile.py

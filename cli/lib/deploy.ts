@@ -394,8 +394,19 @@ export const PRIVATELINK_STEPS: StepDef[] = [
   { key: "ready", label: "Ready" },
 ];
 
-/** The step list of pgai mon deploy for a provider. */
-export const monitoringSteps = (provider: string): StepDef[] => provider === "supabase" ? SUPABASE_STEPS : MONITORING_STEPS;
+/** pgai mon deploy's steps on PostgresAI's shared monitoring machine (platform-all#1378): no box to create. */
+export const SHARED_STEPS: StepDef[] = [
+  { key: "preparing", label: "Prepare the database" },
+  { key: "provisioning", label: "Add it to the shared monitoring machine" },
+  { key: "box", label: "Start monitoring (about 1 min)" },
+  { key: "ready", label: "Ready" },
+];
+
+/** The step list of pgai mon deploy for a provider (on the shared machine: SHARED_STEPS, Supabase's first step kept). */
+export const monitoringSteps = (provider: string, shared = false): StepDef[] =>
+  shared
+    ? provider === "supabase" ? [SUPABASE_STEPS[0], ...SHARED_STEPS.slice(1)] : SHARED_STEPS
+    : provider === "supabase" ? SUPABASE_STEPS : MONITORING_STEPS;
 
 /** DBLab deploy steps, in the order the box reports them. */
 export const DBLAB_STEPS: StepDef[] = [

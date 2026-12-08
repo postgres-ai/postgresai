@@ -65,7 +65,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 pgai \
     && useradd --system --uid 10001 --gid pgai --home-dir /var/lib/pgai-mon --shell /usr/sbin/nologin pgai \
-    && install -d -o pgai -g pgai -m 0750 /var/lib/pgai-mon
+    && install -d -o pgai -g pgai -m 0750 /var/lib/pgai-mon /var/cache/pgai-mon
 COPY --from=build /out/pgai-mon /usr/local/bin/pgai-mon
 COPY mon/metrics.yml /etc/pgai-mon/metrics.yml
 COPY mon/docker/pgai-mon.yml /etc/pgai-mon/pgai-mon.yml
@@ -75,6 +75,13 @@ COPY mon/sql/macros.sql /usr/share/pgai-mon/macros.sql
 # (sslrootcert=/etc/ssl/certs/rds-global-bundle.pem). A host bind mount still overrides it.
 # The reporter image ships the same file.
 COPY reporter/certs/rds-global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem
+# Supabase's root CA (Supabase Root 2021 CA, published by Supabase). pgconn.rs uses both
+# bundles for verify-ca and verify-full to RDS and Supabase direct hosts without an sslrootcert,
+# and a shared machine's tenants get verify-full on these hosts (PGAI_MON_MIN_SSLMODE).
+COPY reporter/certs/supabase-prod-ca-2021.pem /etc/ssl/certs/supabase-prod-ca-2021.pem
+# Supabase Root 2021 CA for Database Token Access verify-full connections
+# (source: https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt).
+COPY reporter/certs/supabase-prod-ca-2021.crt /etc/ssl/certs/supabase-prod-ca-2021.crt
 # Fails the build if the binary cannot load here (glibc, libstdc++).
 RUN /usr/local/bin/pgai-mon --version
 

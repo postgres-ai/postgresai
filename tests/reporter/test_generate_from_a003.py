@@ -99,6 +99,7 @@ def test_generate_d004_from_a003_with_missing_settings(generator) -> None:
 @pytest.mark.unit
 def test_generate_f001_from_a003(generator, sample_a003_report) -> None:
     """Test F001 report generation from A003."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     report = generator.generate_f001_from_a003(
         sample_a003_report,
         node_name="node-01"
@@ -120,6 +121,7 @@ def test_generate_f001_from_a003(generator, sample_a003_report) -> None:
 @pytest.mark.unit
 def test_generate_f001_from_a003_with_missing_settings(generator) -> None:
     """Test F001 generation when A003 has no autovacuum settings."""
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     a003_report = {
         "check_id": "A003",
         "results": {
@@ -223,6 +225,7 @@ def test_generate_from_a003_with_empty_results(generator) -> None:
     d004 = generator.generate_d004_from_a003(empty_a003)
     assert d004["checkId"] == "D004"
 
+    generator._query_range_or_none = lambda *a, **k: []  # F001's hourly worker pool: no readings, no network
     f001 = generator.generate_f001_from_a003(empty_a003)
     assert f001["checkId"] == "F001"
 

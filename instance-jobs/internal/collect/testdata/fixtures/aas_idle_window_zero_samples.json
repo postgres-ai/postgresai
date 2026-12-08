@@ -1,0 +1,117 @@
+{
+  "description": "An idle node: no session was active at any sample, so the only series is the sampler's own row, CPU*:CPU* at 0 with no query_id, at every slot (postgres-ai/postgresai#565: the sampler counts its own session as 0 and keeps its row). present = 10 > 0, so the window is STORED as AAS 0, not skipped for density as an outage. The blank query_id rows are dropped, CPU* never enters top_events, and no query text is looked up.",
+  "now": "2026-09-16T01:00:00Z",
+  "kind": "aas_collect",
+  "args": {
+    "project_id": 1,
+    "cluster_name": "c1",
+    "node_name": "n1",
+    "vcpus": 4,
+    "granularity": "day",
+    "period_start": "2026-09-16T00:00:00Z",
+    "period_end": "2026-09-16T00:10:00Z",
+    "window_start": "2026-09-16T00:00:00Z",
+    "pin": "2026-09-16T00:09:59Z"
+  },
+  "expect_window": {
+    "start": 1789516800,
+    "end": 1789517400,
+    "step": 60
+  },
+  "responses": {
+    "aas_per_type": {
+      "columns": ["wait_event_type", "vals"],
+      "types": ["VARCHAR", "DOUBLE[]"],
+      "rows": [["CPU*", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+      "row_count": 1,
+      "truncated": false
+    },
+    "aas_total": {
+      "columns": ["vals"],
+      "types": ["DOUBLE[]"],
+      "rows": [[[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+      "row_count": 1,
+      "truncated": false
+    },
+    "aas_per_event": {
+      "columns": ["wait_event_type", "wait_event", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [["CPU*", "CPU*", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+      "row_count": 1,
+      "truncated": false
+    },
+    "aas_per_query_id_total": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [["", "postgres", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+      "row_count": 1,
+      "truncated": false
+    },
+    "aas_per_query_id_io": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [],
+      "row_count": 0,
+      "truncated": false
+    },
+    "aas_per_query_id_ipc": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [],
+      "row_count": 0,
+      "truncated": false
+    },
+    "aas_per_query_id_lock": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [],
+      "row_count": 0,
+      "truncated": false
+    },
+    "aas_per_query_id_lwlock": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [],
+      "row_count": 0,
+      "truncated": false
+    },
+    "aas_per_query_id_cpu": {
+      "columns": ["query_id", "datname", "vals"],
+      "types": ["VARCHAR", "VARCHAR", "DOUBLE[]"],
+      "rows": [["", "postgres", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+      "row_count": 1,
+      "truncated": false
+    },
+    "aas_observation": {
+      "columns": ["vals"],
+      "types": ["DOUBLE[]"],
+      "rows": [],
+      "row_count": 0,
+      "truncated": false
+    }
+  },
+  "expected": {
+    "outcome": "ok",
+    "result": {
+      "checkId": "AAS",
+      "results": {
+        "n1": {
+          "data": {
+            "cluster_name": "c1",
+            "vcpus": 4,
+            "aas_avg": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_worst1m": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_p99": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "aas_p999": {"total": 0, "io": 0, "ipc": 0, "lock": 0, "lwlock": 0, "cpu": 0},
+            "top_events_worst1m": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_events_p99": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_events_p999": {"io": [], "ipc": [], "lock": [], "lwlock": []},
+            "top_queryids_worst1m": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []},
+            "top_queryids_p99": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []},
+            "top_queryids_p999": {"total": [], "io": [], "ipc": [], "lock": [], "lwlock": [], "cpu": []}
+          }
+        }
+      }
+    }
+  }
+}

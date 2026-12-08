@@ -38,7 +38,7 @@ __version__ = "1.0.2"
 #
 # MUST stay identical to CONTRACT_VERSION in cli/lib/checkup.ts. A cross-language
 # test (cli/test/contract-version.test.ts) asserts the two sources cannot drift.
-CONTRACT_VERSION = "1.3.0"
+CONTRACT_VERSION = "1.12.0"
 
 import requests
 import json
@@ -329,6 +329,15 @@ class PostgresReportGenerator:
     F002_CRITICAL_AGE = 1_000_000_000
     F002_FAILSAFE_HIGH_PCT = 80
     F002_TABLE_LIMIT_PER_AGE = 50
+    # F002's window (CheckupLoop F002-O2, postgres-ai/postgresai#549): the queries CheckupLoop asked
+    # the monitoring box (7 days at a 1 h step), scoped to the node.
+    F002_WINDOW_SECONDS = 7 * 86400
+    F002_WINDOW_STEP_SECONDS = 3600
+    F002_WINDOW_SERIES = (
+        ("xid_age", "pgwatch_pg_database_wraparound_age_datfrozenxid"),
+        ("txid_current", "pgwatch_pg_txid_current"),
+        ("mxid_age", "pgwatch_pg_database_wraparound_age_datminmxid"),
+    )
 
     WAIT_EVENT_SAMPLING_NOTE = (
         "Counts stored active-session gauge observations. Values depend on the "
@@ -860,7 +869,33 @@ class PostgresReportGenerator:
         """
         logger.info(f"Generating A002 Version Information report for cluster='{cluster}', node_name='{node_name}'...")
         version_info = self._get_postgres_version_info(cluster, node_name)
-        return self.format_report_data("A002", {"version": version_info}, node_name)
+        return self.format_report_data(
+            "A002", {"version": version_info, **self._a002_versions_window(cluster, node_name)}, node_name)
+
+    def _a002_versions_window(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The server_version_num values the node reported over F001_WINDOW (CheckupLoop A013-O1:
+        one value means the minor version was stable), or why they could not be read."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        failed = False
+        seen: set = set()
+        # Both label schemas, as _get_postgres_version_info reads them; a box whose labels changed
+        # inside the window has values under each.
+        for name, value in (("setting_name", "setting_value"), ("tag_setting_name", "tag_setting_value")):
+            reply = self.query_instant(
+                f'count by ({value}) (max_over_time(pgwatch_settings_configured'
+                f'{{{sel}, {name}="server_version_num"}}[{self.F001_WINDOW}]))')
+            if reply.get('status') != 'success':
+                failed = True
+                continue
+            seen |= {str((row.get('metric') or {}).get(value) or '')
+                     for row in (reply.get('data') or {}).get('result') or []} - {''}
+        # A failed query may have held another version: a partial set would read as "stable".
+        if seen and not failed:
+            return {"server_version_nums_in_window": sorted(seen, key=lambda v: (len(v), v)),
+                    "versions_window_seconds": self.F001_WINDOW_SECONDS}
+        return {"versions_window_error": "the monitoring query failed" if failed
+                else "monitoring has no server_version_num reading in the window"}
 
     def generate_a003_settings_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """
@@ -975,6 +1010,13 @@ class PostgresReportGenerator:
             postgres_version=self._get_postgres_version_info(cluster, node_name),
         )
 
+    def _node_source(self, cluster: str, node_name: str):
+        src = next((s for s in read_sources(self.sources_path)
+                    if s["cluster"] == cluster and s["node_name"] == node_name and s["conn_str"]), None)
+        if src is None:
+            return None, None
+        return src["conn_str"], src.get("password_url")
+
     def generate_a005_extensions_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """
         Generate A005 Extensions report: catalog facts of every database of the node.
@@ -986,19 +1028,20 @@ class PostgresReportGenerator:
         (postgresai#474). See reporter/a005.py.
         """
         logger.info(f"Generating A005 Extensions report for cluster='{cluster}', node_name='{node_name}'...")
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             result = a005_facts.unreachable_node(RuntimeError("no connection for this node in the sources file"))
         else:
             try:
-                result = a005_facts.node_facts(conn_str)
+                result = a005_facts.node_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 result = a005_facts.unreachable_node(err, conn_str)
                 logger.warning(f"A005: node {node_name} not read: {result['data']['logical_slots_error']}")
         # The chart data CheckupLoop drew from live queries, from monitoring (postgresai#534): beside
         # `data`, never in it (the CLI's twin writes `data` alone).
         result.update(self._kblocks_node(cluster, node_name, self._run_timeline()))
+        result.update(self._a005_database_sizes(cluster, node_name, self._run_timeline()))
         return self._attach_scrape_targets(self.format_report_data("A005", {node_name: result}, node_name), cluster)
 
     def generate_d001_logging_report(self, a003_report: Dict[str, Any], cluster: str = "local",
@@ -1020,13 +1063,13 @@ class PostgresReportGenerator:
                     if re.match(d001_facts.SETTING_PATTERN, name)}
         facts: Dict[str, Any] = {}
 
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             facts["node_error"] = "no connection for this node in the sources file"
         else:
             try:
-                facts.update(d001_facts.catalog_facts(conn_str))
+                facts.update(d001_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 facts["node_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str))
                 logger.warning(f"D001: node {node_name} not read: {facts['node_error']}")
@@ -1072,6 +1115,45 @@ class PostgresReportGenerator:
         if version:
             node_result["postgres_version"] = version
         return self.format_report_data("D001", {node_name: node_result}, node_name)
+
+    #: G003-S2's series, as CheckupLoop asked the box for it: the blocked/blocking session pairs
+    #: (lock-wait series) with a sample in the hour before each point; 0 when there were none.
+    G003_HOURLY_QUERY = 'count(max_over_time(pgwatch_lock_waits_blocked_ms{{{where}}}[1h])) or vector(0)'
+    G003_HOURLY_STEP_SECONDS = 3600
+
+    def _g003_lock_waits_hourly(self, where: str, end: datetime) -> Dict[str, Any]:
+        """The session pairs (lock-wait series, not lock_waits.pairs' statement pairs) in the hour before
+        each point, every whole hour of the G003 window up to ``end`` rounded down to the hour, as
+        ``[unix_seconds, pairs]`` points: ``hourly``, or ``hourly_error`` when a query failed or answered
+        part of the window (never a partial window). One range query a day, (end - (n+1)d, end - nd] of
+        the rounded end, as the pairs themselves (#530): one lock-wait series per blocked/blocker pair
+        is too many for one 7-day query."""
+        query = self.G003_HOURLY_QUERY.format(where=where)
+        step = self.G003_HOURLY_STEP_SECONDS
+        # Whole hours, as the box answers the 7-day question: VictoriaMetrics (and pgai-mon, which copies
+        # it) aligns a range of 50 or more points to the step, but leaves a shorter one, such as a day of
+        # hours, where it was asked.
+        end = datetime.fromtimestamp(int(end.timestamp()) // step * step, timezone.utc)
+        points: Dict[int, int] = {}
+        for n in range(self.G003_WINDOW_DAYS):
+            day_end = end - timedelta(days=n)
+            series = self._query_range_or_none(query, day_end - timedelta(days=1) + timedelta(seconds=step),
+                                               day_end, step=f"{step}s")
+            if series is None:
+                return {"hourly_error": "the monitoring query failed"}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError, IndexError, KeyError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):
+                        points[int(ts)] = max(points.get(int(ts), 0), int(number))
+        if len(points) != self.G003_WINDOW_DAYS * 86400 // step:  # a day answered without some of its hours
+            return {"hourly_error": "monitoring answered part of the window"}
+        return {"hourly": {"window_seconds": self.G003_WINDOW_DAYS * 86400, "step_seconds": step,
+                           "pairs": [[ts, points[ts]] for ts in sorted(points)]}}
 
     def generate_g003_timeouts_report(self, a003_report: Dict[str, Any], cluster: str = "local",
                                       node_name: str = "node-01") -> Dict[str, Any]:
@@ -1120,47 +1202,62 @@ class PostgresReportGenerator:
         else:
             data["deadlock_window"] = window
 
-            def per_day() -> Tuple[Optional[List[List[Dict[str, Any]]]], Optional[List[List[Dict[str, Any]]]]]:
-                """max_over_time and tmax_over_time over each day of the window, (t - (n+1)d, t - nd]:
-                one series per blocked/blocker pair, too many for one 7-day query (#530). A day's two
-                queries run back to back, so both see (nearly) the same day: each query is evaluated
-                at its own "now". The maxima are None if a day failed, the times None if a day's
-                tmax failed."""
-                maxima: List[List[Dict[str, Any]]] = []
-                times: Optional[List[List[Dict[str, Any]]]] = []
-                for n in range(self.G003_WINDOW_DAYS):
-                    sel = f'pgwatch_lock_waits_blocked_ms{{{where}}}[1d]{f" offset {n}d" if n else ""}'
-                    rows = latest(f'max_over_time({sel})')
-                    if rows is None:
-                        return None, None
-                    maxima.append(rows)
-                    if times is not None:
-                        at_rows = latest(f'tmax_over_time({sel})')
-                        times = None if at_rows is None else times + [at_rows]
-                return maxima, times
+        def per_day() -> Tuple[Optional[List[List[Dict[str, Any]]]], Optional[List[List[Dict[str, Any]]]]]:
+            """max_over_time and tmax_over_time over each day of the window, (t - (n+1)d, t - nd]:
+            one series per blocked/blocker pair, too many for one 7-day query (#530). A day's two
+            queries run back to back, so both see (nearly) the same day: each query is evaluated
+            at its own "now". The maxima are None if a day failed, the times None if a day's
+            tmax failed."""
+            maxima: List[List[Dict[str, Any]]] = []
+            times: Optional[List[List[Dict[str, Any]]]] = []
+            for n in range(self.G003_WINDOW_DAYS):
+                sel = f'pgwatch_lock_waits_blocked_ms{{{where}}}[1d]{f" offset {n}d" if n else ""}'
+                rows = latest(f'max_over_time({sel})')
+                if rows is None:
+                    return None, None
+                maxima.append(rows)
+                if times is not None:
+                    at_rows = latest(f'tmax_over_time({sel})')
+                    times = None if at_rows is None else times + [at_rows]
+            return maxima, times
 
-            longest_days, at_days = None, None
-            if major.isdigit() and int(major) < 14:  # the metric has SQL from 14 (metrics.yml lock_waits)
-                data["lock_waits_error"] = f"the lock-wait metric needs PostgreSQL 14; this is {major}"
-            else:
-                longest_days, at_days = per_day()
-                if longest_days is None:
-                    data["lock_waits_error"] = "the monitoring query failed"
-            if longest_days is not None:
-                longest, at = g003_facts.combine_days(longest_days, at_days)
-                texts: Dict[str, str] = {}
-                if longest:
-                    for queries in self.get_queryid_queries_from_sink(cluster=cluster, node_name=node_name).values():
-                        texts.update(queries)
-                data["lock_waits"] = g003_facts.lock_waits(longest, at, window=window, query_text=texts.get)
+        # Lock waits do not wait for the deadlock counter's window: a box's first upload (one reading, or
+        # readings inside the current hour that an hourly grid does not show) has lock waits too, and they
+        # are then over the window asked. With no reading at all, monitoring has nothing yet, and "no lock
+        # waits" would be written as none. An instant query decides it: a failed range query reads as no
+        # readings, and CheckupLoop takes "no readings yet" as final (it then asks the box nothing).
+        longest_days, at_days = None, None
+        readings = None
+        if not (major.isdigit() and int(major) < 14):
+            readings = latest(f'count(last_over_time(pgwatch_db_stats_deadlocks{{{where}}}[{self.G003_WINDOW_DAYS}d]))')
+        if major.isdigit() and int(major) < 14:  # the metric has SQL from 14 (metrics.yml lock_waits)
+            data["lock_waits_error"] = f"the lock-wait metric needs PostgreSQL 14; this is {major}"
+        elif readings is None:
+            data["lock_waits_error"] = "the monitoring query failed"
+        elif not readings:
+            data["lock_waits_error"] = "monitoring has no readings yet"
+        else:
+            longest_days, at_days = per_day()
+            if longest_days is None:
+                data["lock_waits_error"] = "the monitoring query failed"
+        if longest_days is not None:
+            longest, at = g003_facts.combine_days(longest_days, at_days)
+            texts: Dict[str, str] = {}
+            if longest:
+                for queries in self.get_queryid_queries_from_sink(cluster=cluster, node_name=node_name).values():
+                    texts.update(queries)
+            asked = {"start": g003_facts._iso(start.timestamp()), "end": g003_facts._iso(end.timestamp()),
+                     "days": float(self.G003_WINDOW_DAYS)}
+            data["lock_waits"] = g003_facts.lock_waits(longest, at, window=window or asked, query_text=texts.get)
+            data["lock_waits"].update(self._g003_lock_waits_hourly(where, end))
 
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             data["roles_error"] = "no connection for this node in the sources file"
         else:
             try:
-                data.update(g003_facts.catalog_facts(conn_str))
+                data.update(g003_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 data["roles_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str))
                 logger.warning(f"G003: node {node_name} not read: {data['roles_error']}")
@@ -1837,6 +1934,7 @@ class PostgresReportGenerator:
     # and idx_scan only grows, so an index in every reading had no scans in between.
     H002_LOOKBACK = "35d"
     H002_STEP = "1h"
+    H002_COLLECTION_INTERVAL = 7200  # unused_indexes cadence in mon/metrics.yml
 
     @staticmethod
     def _h002_utc(epoch: float) -> str:
@@ -1853,6 +1951,38 @@ class PostgresReportGenerator:
                      m.get('index_name', 'unknown'))] = float(row['value'][1])
             except (KeyError, IndexError, TypeError, ValueError):
                 continue
+        return out
+
+    def _h002_index_resets(self, selector: str) -> Dict[Tuple[str, str, str], float]:
+        """Latest per-(schema, table, index) PG19 reset epochs, querying candidates first.
+
+        The all-index fallback is top-100 by scan count, so it can omit unused
+        candidates. The requested stat_user_indexes name supports external sinks.
+        """
+        out: Dict[Tuple[str, str, str], float] = {}
+        for metric in ("pgwatch_unused_indexes_stats_reset",
+                       "pgwatch_pg_stat_all_indexes_stats_reset",
+                       "pgwatch_stat_user_indexes_stats_reset"):
+            result = self.query_instant(f'last_over_time({metric}{{{selector}}}[3h])')
+            if result.get("status") != "success":
+                continue
+            metric_resets: Dict[Tuple[str, str, str], float] = {}
+            for row in (result.get("data") or {}).get("result") or []:
+                labels = row.get("metric") or {}
+                key = (labels.get("schemaname", labels.get("schema_name")),
+                       labels.get("relname", labels.get("table_name")),
+                       labels.get("indexrelname", labels.get("index_name")))
+                try:
+                    epoch = float(row["value"][1])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                # NULL/zero means never reset; the aggregate tail is not an index.
+                if all(key) and "$other$" not in key and math.isfinite(epoch) and epoch > 0:
+                    metric_resets[key] = max(metric_resets.get(key, 0), epoch)
+            for key, epoch in metric_resets.items():
+                # The all-index metric can observe a second reset before the
+                # slower candidate metric; never discard a newer known reset.
+                out[key] = max(out.get(key, 0), epoch)
         return out
 
     def _h002_scan_window(self, first_zero: Dict[Tuple[str, str, str], float],
@@ -1957,6 +2087,7 @@ class PostgresReportGenerator:
 
         unused_indexes_by_db = {}
         collected = bool(databases)  # every database needs source rows to support an all-clear
+        lookback_start = time.time() - int(self.H002_LOOKBACK.rstrip("d")) * 86400
         for db_name in databases:
             # Get index definitions from Postgres sink database for this specific database
             index_definitions = self.get_index_definitions_from_sink(db_name)
@@ -1989,6 +2120,8 @@ class PostgresReportGenerator:
             first_zero = self._h002_index_values(
                 f'min_over_time(timestamp(pgwatch_unused_indexes_idx_scan{{{db_sel}}})[{self.H002_LOOKBACK}:{self.H002_STEP}])')
 
+            index_resets = self._h002_index_resets(db_sel)
+
             unused_indexes = []
             db_collected = unused_result.get('status') == 'success' and bool(unused_result.get('data', {}).get('result'))
             collected = collected and db_collected
@@ -2000,6 +2133,21 @@ class PostgresReportGenerator:
                     reason = item['metric'].get('reason', 'Unknown')
                     if is_system_schema(schema_name):
                         continue  # #345: never recommend dropping system-catalog indexes
+
+                    key = (schema_name, table_name, index_name)
+                    reset = index_resets.get(key)
+                    # Include a reset just before the first reading at the lookback edge.
+                    reset_bound = lookback_start
+                    if key in first_zero:
+                        reset_bound = min(reset_bound, first_zero[key] - self.H002_COLLECTION_INTERVAL)
+                    if reset is not None and reset > reset_bound:
+                        # A zero counter after a reset in the lookback is not evidence of
+                        # disuse. An index in use is listed only after its reset, and PG19
+                        # sets the database reset to the same time, so neither bounds it.
+                        # Do not turn excluded candidates into an all-clear.
+                        collected = False
+                        first_zero.pop(key, None)
+                        continue
 
                     # Get the index size from the metric value
                     index_size_bytes = float(item['value'][1]) if item.get('value') else 0
@@ -2014,7 +2162,6 @@ class PostgresReportGenerator:
                     # Index definition: the sink, else the metric's own label
                     index_definition = (index_definitions.get(index_name) or item['metric'].get('index_definition')
                                         or "Definition not available")
-                    key = (schema_name, table_name, index_name)
                     fk_value, btree_value = supports_fk.get(key), is_btree.get(key)
 
                     index_data = {
@@ -2444,12 +2591,12 @@ class PostgresReportGenerator:
         facts: Dict[str, Any] = {}
         conn_str = None
         try:
-            conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                             if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+            conn_str, password_url = self._node_source(cluster, node_name)
             if conn_str is None:
                 facts["node_error"] = "no connection for this node in the sources file"
             else:
-                facts.update(d004_facts.catalog_facts(conn_str))
+                facts.update(d004_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
         except Exception as err:  # the node: recorded in the file, the run and the other reports go on
             facts["node_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str) if conn_str else None)
             logger.warning(f"D004: node {node_name} not read: {facts['node_error']}")
@@ -2684,11 +2831,52 @@ class PostgresReportGenerator:
             node.update(self._f001_window_facts(cluster, node_name))
             if "autovacuum_tables" in node or "autovacuum_runs_top" in node:
                 node["autovacuum_runs_window_seconds"] = self.F001_WINDOW_SECONDS
+            node.update(self._f001_workers_hourly(cluster, node_name))
         return report
 
     #: F001 window for worker history, runs and settings stability (protocols F001-O1, O3).
     F001_WINDOW = "7d"
     F001_WINDOW_SECONDS = 7 * 86400
+    #: The worker pool over the window, per hour (protocols F001-S2 "Autovacuum worker pool — active
+    #: vs max", F001-O4 "a low mean does not exclude peaks"; postgres-ai/platform-all#1303):
+    #: key -> the hourly query of the node's series.
+    F001_HOURLY_STEP_SECONDS = 3600
+    F001_HOURLY_SERIES = (
+        ("active_peak", "max(max_over_time(pgwatch_pg_autovacuum_workers_active_workers{{{sel}}}[1h]))"),
+        ("active_mean", "avg(avg_over_time(pgwatch_pg_autovacuum_workers_active_workers{{{sel}}}[1h]))"),
+        ("max_workers", "max(max_over_time(pgwatch_pg_autovacuum_workers_max_workers{{{sel}}}[1h]))"),
+    )
+
+    def _f001_workers_hourly(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The node's busy autovacuum workers per hour over F001_WINDOW (the hour's peak and mean)
+        and the limit (``max_workers``), as ``[unix_seconds, value]`` points, each point the end of its
+        hour: ``autovacuum_workers_hourly``, or ``autovacuum_workers_hourly_error`` when a query
+        failed (never a partial window). A series with no reading is an empty list."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=self.F001_WINDOW_SECONDS)
+        hourly: Dict[str, Any] = {"window_seconds": self.F001_WINDOW_SECONDS,
+                                  "step_seconds": self.F001_HOURLY_STEP_SECONDS}
+        for key, query in self.F001_HOURLY_SERIES:
+            series = self._query_range_or_none(query.format(sel=sel), start, end,
+                                               step=f"{self.F001_HOURLY_STEP_SECONDS}s")
+            if series is None:
+                return {"autovacuum_workers_hourly_error": "the monitoring query failed"}
+            points: Dict[int, float] = {}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    if not (isinstance(pair, list) and len(pair) == 2):
+                        continue
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):
+                        points[int(ts)] = int(number) if number.is_integer() else round(number, 4)
+            hourly[key] = [[ts, points[ts]] for ts in sorted(points)]
+        return {"autovacuum_workers_hourly": hourly}
     #: Per-table rows kept: tables of 1 GiB or more (F001 assessed scope) and
     #: tables with dead tuples, the most overdue first. autovacuum_scope has the
     #: full counts.
@@ -3045,8 +3233,60 @@ class PostgresReportGenerator:
                            "failsafe_high_pct": self.F002_FAILSAFE_HIGH_PCT,
                            "table_limit_per_age": self.F002_TABLE_LIMIT_PER_AGE},
             "conclusions": conclusions, "recommendations": recommendations,
+            **self._f002_wraparound_window(cluster, node_name),
         }
         return self.format_report_data("F002", data, node_name, postgres_version=pg_version)
+
+    def _f002_wraparound_window(self, cluster: str, node_name: str) -> Dict[str, Any]:
+        """The node's oldest-database XID age, transaction ID counter and oldest-database MultiXact
+        age, hourly over the last 7 days (CheckupLoop F002-O2: the IDs used a day come from the
+        counter, the trend and falls from the age): `wraparound_window`, or `wraparound_window_error`
+        when a query failed (never a partial window). A series with no reading is an empty list."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"'
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=self.F002_WINDOW_SECONDS)
+        window: Dict[str, Any] = {"window_seconds": self.F002_WINDOW_SECONDS,
+                                  "step_seconds": self.F002_WINDOW_STEP_SECONDS}
+        for key, metric in self.F002_WINDOW_SERIES:
+            series = self._query_range_or_none(f"max({metric}{{{sel}}})", start, end,
+                                               step=f"{self.F002_WINDOW_STEP_SECONDS}s")
+            if series is None:
+                return {"wraparound_window_error": "the monitoring query failed"}
+            points: Dict[int, int] = {}
+            for item in series:
+                values = item.get("values") if isinstance(item, dict) else None
+                for pair in values if isinstance(values, list) else []:
+                    if not (isinstance(pair, list) and len(pair) == 2):
+                        continue
+                    try:
+                        ts, number = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(ts) and math.isfinite(number):  # a standby's counter is NaN
+                        points[int(ts)] = int(number)
+            window[key] = [[ts, points[ts]] for ts in sorted(points)]
+        return {"wraparound_window": window}
+
+    def _query_range_or_none(self, query: str, start_time: datetime, end_time: datetime,
+                             step: str) -> Optional[List[Dict[str, Any]]]:
+        """A range query's result, or None when it failed (query_range answers [] then too, which
+        would read as "no readings")."""
+        if self.mon:
+            return self.mon.query_range_or_none(query, start_time.timestamp(), end_time.timestamp(), step)
+        params = {'query': query, 'start': start_time.timestamp(), 'end': end_time.timestamp(), 'step': step}
+        try:
+            response = requests.get(f"{self.base_url}/query_range", params=params, auth=self.auth, timeout=30)
+            result = response.json() if response.status_code == 200 else {"status": response.status_code}
+        except Exception as e:
+            logger.error(f"Range query error: {e}")
+            return None
+        data = result.get('data') if isinstance(result, dict) else None
+        rows = data.get('result') if isinstance(data, dict) else None
+        if not isinstance(result, dict) or result.get('status') != 'success' or not isinstance(rows, list):
+            logger.error(f"Range query failed: {str(result)[:200]}")
+            return None
+        return rows
 
     def generate_f005_btree_bloat_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """
@@ -3077,6 +3317,11 @@ class PostgresReportGenerator:
                 database_sizes[db_name] = size_bytes
 
         bloated_indexes_by_db = {}
+        # The bloat window's end, the run's (_run_window_end: the same for every node and database), on a
+        # multiple of the step: every entry gets the same stamps (VictoriaMetrics aligns them itself, Prometheus
+        # does not), and CheckupLoop ranks them together at each step.
+        step = self.F005_WINDOW_STEP_SECONDS
+        window_end = self._run_window_end() // step * step
         for db_name in databases:
             # Fetch last vacuum timestamp per table (from pg_stat_all_tables) so we can attach it to indexes.
             last_vacuum_query = (
@@ -3256,6 +3501,7 @@ class PostgresReportGenerator:
             history = self._f004_history(cluster, node_name, db_name, metric="pgwatch_pg_btree_bloat_bloat_size")
             if history:
                 bloated_indexes_by_db[db_name]["history"] = history
+            bloated_indexes_by_db[db_name].update(self._f005_bloat_window(cluster, node_name, db_name, window_end))
             traffic = self._f005_traffic_by_hour(cluster, node_name, db_name)
             if traffic:
                 bloated_indexes_by_db[db_name]["traffic_by_hour_utc"] = traffic
@@ -3270,6 +3516,49 @@ class PostgresReportGenerator:
     #: The tables F005 carries facts for: those of the indexes with the most estimated bloat.
     F005_FACT_INDEXES = 10
     F005_TRAFFIC_DAYS = 7
+    #: F005-S1: the top indexes by estimated bloat at each step over F004_WINDOW, ranked per database
+    #: (CheckupLoop ranks databases and nodes together again for its chart; postgres-ai/postgresai#559).
+    F005_WINDOW_TOP = 5
+    F005_WINDOW_STEP_SECONDS = 3 * 3600
+
+    def _f005_bloat_window(self, cluster: str, node_name: str, db_name: str, end_s: int) -> Dict[str, Any]:
+        """The database's F005_WINDOW_TOP indexes with the most estimated bloat at each step of
+        F005_WINDOW_STEP_SECONDS over F004_WINDOW (protocols F005-S1), as ``bloat_window``: per index
+        its ``[unix_seconds, bytes]`` points, only at the steps where it was in the top; or
+        ``bloat_window_error`` when the query failed (never a partial window). Label variants of one
+        index (such as sys_id) are merged first; catalog indexes (F006) and pgwatch's ``$other$`` row
+        are left out, as in CheckupLoop's query."""
+        _esc = self._escape_promql_label
+        sel = (f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", datname="{_esc(db_name)}", '
+               'schemaname!~"[$]other[$]|pg_catalog|information_schema|pg_toast"')
+        query = (f'topk({self.F005_WINDOW_TOP}, max by (schemaname, tblname, idxname) '
+                 f'(last_over_time(pgwatch_pg_btree_bloat_bloat_size{{{sel}}}[3h])))')
+        end = datetime.fromtimestamp(end_s, timezone.utc)  # on a step (generate_f005_btree_bloat_report)
+        rows = self._query_range_or_none(query, end - timedelta(seconds=self.F004_WINDOW_SECONDS), end,
+                                         step=f"{self.F005_WINDOW_STEP_SECONDS}s")
+        if rows is None:
+            return {"bloat_window_error": "the monitoring query failed"}
+        indexes: Dict[tuple, Dict[int, int]] = {}
+        for row in rows:
+            metric = (row.get('metric') if isinstance(row, dict) else None) or {}
+            values = row.get('values') if isinstance(row, dict) else None
+            points = indexes.setdefault(
+                (metric.get('schemaname', ''), metric.get('tblname', ''), metric.get('idxname', '')), {})
+            for pair in values if isinstance(values, list) else []:
+                if not (isinstance(pair, list) and len(pair) == 2):
+                    continue
+                try:
+                    ts, number = float(pair[0]), float(pair[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(ts) and math.isfinite(number):
+                    points[int(ts)] = int(round(number))
+        return {"bloat_window": {
+            "window_seconds": self.F004_WINDOW_SECONDS, "step_seconds": self.F005_WINDOW_STEP_SECONDS,
+            "top": self.F005_WINDOW_TOP,
+            "indexes": [{"schema_name": key[0], "table_name": key[1], "index_name": key[2],
+                         "points": [[ts, points[ts]] for ts in sorted(points)]}
+                        for key, points in sorted(indexes.items()) if points]}}
 
     def _f005_index_series(self, query: str) -> Optional[Dict[tuple, float]]:
         """One value per (schema, table, index) of a btree bloat query; None when it failed."""
@@ -3363,7 +3652,7 @@ class PostgresReportGenerator:
             key = (index.get('schema_name', ''), index.get('table_name', ''))
             tables.setdefault(key, {"schema_name": key[0], "table_name": key[1]})
         rows = list(tables.values())
-        self._f004_add_table_facts(rows, cluster, node_name, db_name)
+        self._f004_add_table_facts(rows, cluster, node_name, db_name, window_start=False)
         for row in rows:  # those two are the table's heap estimate: F004's, not this report's
             row.pop("bloat_size_min_in_window_bytes", None)
             row.pop("bloat_size_max_in_window_bytes", None)
@@ -3942,14 +4231,15 @@ class PostgresReportGenerator:
         return out
 
     def _f004_add_table_facts(self, tables: List[Dict[str, Any]], cluster: str, node_name: str,
-                              db_name: str) -> None:
+                              db_name: str, window_start: bool = True) -> None:
         """Per bloated table, what tells dead tuples from free space and why
         autovacuum did not clean them (protocols F004-O2, C2): live and dead
         tuples, the table's own autovacuum trigger, vacuum runs and writes over
         F004_WINDOW, seconds since its last vacuum (manual or auto), whether
         autovacuum is off on it, its heap and TOAST size, and the estimate's
-        lowest and highest value over the window. A key is null when its series
-        is missing (pgwatch table_stats covers the top 100 tables per database)."""
+        lowest and highest value over the window, and (``window_start``) the estimate at the
+        window's start. A key is null when its series is missing (pgwatch table_stats
+        covers the top 100 tables per database)."""
         if not tables:
             return
         _esc = self._escape_promql_label
@@ -4001,6 +4291,7 @@ class PostgresReportGenerator:
                 f'max_over_time(pgwatch_pg_table_bloat_bloat_size{{{sel}}}[{win}])', bloat),
         }
         since = self._f004_series(last("seconds_since_last_vacuum", "min"), *stats)  # the latest vacuum
+        start = self._f004_window_start(cluster, node_name, db_name) if window_start else {}
         off = get(last("no_autovacuum"), stats)
         sizes = facts["table_size_bytes"]
         for table in tables:
@@ -4022,6 +4313,27 @@ class PostgresReportGenerator:
             # only where table_stats covers the table (a size row), else unknown.
             table["vacuum_recorded"] = (key in since) if since is not None and key in sizes else None
             table["autovacuum_disabled"] = bool(off[key]) if key in off else None
+            if window_start:
+                value, at = start.get(key, (None, None)) if key != ("", "") else (None, None)
+                table["bloat_size_at_window_start_bytes"], table["bloat_size_at_window_start_at"] = value, at
+
+    def _f004_window_start(self, cluster: str, node_name: str, db_name: str) -> Dict[tuple, tuple]:
+        """Per (schema, table): (estimate, its UTC time) at the oldest daily reading over
+        F004_HISTORY_DAYS (protocols F004-O1: the week-earlier estimate). A box or table younger
+        than the window gives its own oldest day; a failed day is skipped. Merged per table
+        (labels such as sys_id can change), with the history's constructs, which v3 and v4 run."""
+        _esc = self._escape_promql_label
+        sel = f'cluster="{_esc(cluster)}", node_name="{_esc(node_name)}", datname="{_esc(db_name)}"'
+        now = time.time()  # instant queries evaluate at now
+        start: Dict[tuple, tuple] = {}
+        for days in range(self.F004_HISTORY_DAYS, -1, -1):  # oldest first: the first value per table wins
+            offset = f" offset {days}d" if days else ""
+            values = self._f004_series(
+                f'max by (schemaname, tblname) (last_over_time(pgwatch_pg_table_bloat_bloat_size{{{sel}}}[3h]{offset}))',
+                'schemaname', 'tblname') or {}
+            for key, value in values.items():
+                start.setdefault(key, (int(round(value)), self.format_epoch_timestamp(now - days * 86400)))
+        return start
 
     def _f004_autovacuum_settings(self, cluster: str, node_name: str) -> Dict[str, float]:
         """The server settings behind each table's autovacuum trigger (threshold + scale
@@ -4826,7 +5138,8 @@ class PostgresReportGenerator:
     def _k004_database_spill(self, cluster: str, node_name: str, db_name: str,
                              timeline: List[int]) -> Dict[str, Any]:
         """pg_stat_database's temporary files and bytes of one database over the hourly window
-        (reporter/k004.counter_hours): total, per hour, busiest five minutes. Empty when monitoring
+        (reporter/k004.counter_hours): total, per hour, busiest five minutes; the bytes also per second every
+        10 minutes (``rate_10m``). Empty when monitoring
         has fewer than two readings (not known, never zero)."""
         if not timeline:
             return {}
@@ -4840,7 +5153,8 @@ class PostgresReportGenerator:
             except Exception as e:  # one failed metric must not lose the report
                 logger.warning(f"K004 database {key} failed ({db_name}): {e}")
                 continue
-            window = k004_facts.counter_hours(series, timeline)
+            # The bytes also every 10 minutes: CheckupLoop draws its K004-S2 chart from them (platform-all#1361).
+            window = k004_facts.counter_hours(series, timeline, per_10m=key == "bytes")
             if window:
                 out[key] = window
             else:  # query_range answers [] on an error too: not known, never zero
@@ -4850,9 +5164,9 @@ class PostgresReportGenerator:
     def _k004_settings(self, cluster: str, node_name: str) -> Dict[str, Any]:
         """The node's spill settings with their context and stored role/database values, read from the
         node (reporter/k004.node_facts); without the node, the values monitoring has (no context)."""
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
-        out = k004_facts.node_facts(conn_str)
+        conn_str, password_url = self._node_source(cluster, node_name)
+        out = k004_facts.node_facts(
+            conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
         if out.get("settings"):
             return out
         _esc = self._escape_promql_label
@@ -5028,10 +5342,11 @@ class PostgresReportGenerator:
                 out[f"{key}_error"] = str(e)[:200]
                 return None
 
-        # The server's WAL: the rise of the WAL position (K005-O1).
+        # The server's WAL: the rise of the WAL position (K005-O1), also per second every 10 minutes: CheckupLoop
+        # draws its K005-S2 chart from it (the live query max by node of rate()[10m], platform-all#1364).
         series = _range(f"pgwatch_wal_xlog_location_b{{{node}}}", "wal")
         if series is not None:
-            wal = k005_facts.window_counter(series, timeline)
+            wal = k005_facts.window_counter(series, timeline, per_10m=True)
             if wal:
                 peak = k005_facts.peak_span(series)
                 if peak:
@@ -5124,9 +5439,9 @@ class PostgresReportGenerator:
             out["tables"] = tables
 
         # From the node: settings with context, slots, the top tables' indexes.
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
-        from_node = k005_facts.node_facts(conn_str, tables)
+        conn_str, password_url = self._node_source(cluster, node_name)
+        from_node = k005_facts.node_facts(
+            conn_str, tables, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
         indexes = from_node.pop("indexes", None) or {}
         for table in tables:
             found = indexes.get(f'{table["schema"]}.{table["table"]}')
@@ -5327,9 +5642,33 @@ class PostgresReportGenerator:
             summary["hourly_calls_error"] = "the monitoring query failed or answered no series"
         return summary
 
+    def _a005_database_sizes(self, cluster: str, node_name: str, timeline: List[int]) -> Dict[str, Any]:
+        """Each monitored database's size in bytes at the run window's end (pgwatch_db_size_size_b), for
+        CheckupLoop's size chart from the file (platform-all#1306): {"database_sizes": {db: bytes}}, or
+        {"database_sizes_error": reason}. Several series of one database (a source rename): the largest."""
+        _esc = self._escape_promql_label
+        reply = self._instant_at(
+            f'last_over_time(pgwatch_db_size_size_b{{cluster="{_esc(cluster)}", node_name="{_esc(node_name)}"}}[3h])',
+            timeline[-1])
+        if reply.get("status") != "success":
+            return {"database_sizes_error": "the monitoring query failed"}
+        sizes: Dict[str, float] = {}
+        for item in (reply.get("data") or {}).get("result") or []:
+            db = str((item.get("metric") or {}).get("datname") or "")
+            try:
+                value = float((item.get("value") or [None, None])[1])
+            except (TypeError, ValueError):
+                continue
+            if db:
+                sizes[db] = max(sizes.get(db, value), value)
+        if not sizes:
+            return {"database_sizes_error": "monitoring has no database size for this node"}
+        return {"database_sizes": dict(sorted(sizes.items()))}
+
     def _kblocks_node(self, cluster: str, node_name: str, timeline: List[int]) -> Dict[str, Any]:
-        """The node's deadlocks per database over this run's window (cached per node: the same in
-        A005 and K006–K008)."""
+        """The node's deadlocks per database over this run's window, with the hours its ``hourly``
+        lists count (``hourly_timestamps``, the end of each; platform-all#1306: a K node without
+        statement data has no summary stamps). Cached per node: the same in A005 and K006–K008."""
         key = ("deadlocks", str(cluster), str(node_name), timeline[0], timeline[-1])
         cache = self.__dict__.setdefault("_chart_cache", {})
         if key not in cache:
@@ -5343,7 +5682,7 @@ class PostgresReportGenerator:
                 logger.warning(f"Deadlocks for the chart data failed ({node_name}): {e}")
                 series = []
             found = kblocks_facts.deadlocks_by_database(series, timeline)
-            cache[key] = ({"deadlocks": found} if found else
+            cache[key] = ({"deadlocks": found, "hourly_timestamps": list(timeline)} if found else
                           {"deadlocks_error": kblocks_facts.NO_COUNTER})
         return dict(cache[key])
 
@@ -5681,6 +6020,14 @@ class PostgresReportGenerator:
             node.update(self._kblocks_node(cluster, node_name, run_timeline))
         return self._attach_scrape_targets(report, cluster)
 
+    @staticmethod
+    def _n001_hour_count(point: Any, ts_to_hour: Dict[int, int]) -> bool:
+        """Whether an N001 (timestamp, value) point is a non-zero count in one of the report's hours."""
+        try:
+            return float(point[1]) != 0 and int(point[0]) in ts_to_hour
+        except (ValueError, TypeError, IndexError):
+            return False
+
     def generate_n001_wait_events_report(self, cluster: str = "local", node_name: str = "node-01",
                                          hours: int = 24) -> Dict[str, Any]:
         """
@@ -5759,6 +6106,11 @@ class PostgresReportGenerator:
 
                     # Get the values (timestamp, value pairs)
                     values = series.get('values', [])
+
+                    # A series at 0 in every hour of the window (the sampler's own row, counted as 0 at
+                    # every scrape, #565) is no wait event and no query: it gets no type or query entry.
+                    if not any(self._n001_hour_count(point, ts_to_hour) for point in values):
+                        continue
 
                     # Group by wait_event_type
                     if wait_event_type not in wait_events_grouped:
@@ -8281,7 +8633,9 @@ def main():
     parser.add_argument('--output', default='-',
                         help='Output file (default: stdout)')
     parser.add_argument('--api-url', default='https://postgres.ai/api/general')
-    parser.add_argument('--token', default='')
+    # The API token from the environment when not given: a token in argv is visible to every
+    # process on the host (ps), as on the shared monitoring machine (platform-all#1378).
+    parser.add_argument('--token', default=os.environ.get('PGAI_API_TOKEN') or '')
     parser.add_argument('--project-name', default=None,
                         help='Project name for API upload (required when uploading)')
     parser.add_argument('--epoch', default='1')

@@ -102,7 +102,7 @@ def read_sources(path: str) -> List[dict]:
             depth, key, raw = len(m.group(1)), m.group(2), m.group(3)
         else:
             continue
-        if (key in ("name", "is_enabled", "conn_str") and depth == own) or \
+        if (key in ("name", "is_enabled", "conn_str", "password_url") and depth == own) or \
                 (key in ("cluster", "node_name") and depth > own):
             items[-1][key] = value(i, raw)
     items = [item for item in items if item.get("name")]
@@ -110,8 +110,11 @@ def read_sources(path: str) -> List[dict]:
     for item in items:
         if item["is_enabled"].lower() != "true":
             continue
-        sources.append({"name": item["name"], "cluster": item.get("cluster") or "default",
-                        "node_name": item.get("node_name") or item["name"], "conn_str": item.get("conn_str") or None})
+        entry = {"name": item["name"], "cluster": item.get("cluster") or "default",
+                 "node_name": item.get("node_name") or item["name"], "conn_str": item.get("conn_str") or None}
+        if item.get("password_url"):
+            entry["password_url"] = item["password_url"]
+        sources.append(entry)
     return sources
 
 

@@ -28,7 +28,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 function run(args: string[], extra: Record<string, string> = {}) {
-  const result = Bun.spawnSync([process.execPath, cli, "mon", "targets", ...args], { cwd: dir, env: { ...env, ...extra }, timeout: 60000 });
+  const result = Bun.spawnSync([process.execPath, "--preload", resolve(import.meta.dir, "cli-offline-preload.ts"), cli, "mon", "targets", ...args], { cwd: dir, env: { ...env, ...extra }, timeout: 60000 });
   return { exitCode: result.exitCode, out: result.stdout.toString() + result.stderr.toString() };
 }
 const instances = () => readFileSync(`${projectDir}/instances.yml`, "utf8");
