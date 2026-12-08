@@ -5,19 +5,48 @@
     "email": "team@postgres.ai"
   },
   "metadata": {
-    "description": "AI-native PostgreSQL observability",
-    "version": "1.0.0"
+    "description": "Free PostgreSQL 17-19 engineering skills and AI-native PostgresAI monitoring",
+    "version": "1.1.0"
   },
   "plugins": [
     {
-      "name": "pgai",
-      "source": "./.claude",
-      "description": "Monitoring, health checks, and root cause analysis — built for humans and AI agents",
-      "version": "1.0.0",
+      "name": "postgres-skills",
+      "source": "./",
+      "strict": false,
+      "description": "Standalone free PostgreSQL 17-19 engineering skills (migrations, query tuning, schema design, operations, testing, core hacking) with zero platform tooling required",
+      "version": "1.1.0",
       "author": {
         "name": "PostgresAI"
       },
-      "license": "Apache-2.0"
+      "license": "Apache-2.0",
+      "skills": [
+        "./skills/postgres-migrations",
+        "./skills/postgres-query-tuning",
+        "./skills/postgres-schema-design",
+        "./skills/postgres-operations",
+        "./skills/postgres-testing",
+        "./skills/postgres-hacking"
+      ]
+    },
+    {
+      "name": "pgai",
+      "source": "./",
+      "strict": false,
+      "description": "Free PostgreSQL 17-19 skills (migrations, query tuning, schema design, operations, testing, core hacking) plus PostgresAI monitoring, health checks, and root cause analysis",
+      "version": "1.1.0",
+      "author": {
+        "name": "PostgresAI"
+      },
+      "license": "Apache-2.0",
+      "skills": [
+        "./skills/postgres-migrations",
+        "./skills/postgres-query-tuning",
+        "./skills/postgres-schema-design",
+        "./skills/postgres-operations",
+        "./skills/postgres-testing",
+        "./skills/postgres-hacking",
+        "./skills/postgresai"
+      ]
     }
   ]
 }
