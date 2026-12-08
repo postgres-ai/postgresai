@@ -1,17 +1,17 @@
 {
   "name": "pgai",
   "version": "0.0.0-dev.0",
-  "description": "Short CLI wrapper for postgresai: AI-native PostgreSQL observability: monitoring, wait-event/ASH analysis, daily checkups, and MCP server for humans and AI agents",
+  "description": "Short CLI alias for postgresai: PostgreSQL 17-19 AI agent skills (npx pgai skills), Monitoring v4 observability (ASH/DuckDB SQL), and MCP server for humans and coding agents",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/postgres-ai/postgresai.git",
+    "url": "git+https://github.com/postgres-ai/postgresai.git",
     "directory": "pgai"
   },
-  "homepage": "https://postgres.ai/products/monitoring",
+  "homepage": "https://postgres.ai",
   "bugs": {
-    "url": "https://gitlab.com/postgres-ai/postgresai/-/issues"
+    "url": "https://github.com/postgres-ai/postgresai/issues"
   },
   "bin": {
     "pgai": "./dist/bin/pgai.js"
@@ -43,7 +43,13 @@
     "supabase",
     "ash",
     "wait-events",
-    "cli"
+    "cli",
+    "agent-skills",
+    "claude-skills",
+    "postgres-skills",
+    "skills",
+    "postgresql-19",
+    "duckdb"
   ],
   "files": [
     "dist/",
