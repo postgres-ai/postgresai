@@ -22,6 +22,7 @@ import {
   type PromQLPayload,
 } from "./monitoring-query";
 import { evaluateCliffsAndWalls, type CliffsEvaluationInput } from "./evaluator";
+import type { OrgScope } from "../org-scope";
 import type { CliffsReport, CloudPlatform, TimeSeriesPoint } from "./types";
 
 export interface MonitoringCliffsOptions {
@@ -30,6 +31,7 @@ export interface MonitoringCliffsOptions {
   project?: string;
   instanceId?: string;
   orgId?: number;
+  orgScope?: OrgScope;
   historyDays?: number;
   sinceTs?: number | null;
   platform?: CloudPlatform;
@@ -111,12 +113,13 @@ export async function collectMonitoringCliffsReport(
       apiBaseUrl: opts.apiBaseUrl,
       project: opts.project ?? "",
       orgId: opts.orgId,
+      orgScope: opts.orgScope,
     }));
 
   const dialect: MonitoringDialect = await detectMonitoringDialect(
     opts.apiKey,
     instanceId,
-    { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs },
+    { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs, orgScope: opts.orgScope },
   );
 
   const historyDays = Math.max(1, Math.min(365, opts.historyDays ?? 30));
@@ -124,7 +127,7 @@ export async function collectMonitoringCliffsReport(
   const startMs = nowMs - historyDays * MS_PER_DAY;
   const startIso = new Date(startMs).toISOString();
   const endIso = new Date(nowMs).toISOString();
-  const queryOpts = { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs ?? 45_000 };
+  const queryOpts = { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs ?? 45_000, orgScope: opts.orgScope };
 
   const seriesMap = new Map<string, TimeSeriesPoint[]>();
   const scalarMap = new Map<string, number | null>();

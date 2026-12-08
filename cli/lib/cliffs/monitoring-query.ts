@@ -14,7 +14,7 @@ import {
   type SqlPayload,
 } from "../instance-query";
 import { resolveBaseUrls } from "../util";
-import { orgScopeHeaders, getActiveOrgScope } from "../org-scope";
+import { orgScopeHeaders, getActiveOrgScope, type OrgScope } from "../org-scope";
 import type { TimeSeriesPoint } from "./types";
 
 export type MonitoringDialect = "v4_sql" | "v3_promql";
@@ -55,7 +55,7 @@ export interface MonitoringQueryOutput {
 async function callInstanceQueryEnqueue(
   apiKey: string,
   body: Record<string, unknown>,
-  opts?: { apiBaseUrl?: string; timeoutMs?: number },
+  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope },
 ): Promise<{ jobId: string; firstAnswerEstimateS: number | null }> {
   const { apiBaseUrl } = resolveBaseUrls(opts);
   const res = await fetch(`${apiBaseUrl}/rpc/instance_query_enqueue`, {
@@ -63,7 +63,7 @@ async function callInstanceQueryEnqueue(
     headers: {
       "Content-Type": "application/json",
       "access-token": apiKey,
-      ...orgScopeHeaders(getActiveOrgScope()),
+      ...orgScopeHeaders(opts?.orgScope ?? getActiveOrgScope()),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(opts?.timeoutMs ?? 30_000),
@@ -92,7 +92,7 @@ async function callInstanceQueryEnqueue(
 export async function runMonitoringQuery(
   apiKey: string,
   args: MonitoringQueryArgs,
-  opts?: { apiBaseUrl?: string; timeoutMs?: number },
+  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope },
 ): Promise<MonitoringQueryOutput> {
   const body: Record<string, unknown> = {
     p_instance_id: args.instanceId,
@@ -111,6 +111,7 @@ export async function runMonitoringQuery(
   const jobRes = await awaitQueryResult(apiKey, jobId, {
     apiBaseUrl: opts?.apiBaseUrl,
     timeoutMs: opts?.timeoutMs ?? 45_000,
+    orgScope: opts?.orgScope,
   });
 
   const dialect: MonitoringDialect = args.kind === "sql" ? "v4_sql" : "v3_promql";
@@ -148,13 +149,13 @@ export async function runMonitoringQuery(
 export async function detectMonitoringDialect(
   apiKey: string,
   instanceId: string,
-  opts?: { apiBaseUrl?: string; timeoutMs?: number },
+  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope },
 ): Promise<MonitoringDialect> {
   try {
     const probe = await runMonitoringQuery(
       apiKey,
       { instanceId, kind: "sql", query: "SELECT 1 AS ok" },
-      { apiBaseUrl: opts?.apiBaseUrl, timeoutMs: opts?.timeoutMs ?? 20_000 },
+      { apiBaseUrl: opts?.apiBaseUrl, timeoutMs: opts?.timeoutMs ?? 20_000, orgScope: opts?.orgScope },
     );
     if (probe.status === "done" && !probe.error) {
       return "v4_sql";

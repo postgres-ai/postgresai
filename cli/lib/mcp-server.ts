@@ -739,7 +739,8 @@ export async function handleToolCall(
         apiBaseUrl,
         project,
         instanceId,
-        orgId: scope.orgScope?.id,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
         historyDays,
         platform: plat.value,
         includeConePoints: Boolean(args.include_cone_points),
@@ -775,7 +776,8 @@ export async function handleToolCall(
         apiBaseUrl,
         project,
         instanceId,
-        orgId: scope.orgScope?.id,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
         historyDays,
         platform: plat.value,
         includeConePoints: true,
@@ -815,7 +817,8 @@ export async function handleToolCall(
         apiBaseUrl,
         project,
         instanceId,
-        orgId: scope.orgScope?.id,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
         historyDays: 7,
       });
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
@@ -841,7 +844,8 @@ export async function handleToolCall(
                 apiKey,
                 apiBaseUrl,
                 project,
-                orgId: scope.orgScope?.id,
+                orgId: scope.orgId,
+                orgScope: scope.orgScope,
               })
             : "";
       if (!instanceId) {
@@ -853,7 +857,7 @@ export async function handleToolCall(
           ? "v4_sql"
           : requestedDialect === "promql" || requestedDialect === "v3_promql"
             ? "v3_promql"
-            : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl });
+            : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl, orgScope: scope.orgScope });
       if (dialect === "v4_sql") {
         // Defense-in-depth client guard (server-side pgai-mon also enforces read-only SELECT-only DuckDB)
         const stripped = query.replace(/^(\s*--[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*/g, "");
@@ -881,7 +885,7 @@ export async function handleToolCall(
           end: args.end ? String(args.end) : undefined,
           stepS: args.step_s !== undefined ? Number(args.step_s) : undefined,
         },
-        { apiBaseUrl },
+        { apiBaseUrl, orgScope: scope.orgScope },
       );
       return { content: [{ type: "text", text: JSON.stringify(output, null, 2) }], isError: Boolean(output.error) };
     }
