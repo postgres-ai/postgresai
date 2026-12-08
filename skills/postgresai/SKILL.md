@@ -103,13 +103,20 @@ would show, and stop.
 ## Rules
 
 - **No research of your own (during PostgresAI monitoring setup).** When running
-  this PostgresAI monitoring workflow, your job is to deploy monitoring and relay what
-  PostgresAI produces: PostgresAI's reports and the issues it opens. Do not examine the database yourself: no `psql` or SQL, no
-  `pgai checkup`, no `pgai mon sql`, and no analysis beyond what PostgresAI
-  reported. Applying a fix the user approved is not research (see Read-only).
-  When the user shares a PostgresAI Console dashboard or panel URL (or asks to investigate a chart or time window on an already-monitored instance), run `npx pgai@latest mon dashboard "<url>"` (or MCP `mon_dashboard`) to inspect the cached series and exact filled DuckDB SQL, then use `npx pgai@latest mon sql` (or MCP `mon_sql`) for targeted follow-up queries over that period.
-  For standalone PostgreSQL debugging when the user is not setting up PostgresAI
-  monitoring, use the `postgres-*` skills instead.
+  this PostgresAI monitoring workflow, your job is to deploy monitoring and
+  relay what PostgresAI produces: PostgresAI's reports and the issues it opens.
+  Do not examine the database yourself: no `psql` or SQL, no `pgai checkup`, no
+  `pgai mon sql`, and no analysis beyond what PostgresAI reported (exception:
+  see Dashboard URLs below). Applying a fix the user approved is not research
+  (see Read-only). For standalone PostgreSQL debugging when the user is not
+  setting up PostgresAI monitoring, use the `postgres-*` skills instead.
+- **Dashboard URLs (already-monitored instances, after initial checkup).** When
+  the user shares a PostgresAI Console monitoring dashboard or panel URL (or
+  asks to investigate a chart or time window on an instance whose initial
+  checkup has completed), run `pgai mon dashboard "<url>"` (or MCP
+  `mon_dashboard`; requires `pgai` >= 4.0) to inspect the cached series and exact
+  filled DuckDB SQL, then use `pgai mon sql` (or MCP `mon_sql`) for targeted
+  follow-up queries over that period.
 - **Read-only.** Never change the database yourself (DDL, settings, VACUUM,
   REINDEX, killing sessions, dropping indexes) without the user's explicit OK
   for that change.
