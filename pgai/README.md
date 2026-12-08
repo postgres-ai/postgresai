@@ -5,24 +5,36 @@ AI-native PostgreSQL observability, monitoring, wait-event/ASH analysis, daily
 checkups, and an MCP server for humans and AI agents. Both packages expose the
 same CLI; the wrapper depends on the matching `postgresai` release.
 
-## Use with AI agents
+## Free PostgreSQL 17-19 agent skills
+
+Install 5 default Apache-2.0 PostgreSQL 17, 18, and 19 engineering skills (`postgres-migrations`, `postgres-query-tuning`, `postgres-schema-design`, `postgres-operations`, `postgres-testing`) plus the optional scoped `postgresai` monitoring skill in Claude Code, Codex, Cursor, OpenCode, or Google Antigravity (requires Node.js 18+; standalone skills require no PostgresAI account or monitoring stack):
+
+```bash
+# Install 5 default PG 17-19 skills + scoped postgresai skill
+npx pgai skills
+
+# Optional: include postgres-hacking for PostgreSQL C core development
+npx pgai skills --include-hacking
+
+# Preview paths, check status, or uninstall cleanly anytime
+npx pgai skills --dry-run
+npx pgai skills list
+npx pgai skills --uninstall
+```
+
+Browse all skills at [github.com/postgres-ai/postgresai/tree/main/skills](https://github.com/postgres-ai/postgresai/tree/main/skills) or read the [skills overview](https://postgres.ai/skills) and [installation guide](https://postgres.ai/docs/postgresai-howtos/how-to-install-skills).
+
+## Use with AI agents (monitoring and Console)
 
 Start at [PostgresAI Console](https://console.postgres.ai/addorg): create or select
 an organization, then choose **Set up with your AI agent**. Follow the generated
 prompt to connect your PostgreSQL database and set up monitoring. For a billed monitoring box,
 confirm the subscription price and provide a payment method before deployment.
 
-Give Claude Code, Codex, Cursor, OpenCode, or Google Antigravity the
-[PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/skills/postgresai/SKILL.md)
-and the [agent documentation index](https://postgres.ai/llms.txt).
-The skill guides monitoring setup and diagnosis using wait events, Active Session
-History (ASH), daily checkups, and prioritized Issues with recommendations.
-
-Install the bundled skill for your agent (requires Node.js 18+):
-
-```bash
-npx pgai skills
-```
+The scoped [`postgresai` skill](https://gitlab.com/postgres-ai/postgresai/-/blob/main/skills/postgresai/SKILL.md)
+and [agent documentation index](https://postgres.ai/llms.txt) guide monitoring setup and
+diagnosis using wait events, Active Session History (ASH), daily checkups, and prioritized
+Issues with recommendations.
 
 ### MCP setup
 
