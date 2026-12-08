@@ -654,6 +654,17 @@ Query monitoring metrics with the `prom_*` SQL functions.
 See the [PromQL-to-SQL reference](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/promql-to-sql.md) for conventions and examples.
 `npx pgai promql` was removed with VictoriaMetrics; use `npx pgai mon sql` instead.
 
+### Dashboard inspection (`mon dashboard`)
+
+Fetch a Monitoring v4 dashboard or panel (cached time-series digest + filled DuckDB SQL) from a Console URL or flags:
+
+```bash
+npx pgai mon dashboard "https://console.postgres.ai/<org>/monitoring/instances/<uuid>/dashboards/<uid>?from=now-6h&to=now&panel=14"
+npx pgai mon dashboard --org acme --project my-db --uid node-overview --panel 14 --var db_name=app --json
+```
+
+Flags (`--instance`, `--uid`, `--panel`, `--from`, `--to`, `--var`, `--no-sql`, `--raw`, `--timeout`, `--json`) override URL values (defaults: 6 h window, first dashboard, up to 12 panels, top 8 series). Without `--org`/`--org-id`/`PGAI_ORG`/`PGAI_ORG_ID`, the org alias comes from the URL. Exits 1 if any panel query fails or is unanswered.
+
 ### MCP server (`mcp` group)
 
 ```bash
@@ -684,6 +695,7 @@ run `npx pgai orgs`) to discover the available ids.
 Tools exposed:
 - `orgs_list`: list accessible organizations (args: `{ debug? }`; no `org_id`). Returns `{ org_id, alias, name, is_active }[]`, or `[]` if none. Use first with a global token.
 - `mon_sql`: query the Monitoring v4 telemetry store with one read-only DuckDB SQL statement (args: `{ query, project?, instance_id?, org_id?, limit?, timeout_seconds? }`). Pass exactly one `project` (ID, alias, or name) or `instance_id`; the MCP server does not infer a monitoring box from its working directory. Returns lossless JSON (`columns`, `rows`, `truncated`, and optional row count/timing). `limit` caps returned rows and sets `truncated`; use SQL `LIMIT` or aggregation to reduce remote work within the 1 MB result budget. The default wait matches `npx pgai mon sql` poll pacing, with an 11-minute fallback (explicit `timeout_seconds`: 1–1800); configure the MCP client's request timeout accordingly. A client timeout does not cancel an already queued query; retrying queues another read-only job. An `unknown_kind` error points to a v3 VictoriaMetrics box that needs upgrading to v4.
+- `mon_dashboard`: inspect a Monitoring v4 dashboard or panel by Console URL or flags (args: `{ url?, project?, instance_id?, org_id?, uid?, panel?, from?, to?, vars?, include_sql?, raw?, format?, timeout_seconds? }`). Returns a compact Markdown digest (or JSON with `format: "json"`) with p50, peak, server-filled DuckDB SQL for `mon_sql` follow-ups, plus a downsampled timeline and sibling panel IDs for single-panel views. Exception to the `org_id` rule above: when `url` is given without `org_id`, the organization alias is inferred from the URL; explicit `org_id` overrides it.
 - `list_issues`: returns the same JSON as `npx pgai issues list` (args: `{ org_id, status?, hidden_only?, limit?, offset?, debug? }`; 50 issues by default, at most 500), plus a second text block with the total and how to get the next page (`Showing 1–50 of 120 open issues. Use offset=50 for the next page, or limit=120 for all.`). Unlike the CLI, omitting `status` returns open and closed issues; pass `status: "open"` to match the CLI default.
 - `view_issue`: view a single issue with its comments (args: `{ issue_id, org_id, debug? }`).
 - `create_issue`: create a new issue (args: `{ title, description?, org_id, project_id?, labels?, attachments?, is_hidden?, debug? }`).
@@ -926,103 +938,26 @@ is an error.
 
 ### Examples
 
-For production (uses default URLs):
-
 ```bash
-# Production auth - uses console.postgres.ai by default
-npx pgai auth --debug
-```
-
-For staging/development environments:
-
-```bash
-# Linux/macOS (bash/zsh)
+# Staging/dev via env (or pass --api-base-url / --ui-base-url to override)
 export PGAI_API_BASE_URL=https://v2.postgres.ai/api/general/
 export PGAI_UI_BASE_URL=https://console-dev.postgres.ai
 npx pgai auth --debug
 ```
 
-```powershell
-# Windows PowerShell
-$env:PGAI_API_BASE_URL = "https://v2.postgres.ai/api/general/"
-$env:PGAI_UI_BASE_URL = "https://console-dev.postgres.ai"
-npx pgai auth --debug
-```
-
-Via CLI options (overrides env):
-
-```bash
-npx pgai auth --debug \
-  --api-base-url https://v2.postgres.ai/api/general/ \
-  --ui-base-url https://console-dev.postgres.ai
-```
-
-Notes:
-- If `PGAI_UI_BASE_URL` is not set, the default is `https://console.postgres.ai`.
-
 ## Embedding checkup
 
-Embed Express checkup in your application using the CLI's JSON output.
-Use the versioned report schemas to parse findings and render results locally.
-See [Embedding PostgresAI checkup](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/embedding-checkup.md) for the full integration guide.
+Embed Express checkup via JSON output and versioned report schemas; see [Embedding PostgresAI checkup](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/embedding-checkup.md).
 
 ## Development
 
 ### Publishing to the official MCP Registry
 
-The root `server.json` describes the npm-backed stdio server. Its checked-in
-`0.0.0-dev.0` versions are development placeholders, like `cli/package.json`;
-they are not publishable release coordinates. npm release CI derives the package
-version from the Git tag and does not update `server.json`.
-
-After publishing an npm release containing `mcpName`, prepare the manifest from
-the repository root (replace `X.Y.Z` with that exact published npm version):
-
-```bash
-export MCP_RELEASE_VERSION=X.Y.Z
-node --input-type=module -e '
-import fs from "node:fs";
-const server = JSON.parse(fs.readFileSync("server.json", "utf8"));
-server.version = process.env.MCP_RELEASE_VERSION;
-server.packages[0].version = process.env.MCP_RELEASE_VERSION;
-fs.writeFileSync("server.json", JSON.stringify(server, null, 2) + "\n");
-'
-npm view "postgresai@$MCP_RELEASE_VERSION" mcpName
-mcp-publisher validate
-mcp-publisher login github --token "$GITHUB_TOKEN"
-mcp-publisher publish
-```
-
-Verify that `npm view` returns `io.github.postgres-ai/postgresai` before publishing.
-Set `GITHUB_TOKEN` to a personal access token belonging to a GitHub **Owner** of
-`postgres-ai`: a classic PAT needs `read:org`; a fine-grained PAT must target
-`postgres-ai` and have Organization permissions → Members → Read-only. The bare
-interactive GitHub login does not grant organization namespaces; use the token
-flow above. See [registry authentication](https://modelcontextprotocol.io/registry/authentication).
-
-npm publication alone does not register the server: `mcp-publisher publish` is a
-separate step. After publishing, revert only the two release-version edits in
-`server.json` so the checked-in development placeholders are preserved.
-See the [official publishing guide](https://modelcontextprotocol.io/registry/quickstart).
+Root `server.json` keeps `0.0.0-dev.0` placeholders (npm CI derives the version from the Git tag). After publishing an npm release with `mcpName`, set both versions in `server.json` to `X.Y.Z`, verify `npm view postgresai@X.Y.Z mcpName` returns `io.github.postgres-ai/postgresai`, run `mcp-publisher validate`, `mcp-publisher login github --token "$GITHUB_TOKEN"` (GitHub Owner PAT with `read:org` or Organization Members read-only), and `mcp-publisher publish`, then revert the version edits in `server.json`. See the [MCP Registry quickstart](https://modelcontextprotocol.io/registry/quickstart) and [authentication guide](https://modelcontextprotocol.io/registry/authentication).
 
 ### Testing
 
-The CLI uses [Bun](https://bun.sh/) as the test runner with built-in coverage reporting.
-
-```bash
-# Run tests with coverage (default)
-bun run test
-
-# Run tests without coverage (faster iteration during development)
-bun run test:fast
-
-# Run tests with coverage and show report location
-bun run test:coverage
-```
-
-Coverage configuration is in `bunfig.toml`. Reports are generated in `coverage/` directory:
-- `coverage/lcov-report/index.html` - HTML coverage report
-- `coverage/lcov.info` - LCOV format for CI integration
+Tests run with [Bun](https://bun.sh/) (`bunfig.toml`): `bun run test` (with coverage in `coverage/`), `bun run test:fast`, or `bun run test:coverage`.
 
 ## Requirements
 
