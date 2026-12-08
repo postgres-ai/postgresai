@@ -299,4 +299,64 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     const p18 = res.panels.find((p) => p.id === 18)!;
     expect(p18.errors?.[0]?.message).toContain("failed");
   });
+
+  test("unwraps __series names (ignoring __sid) and aligns multi-series peak timestamps cleanly", async () => {
+    const ts = Array.from({ length: 20 }, (_, i) => 1733610000000 + i * 600_000);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "node-overview", title: "Node Overview" }],
+            dashboard: {
+              uid: "node-overview",
+              title: "Node Overview",
+              layout: { panels: [{ id: 4, type: "timeseries", title: "Sessions", targets: [{ refId: "A" }] }] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        return new Response(
+          JSON.stringify({
+            job_id: null,
+            kind: null,
+            keys: [],
+            cached: {
+              "p4.A": {
+                outcome: "ok",
+                columns: ["__series", "__sid", "__t", "__v"],
+                rows: [
+                  ["idle", "01", ts, ts.map((_, i) => (i === 3 ? 25 : 20))],
+                  ["active", "02", ts, ts.map((_, i) => (i === 11 ? 12 : 2))],
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const res = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "node-overview",
+      panelId: 4,
+      from: String(ts[0]),
+      to: String(ts[ts.length - 1]),
+    });
+
+    expect(res.panels[0]!.series.map((s) => s.name)).toEqual(["idle", "active"]);
+    const md = formatDashboardMarkdown(res);
+    expect(md).not.toContain("__series=");
+    expect(md).not.toContain("__sid=");
+    // At active's peak (index 11), both idle and active have concrete values (no spurious "—").
+    const peakLine = md.split("\n").find((l) => l.includes("| 12.00 |")) ?? "";
+    expect(peakLine).toContain("| 20.00 | 12.00 |");
+  });
 });

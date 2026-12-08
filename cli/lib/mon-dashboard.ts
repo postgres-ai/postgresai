@@ -338,23 +338,39 @@ function toFiniteNumber(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function formatSeriesName(
+  cols: string[],
+  row: unknown[],
+  skipIdxs: Set<number>,
+  fallback: string,
+): string {
+  const seriesIdx = cols.indexOf("__series");
+  if (seriesIdx >= 0) {
+    const val = row[seriesIdx];
+    if (val !== null && val !== undefined && String(val).trim() !== "") {
+      return String(val).trim();
+    }
+  }
+  const labels = cols
+    .map((c, i) => ({ c, i }))
+    .filter(({ c, i }) => !skipIdxs.has(i) && c !== "__series" && c !== "__sid")
+    .map(({ c, i }) => (row[i] !== null && row[i] !== undefined && String(row[i]) !== "" ? `${c}=${String(row[i])}` : ""))
+    .filter(Boolean);
+  return labels.length ? labels.join(", ") : fallback;
+}
+
 function decodeSeriesFromKeyResult(refId: string, r: KeyResult, includeRaw: boolean): SeriesDigest[] {
   const cols = r.columns ?? [];
   const rows = r.rows ?? [];
   const tIdx = cols.indexOf("__t");
   const vIdx = cols.indexOf("__v");
   if (tIdx >= 0 && vIdx >= 0) {
-    const labelCols = cols
-      .map((c, i) => ({ c, i }))
-      .filter(({ i }) => i !== tIdx && i !== vIdx);
+    const skip = new Set([tIdx, vIdx]);
     const out: SeriesDigest[] = [];
     for (const row of rows) {
       const tsArr = Array.isArray(row[tIdx]) ? (row[tIdx] as unknown[]) : [];
       const valArr = Array.isArray(row[vIdx]) ? (row[vIdx] as unknown[]) : [];
-      const labels = labelCols
-        .map(({ c, i }) => (row[i] !== null && row[i] !== undefined && String(row[i]) !== "" ? `${c}=${String(row[i])}` : ""))
-        .filter(Boolean);
-      const name = labels.length ? labels.join(", ") : refId;
+      const name = formatSeriesName(cols, row, skip, refId);
       const pts: [number, number][] = [];
       const len = Math.min(tsArr.length, valArr.length);
       for (let i = 0; i < len; i++) {
@@ -371,16 +387,13 @@ function decodeSeriesFromKeyResult(refId: string, r: KeyResult, includeRaw: bool
   const timeIdx = cols.indexOf("time");
   const valueIdx = cols.indexOf("value");
   if (timeIdx >= 0 && valueIdx >= 0) {
-    const labelCols = cols.map((c, i) => ({ c, i })).filter(({ i }) => i !== timeIdx && i !== valueIdx);
+    const skip = new Set([timeIdx, valueIdx]);
     const grouped = new Map<string, [number, number][]>();
     for (const row of rows) {
       const ms = toMs(row[timeIdx]);
       const val = toFiniteNumber(row[valueIdx]);
       if (ms === null || val === null) continue;
-      const labels = labelCols
-        .map(({ c, i }) => (row[i] !== null && row[i] !== undefined && String(row[i]) !== "" ? `${c}=${String(row[i])}` : ""))
-        .filter(Boolean);
-      const name = labels.length ? labels.join(", ") : refId;
+      const name = formatSeriesName(cols, row, skip, refId);
       const arr = grouped.get(name) ?? [];
       arr.push([ms, val]);
       grouped.set(name, arr);
@@ -600,13 +613,49 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
           };
         }
       } else {
-        series.push(...decodeSeriesFromKeyResult(t.refId, r, !!params.raw));
+        // Keep raw points temporarily on single-panel fetches so top series can
+        // align their downsampled timeline on a shared timestamp grid.
+        const keepRaw = !!params.raw || selectedPanels.length === 1;
+        series.push(...decodeSeriesFromKeyResult(t.refId, r, keepRaw));
       }
     }
 
     // Sort series by peak descending, keeping top 8 unless raw.
     series.sort((a, b) => (b.peak ?? -Infinity) - (a.peak ?? -Infinity));
     const shownSeries = params.raw ? series : series.slice(0, 8);
+
+    // Align single-panel timeline across the top series on a shared timestamp
+    // grid (preserving each top series's peak timestamp with sibling values).
+    if (selectedPanels.length === 1 && shownSeries.length > 1) {
+      const top = shownSeries.slice(0, 3);
+      const rawMaps = top.map((s) => new Map((s.raw_points ?? []).map(([ms, v]) => [ms, v])));
+      const unionMs = [...new Set(top.flatMap((s) => (s.raw_points ?? []).map(([ms]) => ms)))].sort((a, b) => a - b);
+      if (unionMs.length > 0) {
+        const pickedMs = new Set<number>();
+        if (unionMs.length <= DOWNSAMPLE_BUCKETS) {
+          for (const ms of unionMs) pickedMs.add(ms);
+        } else {
+          const step = (unionMs.length - 1) / (DOWNSAMPLE_BUCKETS - 1);
+          for (let idx = 0; idx < DOWNSAMPLE_BUCKETS; idx++) pickedMs.add(unionMs[Math.round(idx * step)]!);
+          for (const s of top) {
+            if (s.peak_ts) {
+              const pms = Date.parse(s.peak_ts);
+              if (Number.isFinite(pms)) pickedMs.add(pms);
+            }
+          }
+        }
+        const grid = [...pickedMs].sort((a, b) => a - b);
+        top.forEach((s, idx) => {
+          const m = rawMaps[idx]!;
+          s.samples = grid
+            .filter((ms) => m.has(ms))
+            .map((ms) => ({ ts: new Date(ms).toISOString(), value: m.get(ms)! }));
+        });
+      }
+    }
+    if (!params.raw) {
+      for (const s of shownSeries) delete s.raw_points;
+    }
 
     return {
       id: p.id,
