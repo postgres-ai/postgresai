@@ -207,6 +207,96 @@ func TestDBTokenRelayBootRaceNoCooldownOnMissingInstanceSecret(t *testing.T) {
 	}
 }
 
+// While a new box is deployed, the platform answers not_supabase until it marks the box
+// active, seconds to minutes after the relay's first fetch. Before the first token, for 15
+// minutes after that fetch, not_supabase is retried after 20 s instead of the 5-minute
+// fetch cooldown. consent_needed, and not_supabase after the first token or past the
+// window, keep 5 minutes.
+func TestDBTokenRelayBootRaceNotSupabaseShortCooldown(t *testing.T) {
+	type step struct {
+		at        time.Duration // since the first request
+		query     string
+		answer    string // the platform's status from now on ("" keeps the previous one)
+		secret    bool   // instance_secret present from now on
+		wantCode  int
+		wantCalls int32
+	}
+	ok, unavailable := http.StatusOK, http.StatusServiceUnavailable
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"activated after the first fetch", []step{
+			{at: 0, answer: "not_supabase", secret: true, wantCode: unavailable, wantCalls: 1},
+			{at: 20*time.Second - time.Millisecond, wantCode: unavailable, wantCalls: 1},
+			{at: 20 * time.Second, answer: "ok", wantCode: ok, wantCalls: 2},
+		}},
+		{"never token-enabled: short retries end at 15 min", []step{
+			{at: 0, answer: "not_supabase", secret: true, wantCode: unavailable, wantCalls: 1},
+			{at: 14*time.Minute + 20*time.Second, wantCode: unavailable, wantCalls: 2},
+			{at: 14*time.Minute + 40*time.Second, wantCode: unavailable, wantCalls: 3},
+			{at: 15 * time.Minute, wantCode: unavailable, wantCalls: 3},
+			{at: 19*time.Minute + 40*time.Second - time.Millisecond, wantCode: unavailable, wantCalls: 3},
+			{at: 19*time.Minute + 40*time.Second, wantCode: unavailable, wantCalls: 4},
+		}},
+		{"consent_needed keeps 5 min", []step{
+			{at: 0, answer: "consent_needed", secret: true, wantCode: unavailable, wantCalls: 1},
+			{at: 20 * time.Second, answer: "ok", wantCode: unavailable, wantCalls: 1},
+			{at: 5 * time.Minute, wantCode: ok, wantCalls: 2},
+		}},
+		{"refresh=1 waits for the short cooldown too", []step{
+			{at: 0, answer: "not_supabase", secret: true, wantCode: unavailable, wantCalls: 1},
+			{at: 20*time.Second - time.Millisecond, query: "?refresh=1", answer: "ok", wantCode: unavailable, wantCalls: 1},
+			{at: 20 * time.Second, query: "?refresh=1", wantCode: ok, wantCalls: 2},
+		}},
+		{"window starts at the first fetch, not a request without the secret", []step{
+			{at: 0, answer: "not_supabase", wantCode: unavailable, wantCalls: 0},
+			{at: 16 * time.Minute, secret: true, wantCode: unavailable, wantCalls: 1},
+			{at: 16*time.Minute + 20*time.Second, answer: "ok", wantCode: ok, wantCalls: 2},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var answer atomic.Value
+			answer.Store("")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if a := answer.Load().(string); a != "ok" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"status": a})
+					return
+				}
+				_, _ = io.WriteString(w, `{"status":"ok","access_token":"sbp_after_activation"}`)
+			}))
+			defer srv.Close()
+			cfg := config.Config{
+				SupabaseDBToken: true, SupabaseDBTokenSecret: "sec", APIBaseURL: srv.URL,
+				APIToken: "org-api-token", InstanceID: "11111111-1111-1111-1111-111111111111",
+			}
+			relay := NewDBTokenRelay(func() (config.Config, error) { return cfg, nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			start := time.Date(2026, 12, 8, 16, 54, 0, 0, time.UTC)
+			now := start
+			relay.now = func() time.Time { return now }
+			h := relay.Handler()
+			for _, st := range tc.steps {
+				now = start.Add(st.at)
+				if st.answer != "" {
+					answer.Store(st.answer)
+				}
+				if st.secret {
+					cfg.InstanceSecret = "inst-secret"
+				}
+				req := httptest.NewRequest(http.MethodGet, "/supabase/db-token"+st.query, nil)
+				req.Header.Set("Authorization", "Bearer sec")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != st.wantCode || calls.Load() != st.wantCalls {
+					t.Fatalf("at %s%s: HTTP %d, calls %d; want %d, %d", st.at, st.query, rec.Code, calls.Load(), st.wantCode, st.wantCalls)
+				}
+			}
+		})
+	}
+}
+
 func TestDBTokenRelayFetchCooldown(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

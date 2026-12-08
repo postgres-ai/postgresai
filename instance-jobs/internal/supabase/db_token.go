@@ -28,6 +28,11 @@ const (
 	// workers so one expiry never triggers repeated refresh-token rotations.
 	dbTokenRefreshDebounce   = 30 * time.Second
 	dbTokenTransientCooldown = 20 * time.Second
+	// dbTokenBootWindow: for this long after the relay's first platform fetch, and
+	// only until its first token, a not_supabase answer is retried after
+	// dbTokenTransientCooldown instead of fetchCooldown. A new box asks before the
+	// platform marks it active. The window restarts with the process.
+	dbTokenBootWindow = 15 * time.Minute
 )
 
 // DBTokenRelay serves GET /supabase/db-token with bearer-token authentication,
@@ -45,6 +50,8 @@ type DBTokenRelay struct {
 	lastRefresh   time.Time
 	lastLog       time.Time
 	lastLogStatus string
+	// firstFetch: the first platform fetch, which starts dbTokenBootWindow.
+	firstFetch time.Time
 }
 
 func NewDBTokenRelay(load func() (config.Config, error), logger *slog.Logger) *DBTokenRelay {
@@ -96,6 +103,13 @@ func (r *DBTokenRelay) tokenFreshLocked(now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// bootRaceLocked: not_supabase before the first token, inside dbTokenBootWindow. A new box
+// asks before the platform marks it active; the 5-minute cooldown would hold its first
+// login back up to that long after the deploy finished.
+func (r *DBTokenRelay) bootRaceLocked(now time.Time) bool {
+	return r.status == "not_supabase" && r.fetchedAt.IsZero() && now.Sub(r.firstFetch) < dbTokenBootWindow
 }
 
 func (r *DBTokenRelay) tokenUnexpiredLocked(now time.Time) bool {
@@ -158,9 +172,10 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Back off briefly on a failed fetch, including forced refresh requests.
-	// Terminal statuses and successful near-expiry fetches retain the longer cooldown.
+	// Terminal statuses and successful near-expiry fetches retain the longer cooldown,
+	// except not_supabase before the first token inside the boot window (bootRaceLocked).
 	cooldown := fetchCooldown
-	if transient {
+	if transient || r.bootRaceLocked(now) {
 		cooldown = dbTokenTransientCooldown
 	}
 	if !r.lastFetch.IsZero() && now.Sub(r.lastFetch) < cooldown {
@@ -193,6 +208,9 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 		r.lastRefresh = now
 	}
 	r.lastFetch = now
+	if r.firstFetch.IsZero() {
+		r.firstFetch = now
+	}
 	r.status = "upstream_error"
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), platformTimeout)
