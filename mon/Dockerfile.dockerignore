@@ -12,3 +12,4 @@
 !mon/metrics.yml
 !reporter/certs/rds-global-bundle.pem
 !reporter/certs/supabase-prod-ca-2021.pem
+!reporter/certs/supabase-prod-ca-2021.crt

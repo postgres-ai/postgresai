@@ -72,11 +72,18 @@ func main() {
 	// Load returns the environment settings even if the credential file cannot
 	// yet be read. The relay re-reads platform credentials when it needs them.
 	cfg, _ := config.Load()
-	if cfg.SupabaseHostMetrics {
+	if cfg.SupabaseHostMetrics || cfg.SupabaseDBToken {
+		mux := http.NewServeMux()
+		if cfg.SupabaseHostMetrics {
+			mux.Handle("/supabase/metrics", supabase.New(config.Load, slog.Default()).Handler())
+		}
+		if cfg.SupabaseDBToken {
+			supabase.NewDBTokenRelay(config.Load, slog.Default()).Register(mux)
+		}
 		// The relay is optional: a listener failure disables it and is logged,
 		// it never takes the runner down. net.Listen errors carry no secrets.
-		if closeRelay, err := serveRelay(cfg.SupabaseMetricsListen, supabase.New(config.Load, slog.Default()).Handler()); err != nil {
-			log.Printf("Supabase metrics relay disabled: %v", err)
+		if closeRelay, err := serveRelay(cfg.SupabaseMetricsListen, mux); err != nil {
+			log.Printf("Supabase relay disabled: %v", err)
 		} else {
 			defer closeRelay()
 		}

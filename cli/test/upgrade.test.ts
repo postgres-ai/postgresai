@@ -474,12 +474,13 @@ describe("in-place upgrade env migration (mon update / update-config)", () => {
   test("mon update keeps an existing token (no rotation)", () => {
     const testDir = project(
       "update-preserve-token",
-      "PGAI_TAG=0.18.0\nPGAI_MON_TOKEN=" + "b".repeat(64) + "\nPGAI_MON_READ_TOKEN=" + "c".repeat(64) + "\nREPLICATOR_PASSWORD=" + "a".repeat(64) + "\n",
+      "PGAI_TAG=0.18.0\nPGAI_MON_TOKEN=" + "b".repeat(64) + "\nPGAI_MON_READ_TOKEN=" + "c".repeat(64) + "\nPGAI_SUPABASE_DB_TOKEN_SECRET=" + "d".repeat(64) + "\nREPLICATOR_PASSWORD=" + "a".repeat(64) + "\n",
     );
     const result = runCliInDir(["mon", "update"], testDir, offline);
     const envContent = fs.readFileSync(resolve(testDir, ".env"), "utf8");
     expect(envContent).toMatch(/^PGAI_MON_TOKEN=b{64}$/m);
     expect(envContent).toMatch(/^PGAI_MON_READ_TOKEN=c{64}$/m);
+    expect(envContent).toMatch(/^PGAI_SUPABASE_DB_TOKEN_SECRET=d{64}$/m);
     expect(envContent).toMatch(/^REPLICATOR_PASSWORD=a{64}$/m);
     expect(result.stdout).toMatch(/\.env is up to date/);
   }, { timeout: TEST_TIMEOUT });
@@ -625,7 +626,12 @@ describe("in-place upgrade compose refresh (non-git npx upgrade)", () => {
     const testDir = resolve(tempDir, "update-stale-compose");
     fs.mkdirSync(testDir, { recursive: true });
 
-    fs.writeFileSync(resolve(testDir, ".env"), "PGAI_TAG=0.14.0\n");
+    const tokenSettings = [
+      "PGAI_SUPABASE_DB_TOKEN=true",
+      "PGAI_SUPABASE_DB_TOKEN_SECRET=keep-this-secret",
+      "PGAI_PASSWORD_URL=http://instance-jobs:9188/supabase/db-token",
+    ];
+    fs.writeFileSync(resolve(testDir, ".env"), ["PGAI_TAG=0.14.0", ...tokenSettings, ""].join("\n"));
     fs.writeFileSync(resolve(testDir, "docker-compose.yml"), STALE_COMPOSE);
     fs.writeFileSync(resolve(testDir, "instances.yml"), "# instances\n- name: keep-me\n");
     // A docker whose every call succeeds: a failed pull would put the old compose back.
@@ -643,6 +649,8 @@ describe("in-place upgrade compose refresh (non-git npx upgrade)", () => {
     const after = fs.readFileSync(resolve(testDir, "docker-compose.yml"), "utf8");
     expect(after).toMatch(/PGAI_MON_STORE/);
     expect(fs.readFileSync(resolve(testDir, "instances.yml"), "utf8")).toMatch(/keep-me/);
+    const envLines = fs.readFileSync(resolve(testDir, ".env"), "utf8").split("\n");
+    for (const setting of tokenSettings) expect(envLines).toContain(setting);
     const backups = listBackups(testDir);
     expect(backups.length).toBe(1);
     expect(backups[0]).toMatch(/^docker-compose\.yml\.bak-0\.14\.0-[0-9a-f]{8}$/);

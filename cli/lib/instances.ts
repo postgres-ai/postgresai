@@ -19,6 +19,7 @@ import { Client, type ClientConfig } from "pg";
 export interface Instance {
   name: string;
   conn_str?: string;
+  password_url?: string;
   preset_metrics?: string;
   custom_metrics?: any;
   is_enabled?: boolean;
@@ -68,8 +69,8 @@ export function loadInstances(file: string): Instance[] {
   return parsed as Instance[];
 }
 
-export function buildInstance(name: string, connStr: string): Instance {
-  return {
+export function buildInstance(name: string, connStr: string, passwordUrl?: string): Instance {
+  const inst: Instance = {
     name,
     conn_str: connStr,
     preset_metrics: "full",
@@ -87,6 +88,10 @@ export function buildInstance(name: string, connStr: string): Instance {
       sink_type: "~sink_type~",
     },
   };
+  if (passwordUrl && passwordUrl.trim()) {
+    inst.password_url = passwordUrl.trim();
+  }
+  return inst;
 }
 
 /**
