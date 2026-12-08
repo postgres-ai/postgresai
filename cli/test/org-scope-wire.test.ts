@@ -50,7 +50,6 @@ const ORG_AGNOSTIC_COMMANDS = [
   "auth login",
   "auth remove-key",
   "auth show-key",
-  "feedback",
   "skills install",
   "skills list",
   "skills remove",
