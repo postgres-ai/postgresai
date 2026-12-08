@@ -13,6 +13,10 @@ export interface TenantSecrets {
   box_token_version: number;
   project: string;
   cluster: string | null;
+  /** Supabase Database Token Access (#1421): the tenant logs in with a token its own relay fetches. */
+  supabase_db_token?: boolean;
+  /** The tenant's instance secret, which its relay sends to fetch the token. */
+  instance_secret?: string | null;
 }
 
 export class HostChannel {

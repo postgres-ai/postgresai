@@ -230,6 +230,63 @@ describe("TenantManager P2-1 review fixes", () => {
     }
   });
 
+  test("Supabase Database Token Access (#1421): a token tenant gets its relay, password_url and instance secret", async () => {
+    const { dir, cfg, mgr } = makeManager();
+    const logSpy = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const files = new Map<string, string>();
+      const owners = new Map<string, [number, number]>();
+      mgr.host.ensureUser = async () => {};
+      mgr.host.ensureDir = (d: string) => fs.mkdirSync(d, { recursive: true });
+      mgr.host.writeFile = (f: string, c: string, uid: number, mode: number) => {
+        fs.writeFileSync(f, c); files.set(path.basename(f), c); owners.set(path.basename(f), [uid, mode]);
+      };
+      mgr.host.rewriteInPlace = (f: string, c: string) => { fs.writeFileSync(f, c); files.set(path.basename(f), c); };
+      mgr.host.up = async () => {};
+      mgr.host.stopReader = async () => {};
+      mgr.creds.set = () => {};
+      const secret = "b".repeat(64);
+      let boxToken = "tok";
+      let tokenOn = true;
+      mgr.channel.secrets = async () => ({
+        db_urls: ["postgresql://postgres_ai_user_1d114c46.abcdefghijklmnopqrst@aws-1-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=verify-full"],
+        rds_role_arn: null, rds_external_id: null, box_token: boxToken, box_token_version: 1, project: "7", cluster: "shop",
+        supabase_db_token: tokenOn, instance_secret: tokenOn ? secret : null,
+      });
+      mgr.desired = { set_generation: 1, host: hostMeta("run", 0), tenants: [tenant("t-tok", 7)] } satisfies DesiredSet;
+      await mgr.startTenant(tenant("t-tok", 7), false, "4.0.0-pre14");
+
+      const relay = fs.readFileSync(path.join(configDir(cfg.host, UID_BASE + 7), "dbtoken-relay.secret"), "utf8").trim();
+      expect(relay).toMatch(/^[0-9a-f]{48}$/);
+      const compose = files.get("compose.yml") ?? [...files.entries()].find(([k]) => k.endsWith(".yml") && files.get(k)!.includes("services"))?.[1] ?? "";
+      expect(compose).toContain("PGAI_SUPABASE_DB_TOKEN: 'true'");
+      expect(compose.split(`PGAI_SUPABASE_DB_TOKEN_SECRET: ${relay}`).length - 1).toBe(3); // pgai-mon, instance-jobs, postgres-reports
+      expect(files.get("instances.yml")).toContain("password_url: http://instance-jobs:9188/supabase/db-token");
+      expect(files.get("pgwatch-config")).toContain(`instance_secret=${secret}\n`);
+      expect(owners.get("dbtoken-relay.secret")).toEqual([0, 0o600]);
+
+      // a restart reuses the relay secret: pgai-mon, the reporter and instance-jobs must agree on it
+      await mgr.startTenant(tenant("t-tok", 7), false, "4.0.0-pre14");
+      expect(fs.readFileSync(path.join(configDir(cfg.host, UID_BASE + 7), "dbtoken-relay.secret"), "utf8").trim()).toBe(relay);
+
+      // a box token refresh rewrites the config and keeps the instance secret
+      boxToken = "tok2";
+      await mgr.refreshBoxToken(tenant("t-tok", 7));
+      expect(files.get("pgwatch-config")).toContain("api_key=tok2\n");
+      expect(files.get("pgwatch-config")).toContain(`instance_secret=${secret}\n`);
+
+      // without token access: no password_url, no instance secret, no relay env
+      tokenOn = false;
+      await mgr.startTenant(tenant("t-plain", 8), false, "4.0.0-pre14");
+      expect(files.get("instances.yml")).not.toContain("password_url");
+      expect(files.get("pgwatch-config")).not.toContain("instance_secret=");
+      expect(fs.existsSync(path.join(configDir(cfg.host, UID_BASE + 8), "dbtoken-relay.secret"))).toBe(false);
+    } finally {
+      logSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("stopReader errors during stop transition are logged rather than silently swallowed", async () => {
     const { dir, mgr } = makeManager();
     const logSpy = spyOn(console, "log").mockImplementation(() => {});
