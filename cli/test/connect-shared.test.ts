@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { connect, connectStatus, resultLines, stepProgress, type ConnectDeps, type Database } from "../lib/connect";
 import { monitoringSteps } from "../lib/deploy";
+import { HttpStatusError } from "../lib/util";
 
 // platform-all#1378: pgai mon deploy for a trial or Starter org runs the database on
 // PostgresAI's shared monitoring machine: no box to place, a free trial to confirm, the
@@ -190,8 +191,67 @@ describe("pgai mon deploy on the shared monitoring machine", () => {
     expect(starterPlans).toEqual(["startup"]);
     expect(fs2.calls.find((c) => c.startsWith("create "))!).toContain('"software_plan":"startup"');
 
+    // --plan growth keeps growth and prints Growth trial message
+    const growthPlans: Array<string | undefined> = [];
+    const fg = fake({
+      quote: async (_c, _cl, plan) => { growthPlans.push(plan); return { ...SHARED_TRIAL, plan: "growth" }; },
+      rows: [active()],
+    });
+    const rGrowth = await connect(URL, { waitMs: 60_000, yes: true, vcpus: 2, plan: "growth" }, fg.deps);
+    expect(growthPlans).toEqual(["growth"]);
+    expect(fg.calls.find((c) => c.startsWith("create "))!).toContain('"software_plan":"growth"');
+    expect(fg.lines).toContain("Free for 14 days on the Growth plan, no card needed");
+    expect(rGrowth).toMatchObject({ status: "ready", shared: true, trial: true });
+    expect(resultLines(rGrowth)).toContain("  Trial:           14-day free trial (no card required)");
+
+    // --plan scale with no-card 14-day free trial clearly displays trial terms and deploys without a card
+    const validDeployOptions = async () => ({
+      choice: { cloud: "aws", location: "us-east-1", cloud_label: "AWS", location_label: "us-east-1", reason: "default", reason_text: "default" },
+      clouds: [{ code: "aws", label: "AWS", available: true }],
+      locations: { aws: [{ code: "us-east-1", label: "us-east-1", available: true }] },
+    }) as never;
+    const makeScaleTrialFake = (withDeployOptions = true) => fake({
+      quote: async () => ({
+        ...SHARED_TRIAL,
+        plan: "scale",
+        placement: "dedicated" as const,
+        trial: true,
+        trial_state: "available",
+        trial_days: 14,
+        billed: false,
+        has_payment_method: false,
+        requires_payment_method: false,
+        price: { amount: 51200, currency: "usd", interval: "month" },
+        allowlist: undefined,
+      }),
+      deployOptions: withDeployOptions ? validDeployOptions : undefined,
+      createReply: { id: "i-scale-trial", name: NAME, status: "launch_requested", trial: true },
+      rows: [{ id: "i-scale-trial", name: NAME, provider: "self-managed", status: "active", dashboard_url: "https://g.example", host_metrics: false, cluster: "db.example.com:5432", database: "app" }],
+    });
+    const rScaleTrialStop = await connect(URL, { waitMs: 0, vcpus: 2, plan: "scale" }, makeScaleTrialFake(true).deps);
+    expect(rScaleTrialStop).toMatchObject({
+      status: "action_required",
+      trial: true,
+      requires_payment_method: false,
+      price: "free for 14 days on the Scale plan, no card needed, then $512.00/month",
+    });
+    // Legacy platform without deployOptions also stops cleanly to confirm the Scale trial
+    const rScaleTrialLegacyStop = await connect(URL, { waitMs: 0, vcpus: 2, plan: "scale" }, makeScaleTrialFake(false).deps);
+    expect(rScaleTrialLegacyStop).toMatchObject({
+      status: "action_required",
+      trial: true,
+      next: "Re-run with --yes to start the free trial. Nothing was created",
+    });
+    const rScaleTrialGo = await connect(URL, { waitMs: 60_000, yes: true, vcpus: 2, plan: "scale" }, makeScaleTrialFake(true).deps);
+    expect(rScaleTrialGo).toMatchObject({
+      status: "ready",
+      trial: true,
+      price: "free for 14 days on the Scale plan, no card needed, then $512.00/month",
+    });
+    expect(resultLines(rScaleTrialGo)).toContain("  Trial:           14-day free trial (no card required)");
+
     // Invalid plan rejected
-    await expect(connect(URL, { waitMs: 0, plan: "bogus" }, fake().deps)).rejects.toThrow("--plan must be starter or scale");
+    await expect(connect(URL, { waitMs: 0, plan: "bogus" }, fake().deps)).rejects.toThrow("--plan must be starter, growth, or scale");
   });
 
   test("L7: a full machine queues the database and returns at once (exit 0)", async () => {
@@ -222,8 +282,124 @@ describe("pgai mon deploy on the shared monitoring machine", () => {
     f.deps.quote = async () => ({ ...(await fake({}).deps.quote()), trial: false, trial_state: "paused", requires_payment_method: true }) as never;
     const r = await connect(URL, { waitMs: 60_000, yes: true, vcpus: 2 }, f.deps);
     expect(r.status).toBe("action_required");
+    expect(r.trial_state).toBe("paused");
     expect(r.next).toStartWith("New free trials are paused right now. ");
     expect(f.calls.filter((c) => c.startsWith("create"))).toEqual([]);
+  });
+
+  test("free trial already used / paused: clearly tells the user without card, with card, on declined card, and stays quiet on non-billed deploys", async () => {
+    const validDeployOptions = async () => ({
+      choice: { cloud: "aws", location: "us-east-1", cloud_label: "AWS", location_label: "us-east-1", reason: "default", reason_text: "default" },
+      clouds: [{ code: "aws", label: "AWS", available: true }],
+      locations: { aws: [{ code: "us-east-1", label: "us-east-1", available: true }] },
+    }) as never;
+
+    // Without a card: stops with explicit "Free trial already used" message + billing link (no duplicate line in resultLines)
+    const fNoCard = fake({ deployOptions: validDeployOptions });
+    fNoCard.deps.quote = async () => ({
+      ...(await fake({}).deps.quote()),
+      plan: "scale",
+      placement: "dedicated",
+      trial: false,
+      trial_state: "used",
+      billed: true,
+      has_payment_method: false,
+      requires_payment_method: true,
+      price: { amount: 51200, currency: "usd", interval: "month" },
+      allowlist: undefined,
+    }) as never;
+    const rNoCard = await connect(URL, { waitMs: 0, vcpus: 2, plan: "scale" }, fNoCard.deps);
+    expect(rNoCard.status).toBe("action_required");
+    expect(rNoCard.trial_state).toBe("used");
+    expect(rNoCard.next).toStartWith("Free trial already used for this organization, user, or database. ");
+    expect(resultLines(rNoCard).filter((l) => /free trial already used/i.test(l))).toHaveLength(1);
+
+    // With a card on file (used): prints clean Note: line (not prefixed by "Estimated cost:") and paid plan price
+    const fWithCard = fake({
+      quote: async () => ({
+        ...SHARED_TRIAL,
+        plan: "scale",
+        placement: "dedicated" as const,
+        trial: false,
+        trial_state: "used",
+        billed: true,
+        has_payment_method: true,
+        requires_payment_method: false,
+        price: { amount: 51200, currency: "usd", interval: "month" },
+        allowlist: undefined,
+      }),
+      deployOptions: validDeployOptions,
+    });
+    const rWithCard = await connect(URL, { waitMs: 0, vcpus: 2, plan: "scale" }, fWithCard.deps);
+    expect(rWithCard.status).toBe("action_required");
+    expect(rWithCard.trial_state).toBe("used");
+    expect(fWithCard.lines).toContain("Note: Free trial already used for this organization, user, or database. This deploy is billed at the plan price.");
+    expect(fWithCard.lines).toContain("Estimated cost: $512.00/month per database cluster (scale plan)");
+    expect(resultLines(rWithCard)).toContain("Note: Free trial already used for this organization, user, or database — this deploy is billed at the plan price.");
+
+    // Declined card on file when trial_state=used still replaces "Add a payment method at " cleanly
+    const fDeclined = fake({
+      quote: async () => ({
+        ...SHARED_TRIAL,
+        plan: "scale",
+        placement: "dedicated" as const,
+        trial: false,
+        trial_state: "used",
+        billed: true,
+        has_payment_method: true,
+        requires_payment_method: false,
+        price: { amount: 51200, currency: "usd", interval: "month" },
+        allowlist: undefined,
+      }),
+      deployOptions: validDeployOptions,
+    });
+    fDeclined.deps.create = async () => { throw new HttpStatusError("Card was declined", 402, "PT402"); };
+    const rDeclined = await connect(URL, { waitMs: 0, yes: true, vcpus: 2, plan: "scale" }, fDeclined.deps);
+    expect(rDeclined.status).toBe("action_required");
+    expect(rDeclined.next).toContain("Free trial already used");
+    expect(rDeclined.next).toContain("The payment method on file was declined: update it at ");
+
+    // With a card on file (paused): prints clean paused Note: line and resultLines note
+    const fPausedWithCard = fake({
+      quote: async () => ({
+        ...SHARED_TRIAL,
+        plan: "scale",
+        placement: "dedicated" as const,
+        trial: false,
+        trial_state: "paused",
+        billed: true,
+        has_payment_method: true,
+        requires_payment_method: false,
+        price: { amount: 51200, currency: "usd", interval: "month" },
+        allowlist: undefined,
+      }),
+      deployOptions: validDeployOptions,
+    });
+    const rPausedWithCard = await connect(URL, { waitMs: 0, vcpus: 2, plan: "scale" }, fPausedWithCard.deps);
+    expect(rPausedWithCard.status).toBe("action_required");
+    expect(rPausedWithCard.trial_state).toBe("paused");
+    expect(fPausedWithCard.lines).toContain("Note: New free trials are paused right now. This deploy is billed at the plan price.");
+    expect(resultLines(rPausedWithCard)).toContain("Note: New free trials are paused right now — this deploy is billed at the plan price.");
+
+    // Non-billed deploy (e.g. same_cluster / free_slots) with trial_state=used does NOT emit trial-used billing note
+    const fIncluded = fake({
+      quote: async () => ({
+        ...SHARED_TRIAL,
+        plan: "startup",
+        placement: "shared" as const,
+        trial: false,
+        trial_state: "used",
+        billed: false,
+        reason: "same_cluster",
+        has_payment_method: true,
+        requires_payment_method: false,
+      }),
+      rows: [active()],
+    });
+    const rIncluded = await connect(URL, { waitMs: 60_000, yes: true, vcpus: 2 }, fIncluded.deps);
+    expect(rIncluded.status).toBe("ready");
+    expect(rIncluded.trial_state).toBeUndefined();
+    expect(fIncluded.lines.some((l) => l.includes("Free trial already used"))).toBe(false);
   });
 
   test("a paid Starter cluster (no trial) shows its price and asks as for any billed box", async () => {
@@ -313,7 +489,7 @@ describe("pgai mon deploy on the shared monitoring machine", () => {
     }
   });
 
-  test("R1-1: PrivateLink and Supabase refuse --plan cleanly; #fragment weak sslmode rejected", async () => {
+  test("R1-1: PrivateLink refuses --plan cleanly; #fragment weak sslmode rejected", async () => {
     // 1. weakSslmode rejects trailing #fragment before DB probe
     const frag = fake({
       prepare: async () => { throw new Error("prepare must not be called for #fragment weak sslmode"); },
@@ -334,20 +510,6 @@ describe("pgai mon deploy on the shared monitoring machine", () => {
       expect(rPl.next).toContain("--plan is not supported for AWS PrivateLink deploys yet");
       expect(pl.calls).toEqual([]);
     }
-
-    // 3. Supabase CLI refuses --plan scale and --plan starter cleanly (URL and --supabase-project paths)
-    const sbUrl = "postgresql://postgres:pw@db.abcdefghijklmnopqrst.supabase.co:5432/postgres";
-    for (const p of ["scale", "starter"]) {
-      const sb = fake();
-      const rSb = await connect(sbUrl, { waitMs: 0, plan: p, yes: true }, sb.deps);
-      expect(rSb.status).toBe("action_required");
-      expect(rSb.next).toContain("--plan is not supported for Supabase CLI deploys yet");
-      expect(sb.calls).toEqual([]);
-    }
-    const sbProj = fake();
-    const rSbProj = await connect("", { waitMs: 0, provider: "supabase", supabaseProject: "abcdefghijklmnopqrst", plan: "scale", yes: true }, sbProj.deps);
-    expect(rSbProj.status).toBe("action_required");
-    expect(rSbProj.next).toContain("--plan is not supported for Supabase CLI deploys yet");
-    expect(sbProj.calls).toEqual([]);
+    // Supabase takes --plan: connect.test.ts ("--plan: quoted, placed and sent with the box").
   });
 });

@@ -326,8 +326,8 @@ infrastructure; do not describe it as a free cloud trial.
 `pgai mon deploy` accepts `--plan starter` (shared monitoring machine: 14-day
 free trial with no card required for new organizations, then $16/cluster/month)
 or `--plan scale` (dedicated monitoring box, $512/cluster/month). Pass `--plan`
-to match the user's choice on direct URL deploys; omit it for Supabase CLI and
-AWS PrivateLink deploys, where `--plan` is not yet supported (the organization's
+to match the user's choice on direct URL and Supabase deploys; omit it for AWS
+PrivateLink deploys, where `--plan` is not yet supported (the organization's
 default plan applies there).
 
 The deploy result supplies a `trial` flag (when starting a 14-day Starter free
@@ -340,7 +340,7 @@ true` is present. If the user requires a particular plan and the quote cannot
 establish it, resolve that with support before deployment.
 
 If a billed quote still names a different plan from the user's choice (for
-example on Supabase or AWS PrivateLink where `--plan` is not yet supported, or
+example on AWS PrivateLink where `--plan` is not yet supported, or
 when `--plan` was refused), stop before `--yes`. Link to the
 [plan choices](https://postgres.ai/pricing) and the
 [Console setup guide](https://postgres.ai/docs/monitoring/getting-started)

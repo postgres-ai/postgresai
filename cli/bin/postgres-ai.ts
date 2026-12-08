@@ -4937,7 +4937,7 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   }
   // Else the host's provider.
   const provider = projectMode ? "supabase" : ipFirstNoUrl ? (PROVIDERS.find((p) => p === explicit) ?? "self-managed") : PROVIDERS.find((p) => p === explicit) ?? detectCloudProvider(url);
-  let plan: "startup" | "scale" | undefined;
+  let plan: "startup" | "growth" | "scale" | undefined;
   try {
     plan = planArg(opts.plan);
   } catch (err) {
@@ -5184,7 +5184,7 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   "the box's region on its cloud (default: the database's region when that cloud has it; see below)",
   "where the monitoring box runs: aws or hetzner (default: the database's cloud, else aws)")
   .description("deploy PostgresAI Cloud monitoring for a database: prepare it, start monitoring (shared machine for Starter/14-day free trial, or a dedicated Scale box), print Database health and dashboards")
-  .option("--plan <plan>", "monitoring plan: starter (14-day free trial on the shared machine, no card required, then $16/mo) or scale (dedicated box); not yet supported for Supabase or AWS PrivateLink")
+  .option("--plan <plan>", "monitoring plan: starter ($16/mo), growth ($128/mo, shared machine), or scale ($512/mo, dedicated box) — all include a 14-day free trial with no card required; not yet supported for AWS PrivateLink")
   .option("--provider <provider>", "generic (direct PostgreSQL URL; alias: self-managed) | clickhouse | rds | supabase (default: detected from the host)")
   .option("--clickhouse-key <id:secret>", "ClickHouse Cloud API key (Basic Service API Reader) for CPU, memory and disk; or CLICKHOUSE_KEY_ID + CLICKHOUSE_KEY_SECRET")
   .option("--self-hosted", "run the monitoring stack on this machine (mon local-install) instead of PostgresAI Cloud")
@@ -5219,7 +5219,7 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "allow, and prefer are rejected). Run `pgai mon deploy --ip-first` (with or without a URL)",
     "to print the shared allowlist (step \"allow_shared\"; exits 0 without a URL, exit 3 with a URL)",
     "before connecting. Pass --plan scale to deploy a dedicated monitoring box instead (not yet",
-    "supported for Supabase or AWS PrivateLink).",
+    "supported for AWS PrivateLink).",
     "",
     "Where a dedicated box runs (--plan scale or Scale orgs): the platform decides, as the console does, and deploy prints it before the",
     "price (\"Monitoring box: AWS, us-east-2 (same region as your database)\"). Without --cloud and",

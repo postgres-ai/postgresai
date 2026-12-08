@@ -129,6 +129,8 @@ export interface ConnectResult {
   shared?: boolean;
   queued?: boolean;
   trial?: boolean;
+  /** 'used' or 'paused' when the user/org/database is out of free trials (paid deploy). */
+  trial_state?: string;
   console_url?: string;
   allowlist?: SharedAllowlist;
 }
@@ -287,9 +289,9 @@ export interface ConnectDeps {
    * v1.monitoring_deploy_options (platform-all#972): where the box would run for this database
    * and --cloud/--location, decided by the platform (the Console asks the same).
    */
-  deployOptions?(args: { db_host?: string; supabase_project_ids?: string[]; cloud?: string; location?: string; check_stock?: boolean }): Promise<DeployOptions>;
+  deployOptions?(args: { db_host?: string; supabase_project_ids?: string[]; cloud?: string; location?: string; check_stock?: boolean; software_plan?: string }): Promise<DeployOptions>;
   /** What the next box costs, with the coupon checked. */
-  /** `cluster`: lower(host):port of the URL, which the price is per. `plan`: optional software_plan ('startup' | 'scale'). */
+  /** `cluster`: lower(host):port of the URL, which the price is per. `plan`: optional software_plan ('startup' | 'growth' | 'scale'). */
   quote(coupon?: string, cluster?: string, plan?: string): Promise<Quote>;
   /** The console page where the org adds a payment method, when the quote names none. */
   billingUrl(orgAlias: string): string;
@@ -385,7 +387,7 @@ export interface ConnectOptions {
   cloud?: string;
   /** --location: a region of the box's cloud (default: the platform's choice). */
   location?: string;
-  /** --plan: starter (shared monitoring machine, 14-day free trial) or scale (dedicated box). */
+  /** --plan: starter or growth (shared monitoring machine) or scale (dedicated box); each starts with a 14-day free trial. */
   plan?: string;
   /** --vcpus: the database server's vCPUs; AAS is collected only with them. */
   vcpus?: number;
@@ -446,6 +448,12 @@ type Placed = { place: Place; options: DeployOptions };
 
 /** The quote as one line: free, included (a cluster already billed), the price per cluster, or the price after the coupon. */
 export function priceText(q: Quote): string {
+  if (q.trial) {
+    const days = q.trial_days ?? 14;
+    const planName = q.plan === "growth" ? "Growth" : q.plan === "scale" ? "Scale" : "Starter";
+    const after = q.price?.amount ? `, then ${money(q.price.amount, q.price.currency)}/${q.price.interval}` : "";
+    return `free for ${days} days on the ${planName} plan, no card needed${after}`;
+  }
   if (!q.billed && q.same_cluster) return `included: same database cluster as ${q.same_cluster}, no extra charge`;
   if (!q.billed) return q.free_slots.total ? `free (${q.free_slots.remaining} of ${q.free_slots.total} free slots)` : "free";
   const { amount, currency, interval } = q.price;
@@ -803,6 +811,7 @@ function personLines(r: ConnectResult): string[] {
         ...(r.dashboard_url ? [`  Grafana:         ${r.dashboard_url}`] : []),
         ...(r.console_url ? [`  Dashboards:      ${r.console_url}`] : []),
         ...(r.shared ? ["  Runs on:         PostgresAI's shared monitoring machine"] : []),
+        ...(r.trial ? ["  Trial:           14-day free trial (no card required)"] : []),
         ...(r.price ? [`  Price:           ${r.price}`] : []),
         ...(r.cloud ? [`  Runs on:         ${cloudWord(r.cloud)}, ${r.location}`] : []),
         ...(r.egress_ip ? [`  Connects from:   ${r.egress_ip}`] : []),
@@ -836,7 +845,15 @@ function personLines(r: ConnectResult): string[] {
       // PrivateLink (postgresai#454): the stack's link on its own line, whole.
       if (r.step === "privatelink_stack" && r.cfn_url && !r.terraform_dir) return [r.next, `  ${r.cfn_url}`];
       // Not deployed for want of --yes: where else it can run, a line per cloud (JSON has them in `choices`).
-      return r.choices ? [r.next, ...Object.entries(r.choices).map(([cloud, codes]) => `  --cloud ${cloud} --location ${codes.join("|")}`)] : [r.next];
+      const trialUnavailableLine =
+        r.trial_state === "used" && !/free trial already used/i.test(r.next)
+          ? ["Note: Free trial already used for this organization, user, or database — this deploy is billed at the plan price."]
+          : r.trial_state === "paused" && !/free trials are paused/i.test(r.next)
+            ? ["Note: New free trials are paused right now — this deploy is billed at the plan price."]
+            : [];
+      return r.choices
+        ? [...trialUnavailableLine, r.next, ...Object.entries(r.choices).map(([cloud, codes]) => `  --cloud ${cloud} --location ${codes.join("|")}`)]
+        : [...trialUnavailableLine, r.next];
   }
 }
 
@@ -868,52 +885,72 @@ export function boxWords(state: string | null | undefined): string {
   return monitoringStatus(state).replace("_", " ");
 }
 
-type Billing = Pick<ConnectResult, "price" | "requires_payment_method" | "coupon">;
+type Billing = Pick<ConnectResult, "price" | "requires_payment_method" | "coupon" | "trial" | "trial_state">;
 
 /**
  * A new box's billing: its fields for the result, the billing page for a
  * missing payment method, and `stop` when something comes first (a coupon
  * that does not apply, no payment method, a billed box not accepted).
  */
-async function billingFor(q: Quote, name: string, opts: ConnectOptions, deps: ConnectDeps, show: (price: string) => void,
+async function billingFor(q: Quote, name: string, opts: ConnectOptions, deps: ConnectDeps, show: (line: string) => void,
   ask?: (price: string) => Promise<Decision>): Promise<{ billing: Billing; billingPage: Billing & { next: string }; billingUrl: string; accepted: boolean; stop?: Partial<ConnectResult> & { next: string }; placed?: Placed }> {
-  const billing: Billing = { price: priceText(q), requires_payment_method: q.requires_payment_method };
+  const trialUnavailable = !q.trial && (q.billed || q.requires_payment_method) && (q.trial_state === "used" || q.trial_state === "paused");
+  const billing: Billing = {
+    price: priceText(q),
+    requires_payment_method: q.requires_payment_method,
+    ...(q.trial ? { trial: true } : {}),
+    ...(trialUnavailable ? { trial_state: q.trial_state } : {}),
+  };
   if (opts.coupon) {
     billing.coupon = q.promo?.valid
       ? { code: q.promo.code, valid: true, description: q.promo.discount_description }
       : { code: opts.coupon, valid: false, error: q.promo?.error ?? "not valid" };
   }
   const billingUrl = q.billing_url ?? deps.billingUrl(q.org_alias);
-  // platform-all#1378: say why no trial is offered when trials are switched off (found by story C16)
+  // platform-all#1378: say clearly when the user/org/database is out of free trials
+  const trialUnavailableReason = !trialUnavailable
+    ? null
+    : q.trial_state === "used"
+      ? "Free trial already used for this organization, user, or database."
+      : "New free trials are paused right now.";
   const billingPage = { ...billing, requires_payment_method: true,
-    next: q.trial_state === "paused" ? `New free trials are paused right now. ${noCardNext(billingUrl)}` : noCardNext(billingUrl) };
+    next: trialUnavailableReason ? `${trialUnavailableReason} ${noCardNext(billingUrl)}` : noCardNext(billingUrl) };
   const stop = (next: string) => ({ billing, billingPage, billingUrl, accepted: false, stop: { ...billing, next } });
   if (billing.coupon && !billing.coupon.valid) {
     return stop(`Promo code ${opts.coupon}: ${billing.coupon.error}. Nothing was changed: re-run with a valid code, or without ${opts.agent ? "coupon" : "--coupon"}`);
   }
   if (q.requires_payment_method) return { billing, billingPage, billingUrl, accepted: false, stop: billingPage };
+  if (trialUnavailableReason) {
+    show(`Note: ${trialUnavailableReason} This deploy is billed at the plan price.`);
+  }
   // The price on its own line first: a prompt may wrap or be cut where it is shown.
-  show(billing.price!);
+  show(estimateLine(billing.price!));
   // The platform placed the box: one question for any box, free or billed (A17).
   if (ask) {
     const d = await ask(billing.price!);
     if (!d.go) return { billing, billingPage, billingUrl, accepted: false, stop: { ...billing, ...d.stop } };
     return { billing, billingPage, billingUrl, accepted: q.billed, placed: d.place };
   }
-  // A platform from before --cloud: a billed box only, as before.
-  if (q.billed && !opts.yes && !(await deps.confirm(`Provision ${terminalText(name)}? (y/N): `))) {
+  // A platform from before --cloud: a billed box or free trial.
+  if (q.trial && !opts.yes) {
+    const days = q.trial_days ?? 14;
+    if (!(await deps.confirm(`Start the free ${days}-day trial for ${terminalText(name)}? (y/N): `))) {
+      return stop(opts.agent ? "Call deploy_monitoring again with yes: true to start the free trial. Nothing was created" : "Re-run with --yes to start the free trial. Nothing was created");
+    }
+  } else if (q.billed && !opts.yes && !(await deps.confirm(`Provision ${terminalText(name)}? (y/N): `))) {
     return stop(opts.agent ? `Call deploy_monitoring again with yes: true to accept ${billing.price}` : `Re-run with --yes to accept ${billing.price}`);
   }
   return { billing, billingPage, billingUrl, accepted: q.billed };
 }
 
-/** Normalize --plan / plan argument to platform software_plan ('startup' | 'scale'). */
-export function planArg(raw: string | undefined, agent?: boolean): "startup" | "scale" | undefined {
+/** Normalize --plan / plan argument to platform software_plan ('startup' | 'growth' | 'scale'). */
+export function planArg(raw: string | undefined, agent?: boolean): "startup" | "growth" | "scale" | undefined {
   if (raw === undefined) return undefined;
   const v = raw.trim().toLowerCase();
   if (v === "starter" || v === "startup") return "startup";
+  if (v === "growth") return "growth";
   if (v === "scale") return "scale";
-  throw new Error(`${agent ? "plan" : "--plan"} must be starter or scale`);
+  throw new Error(`${agent ? "plan" : "--plan"} must be starter, growth, or scale`);
 }
 
 /** Return the first weak sslmode parameter anywhere in the URL's query string. */
@@ -1260,13 +1297,17 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         }
         if (quote.trial) {
           const days = quote.trial_days ?? 14;
-          progress("billing", `Free for ${days} days on the Starter plan, no card needed`);
+          const planName = quote.plan === "growth" ? "Growth" : "Starter";
+          billingUrl = quote.billing_url ?? deps.billingUrl(quote.org_alias);
+          billing = { price: priceText(quote), requires_payment_method: false, trial: true };
+          billingPage = { ...billing, requires_payment_method: true, next: noCardNext(billingUrl) };
+          progress("billing", `Free for ${days} days on the ${planName} plan, no card needed`);
           if (!opts.yes && !(await deps.confirm(`Start the free ${days}-day trial for ${terminalText(name)}? (y/N): `))) {
-            return { status: "action_required", provider, name, shared: true, trial: true, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
+            return { status: "action_required", provider, name, shared: true, ...billing, ...(quote.allowlist ? { allowlist: quote.allowlist } : {}),
               next: opts.agent ? "Call deploy_monitoring again with yes: true to start the free trial. Nothing was created" : "Re-run with --yes to start the free trial. Nothing was created" };
           }
         } else {
-          const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)));
+          const b = await billingFor(quote, name, opts, deps, (line) => progress("billing", line));
           if (b.stop) return { status: "action_required", provider, name, shared: true, ...b.stop };
           ({ billing, billingPage, billingUrl, accepted } = b);
         }
@@ -1275,7 +1316,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         // refuses changes nothing (platform-all#972).
         const placed = await placeBox(deps, opts, where, progress);
         place = placed?.place;
-        const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)),
+        const b = await billingFor(quote, name, opts, deps, (line) => progress("billing", line),
           placed && ((price) => decide(placed, name, price, opts, deps, where, progress)));
         // Where the box would run goes with every result from here on.
         if (b.stop) return { status: "action_required", provider, name, ...place, ...b.stop };
@@ -1447,7 +1488,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       if (created === "payment") return { status: "action_required", provider, name, ...billingPage! };
       // A card on file that Stripe declined is not a missing one.
       if (created === "declined") {
-        return { status: "action_required", provider, name, ...billingPage!, next: billingPage!.next.replace(/^Add a payment method at /, "The payment method on file was declined: update it at ") };
+        return { status: "action_required", provider, name, ...billingPage!, next: billingPage!.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
       }
       if (created === "price") return { status: "action_required", provider, name, ...billing, next: "The price changed since it was shown: re-run pgai mon deploy to see it" };
       if (created === "stored") {
@@ -1584,10 +1625,13 @@ async function placeBox(deps: ConnectDeps, opts: ConnectOptions, where: { db_hos
   if (!deps.deployOptions) return undefined;
   const cloud = opts.cloud?.trim().toLowerCase() || undefined;
   const location = opts.location?.trim() || undefined;
+  // The box type, and the stock checked for it, is the plan's (the platform assumes Starter without one).
+  const plan = planArg(opts.plan, opts.agent);
   const flag = (f: string) => (opts.agent ? f : `--${f}`);
   let options: DeployOptions;
   try {
-    options = await deps.deployOptions({ ...where, ...(cloud ? { cloud } : {}), ...(location ? { location } : {}), check_stock: true });
+    options = await deps.deployOptions({ ...where, ...(cloud ? { cloud } : {}), ...(location ? { location } : {}), check_stock: true,
+      ...(plan ? { software_plan: plan } : {}) });
   } catch (err) {
     if (httpStatus(err) !== 404) throw err;
     if (cloud) throw new Error(`This PostgresAI platform does not take ${flag("cloud")} yet: re-run without it. Nothing was created.`);
@@ -1771,9 +1815,6 @@ function supabaseOptionsRefused(opts: ConnectOptions): string | undefined {
   if (opts.monitoringUser !== undefined && opts.monitoringUser.trim() !== DEFAULT_MONITORING_USER) {
     return `${opts.agent ? "monitoring_user" : "--monitoring-user"} does not apply to Supabase: PostgresAI creates ${DEFAULT_MONITORING_USER} through the Supabase Management API`;
   }
-  if (opts.plan !== undefined && opts.plan.trim() !== "") {
-    return `${opts.agent ? "plan" : "--plan"} is not supported for Supabase CLI deploys yet; choose Starter or Scale in the Console, or omit ${opts.agent ? "plan" : "--plan"} to use the organization's default plan.`;
-  }
   return undefined;
 }
 
@@ -1943,15 +1984,17 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
   const where = { supabase_project_ids: [ref] };
   const placed = await placeBox(deps, opts, where, progress);
   let place = placed?.place;
+  // --plan: the platform bills and launches it; without it, the org's default plan.
+  const plan = planArg(opts.plan, opts.agent);
   let quote: Quote;
   try {
     // The org's price, not a cluster's: the Supabase provision bills every box.
-    quote = await deps.quote(opts.coupon);
+    quote = await deps.quote(opts.coupon, undefined, plan);
   } catch (err) {
     if (err instanceof HttpStatusError && err.status === 403) return stop(notAdminNext);
     throw err;
   }
-  const b = await billingFor(quote, label ?? name, opts, deps, (price) => progress("billing", estimateLine(price), label ? { project: label } : {}),
+  const b = await billingFor(quote, label ?? name, opts, deps, (line) => progress("billing", line, label ? { project: label } : {}),
     placed && ((price) => decide(placed, label ?? name, price, opts, deps, where, progress)));
   if (b.stop) return { status: "action_required", provider, name, ...place, ...b.stop };
   if (b.placed) place = b.placed.place;
@@ -1965,16 +2008,21 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
     ...(opts.coupon ? { promo_code: opts.coupon } : {}),
     ...(opts.vcpus ? { vcpus: opts.vcpus } : {}),
     ...(place ? { cloud: place.cloud, location: place.location } : {}),
+    ...(plan ? { software_plan: plan } : {}),
   }).catch((err) => {
     if (err instanceof HttpStatusError && err.status === 402) return /declined/i.test(err.message) ? "declined" as const : "payment" as const;
     if (err instanceof HttpStatusError && err.status === 412) return "price" as const;
     // An org billed by a partner (or a box that exists already): the platform says what to do.
     if (err instanceof HttpStatusError && err.status === 409) return { refused: errorText(err) };
+    // A platform from before --plan on Supabase: PostgREST finds no such function (no PT404 of the platform's own).
+    if (plan && err instanceof HttpStatusError && err.status === 404 && !err.sqlstate?.startsWith("PT")) {
+      return { refused: `This PostgresAI platform does not take ${opts.agent ? "plan" : "--plan"} for Supabase yet: re-run without it. Nothing was created.` };
+    }
     throw err;
   });
   if (typeof created === "object" && "refused" in created) return stop(created.refused);
   if (created === "payment") return { status: "action_required", provider, name, ...b.billingPage };
-  if (created === "declined") return { status: "action_required", provider, name, ...b.billingPage, next: b.billingPage.next.replace(/^Add a payment method at /, "The payment method on file was declined: update it at ") };
+  if (created === "declined") return { status: "action_required", provider, name, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
   if (created === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", b.billing);
   if (created.status === "failed") return { status: "failed", provider, name, id: created.id, ...b.billing, next: `${created.error} Re-run pgai mon deploy later.` };
   const box: Database = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: false };
@@ -2214,7 +2262,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
     if (vcpus) progress("billing", `vCPUs: ${vcpus} (${inst.instanceClass})`);
   }
   const where = `AWS, ${ep.region}`;
-  const b = await billingFor(quote, name, opts, deps, (price) => progress("billing", estimateLine(price)), async (price) => {
+  const b = await billingFor(quote, name, opts, deps, (line) => progress("billing", line), async (price) => {
     if (opts.yes) return { go: true };
     if (deps.ask) {
       return await deps.confirm(`Deploy ${terminalText(name)} over ${PL} (monitoring box on ${where})? [y/N] `)
@@ -2263,7 +2311,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
   });
   if (typeof created === "object" && "refused" in created) return stop(`${created.refused.replace(/\.?$/, ".")} No monitoring box was created.`, more);
   if (created === "payment") return { status: "action_required", provider, name, ...place, ...b.billingPage };
-  if (created === "declined") return { status: "action_required", provider, name, ...place, ...b.billingPage, next: b.billingPage.next.replace(/^Add a payment method at /, "The payment method on file was declined: update it at ") };
+  if (created === "declined") return { status: "action_required", provider, name, ...place, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
   if (created === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", more);
   let box: Database;
   if (created === "unanswered") {
