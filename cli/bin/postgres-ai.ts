@@ -64,6 +64,8 @@ import {
 import {
   fetchMonitoringDashboard,
   formatDashboardMarkdown,
+  isValidDashboardVarName,
+  orgLabelFromScope,
   parseDashboardUrl,
 } from "../lib/mon-dashboard";
 import { registerAasCollection, parseVcpus, aasSuccessMessage, aasArmingPath } from "../lib/aas-onboard";
@@ -1574,13 +1576,15 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
   }
 
   const opts = { ...actionCommand.opts<OrgOptions>() };
-  // For `pgai mon dashboard "<console-url>"`, infer --org from the URL when neither
-  // --org nor --org-id was passed explicitly, so global tokens work with a raw paste.
+  // For `pgai mon dashboard "<console-url>"`, infer --org from the URL ONLY when
+  // no explicit flag or env org selector (--org/--org-id/PGAI_ORG/PGAI_ORG_ID) was given.
   if (
     actionCommand.parent?.name() === "mon" &&
     actionCommand.name() === "dashboard" &&
     opts.org === undefined &&
     opts.orgId === undefined &&
+    !process.env[ORG_ENV]?.trim() &&
+    !process.env[ORG_ID_ENV]?.trim() &&
     typeof actionCommand.args[0] === "string"
   ) {
     const parsed = parseDashboardUrl(actionCommand.args[0]);
@@ -8165,14 +8169,14 @@ withOrgOptions(mon.command("dashboard"))
   .argument("[url]", "Console dashboard URL (carries org, instance, dashboard uid, from/to, var-*, and optional panel=<id>)")
   .option("--instance <uuid>", "monitoring instance UUID (overrides URL)")
   .option("--project <id|alias>", "project id, alias or name (when no URL or --instance is passed)")
-  .option("--uid <uid>", "dashboard UID (overrides URL)")
-  .option("--panel <id>", "numeric panel ID to focus on (overrides URL)", (v) => (/^\d+$/.test(v) ? Number(v) : NaN))
-  .option("--from <time>", "start time (ISO UTC, epoch ms, or relative like now-6h; overrides URL)")
-  .option("--to <time>", "end time (ISO UTC, epoch ms, or now; overrides URL)")
-  .option("--var <key=value>", "dashboard filter variable (repeatable, e.g. --var db_name=app)", (val: string, prev: string[] = []) => [...prev, val], [] as string[])
+  .option("--uid <uid>", "dashboard UID (default: first dashboard; overrides URL)")
+  .option("--panel <id>", "numeric panel ID to focus on (default: first 12 panels; overrides URL)", (v) => (/^\d+$/.test(v) ? Number(v) : NaN))
+  .option("--from <time>", "start time: ISO UTC, epoch ms/s, or relative like now-6h (default: now-6h; overrides URL)")
+  .option("--to <time>", "end time: ISO UTC, epoch ms/s, or relative like now or now-1h (default: now; overrides URL)")
+  .option("--var <key=value>", "dashboard filter variable (overrides URL var; repeatable for multi-value)", (val: string, prev: string[] = []) => [...prev, val], [] as string[])
   .option("--no-sql", "omit filled DuckDB SQL from output")
-  .option("--raw", "include full un-downsampled points in JSON output")
-  .option("--timeout <duration>", "wait budget for uncached panels (default: 90s)")
+  .option("--raw", "include all series, rows, and un-downsampled points (default caps: 8 series, 20/15 table rows)")
+  .option("--timeout <duration>", "wait budget for uncached panels (default: 90s; max: 1800s)")
   .option("--json", "output structured JSON instead of Markdown")
   .addHelpText("after", `
 Examples:
@@ -8197,7 +8201,7 @@ Examples:
       const cfg = config.readConfig();
       const { apiKey } = getConfig(rootOpts);
       if (!apiKey) {
-        console.error("API key is required. Run 'npx pgai auth login' first or set --api-key.");
+        console.error("API key is required. Run 'pgai auth' first or set --api-key.");
         process.exitCode = 1;
         return;
       }
@@ -8234,6 +8238,7 @@ Examples:
       }
 
       const vars: Record<string, string | string[]> = { ...(parsed?.vars ?? {}) };
+      const flagVars: Record<string, string[]> = Object.create(null);
       for (const entry of opts.var ?? []) {
         const eq = entry.indexOf("=");
         if (eq <= 0) {
@@ -8243,20 +8248,28 @@ Examples:
         }
         const k = entry.slice(0, eq).trim();
         const v = entry.slice(eq + 1);
-        const existing = vars[k];
-        vars[k] = existing === undefined ? v : Array.isArray(existing) ? [...existing, v] : [existing, v];
+        if (!isValidDashboardVarName(k)) {
+          console.error(`Invalid --var name "${k}": expected letters, digits, and underscores.`);
+          process.exitCode = 1;
+          return;
+        }
+        if (!Object.prototype.hasOwnProperty.call(flagVars, k)) flagVars[k] = [];
+        flagVars[k]!.push(v);
+      }
+      for (const [k, list] of Object.entries(flagVars)) {
+        vars[k] = list.length === 1 ? list[0]! : list;
       }
 
       const panelId = opts.panel !== undefined ? opts.panel : parsed?.panelId;
-      if (panelId !== undefined && (!Number.isInteger(panelId) || panelId < 0)) {
+      if (panelId !== undefined && (!Number.isSafeInteger(panelId) || panelId < 0)) {
         console.error(`Invalid --panel value: expected a non-negative integer.`);
         process.exitCode = 1;
         return;
       }
 
       const timeoutS = opts.timeout ? parseDurationSeconds(opts.timeout) : 90;
-      if (timeoutS === null || timeoutS < 1) {
-        console.error(`Invalid --timeout ${opts.timeout}: expected a duration like 60s or 2m.`);
+      if (timeoutS === null || timeoutS < 1 || timeoutS > 1800) {
+        console.error(`Invalid --timeout ${opts.timeout}: expected a duration between 1s and 1800s (e.g. 60s or 2m).`);
         process.exitCode = 1;
         return;
       }
@@ -8264,7 +8277,7 @@ Examples:
       const result = await fetchMonitoringDashboard({
         apiKey,
         apiBaseUrl,
-        org: opts.org ?? parsed?.org,
+        org: orgLabelFromScope(getActiveOrgScope()),
         instanceId,
         uid: opts.uid ?? parsed?.uid,
         panelId,
@@ -8280,6 +8293,9 @@ Examples:
         console.log(JSON.stringify(result, null, 2));
       } else {
         console.log(formatDashboardMarkdown(result));
+      }
+      if (result.incomplete) {
+        process.exitCode = 1;
       }
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));

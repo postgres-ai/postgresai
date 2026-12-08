@@ -1,22 +1,30 @@
 /**
  * `pgai mon dashboard` & MCP `mon_dashboard` — fetch cached Monitoring v4
- * dashboard/panel time-series and their server-filled DuckDB SQL (#1412).
+ * dashboard/panel time-series and their server-filled DuckDB SQL (platform-all#1412).
  *
  * Accepts a Console dashboard URL directly (encoding org, instance UUID,
  * dashboard UID, UTC `from`/`to`, `var-*` filters, and optional `panel=<id>`)
- * or explicit flags. Hits the platform result cache (`#1377`) when the Console
- * recently viewed the same window, and returns the unwrapped DuckDB SQL via
- * `v1.monitoring_dashboard_sql` so agents can follow up with `pgai mon sql`
- * without guessing metric names or schemas.
+ * or explicit flags. Hits the platform result cache (`platform-all#1377`) when
+ * the Console recently viewed the same window, and returns the unwrapped DuckDB
+ * SQL via `v1.monitoring_dashboard_sql` so agents can follow up with
+ * `pgai mon sql` without guessing metric names or schemas.
  */
 
-import { asyncPollDelayMs, resolveBaseUrls, redactSecretsForLog } from "./util";
+import {
+  asyncPollDelayMs,
+  HttpStatusError,
+  resolveBaseUrls,
+  redactSecretsForLog,
+  sqlstateOf,
+} from "./util";
 import { orgScopeHeaders, getActiveOrgScope, type OrgScope } from "./org-scope";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEADER_SAFE_ORG_RE = /^[\x21-\x7e]+$/;
+const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BLOCKED_VAR_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf"]);
 const REL_TIME_RE = /^now(?:-(\d+)([smhdw]))?$/;
+const ZONELESS_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/;
 const UNIT_MS: Record<string, number> = {
   s: 1_000,
   m: 60_000,
@@ -27,7 +35,22 @@ const UNIT_MS: Record<string, number> = {
 const MAX_KEYS_PER_BATCH = 16;
 const DEFAULT_MAX_POINTS = 800;
 const DEFAULT_PANEL_CAP = 12;
+const DEFAULT_SERIES_CAP = 8;
+const DEFAULT_TABLE_ROW_CAP = 20;
+const MARKDOWN_TABLE_ROW_CAP = 15;
 const DOWNSAMPLE_BUCKETS = 12;
+const ONE_DAY_MS = 86_400_000;
+
+export function isValidDashboardVarName(name: string): boolean {
+  return VAR_NAME_RE.test(name) && !BLOCKED_VAR_KEYS.has(name);
+}
+
+export function orgLabelFromScope(scope: OrgScope | undefined, fallbackOrgId?: number): string | undefined {
+  if (scope?.alias) return scope.alias;
+  if (scope?.id !== undefined) return String(scope.id);
+  if (fallbackOrgId !== undefined) return String(fallbackOrgId);
+  return undefined;
+}
 
 export interface ParsedDashboardUrl {
   org: string;
@@ -68,7 +91,7 @@ export function parseDashboardUrl(raw: string): ParsedDashboardUrl | null {
   parsed.searchParams.forEach((value, key) => {
     if (key.startsWith("var-")) {
       const name = key.slice(4);
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !BLOCKED_VAR_KEYS.has(name) && value !== "") {
+      if (isValidDashboardVarName(name) && value !== "") {
         if (!Object.prototype.hasOwnProperty.call(vars, name)) vars[name] = [];
         vars[name]!.push(value);
       }
@@ -89,7 +112,7 @@ export function parseDashboardUrl(raw: string): ParsedDashboardUrl | null {
   };
 }
 
-/** Resolve epoch ms, ISO-8601 timestamp, or Grafana relative time (`now-6h`, `now`). */
+/** Resolve epoch ms/s, ISO-8601 UTC timestamp, or Grafana relative time (`now-6h`, `now`). */
 export function resolveDashboardTime(value: string | undefined, fallback: string, anchorMs: number): number {
   const raw = (value ?? fallback).trim();
   const rel = REL_TIME_RE.exec(raw);
@@ -101,6 +124,29 @@ export function resolveDashboardTime(value: string | undefined, fallback: string
     const n = Number(raw);
     return raw.length <= 10 ? n * 1000 : n;
   }
+  const zoneless = ZONELESS_ISO_RE.exec(raw);
+  if (zoneless) {
+    const year = Number(zoneless[1]);
+    const month = Number(zoneless[2]);
+    const day = Number(zoneless[3]);
+    const hour = zoneless[4] ? Number(zoneless[4]) : 0;
+    const minute = zoneless[5] ? Number(zoneless[5]) : 0;
+    const second = zoneless[6] ? Number(zoneless[6]) : 0;
+    const ms = zoneless[7] ? Number(zoneless[7].padEnd(3, "0")) : 0;
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    const check = new Date(utcMs);
+    if (
+      check.getUTCFullYear() === year &&
+      check.getUTCMonth() === month - 1 &&
+      check.getUTCDate() === day &&
+      check.getUTCHours() === hour &&
+      check.getUTCMinutes() === minute &&
+      check.getUTCSeconds() === second
+    ) {
+      return utcMs;
+    }
+    throw new Error(`Invalid timestamp "${raw}": expected epoch ms, ISO-8601 UTC, or relative time like now-6h.`);
+  }
   const isoMs = Date.parse(raw);
   if (Number.isFinite(isoMs)) return isoMs;
   throw new Error(`Invalid timestamp "${raw}": expected epoch ms, ISO-8601 UTC, or relative time like now-6h.`);
@@ -110,6 +156,7 @@ interface RawPanelTarget {
   refId: string;
   hide?: boolean;
   format?: string;
+  vars?: string[];
 }
 
 interface RawPanel {
@@ -120,6 +167,16 @@ interface RawPanel {
   targets?: RawPanelTarget[];
   panels?: RawPanel[];
   fieldConfig?: { defaults?: { unit?: string } };
+}
+
+interface DashboardVariable {
+  name: string;
+  type?: string;
+  multi?: boolean;
+  includeAll?: boolean;
+  allValue?: string;
+  default?: string | string[] | null;
+  options?: { value: string; text?: string }[];
 }
 
 interface DashboardGetReply {
@@ -134,7 +191,7 @@ interface DashboardGetReply {
     uid: string;
     title: string;
     layout: { panels?: RawPanel[] };
-    variables?: { name: string; multi?: boolean; includeAll?: boolean }[];
+    variables?: DashboardVariable[];
   } | null;
 }
 
@@ -188,8 +245,9 @@ export interface PanelDigest {
   unit?: string;
   keys: string[];
   series: SeriesDigest[];
-  table?: { columns: string[]; rows: unknown[][]; truncated?: boolean };
-  errors?: { key: string; message: string }[];
+  total_series?: number;
+  table?: { columns: string[]; rows: unknown[][]; total_rows?: number; truncated?: boolean };
+  errors?: { key: string; error_class?: string; message: string }[];
   sql?: Record<string, string>;
 }
 
@@ -202,6 +260,9 @@ export interface DashboardFetchResult {
   vars: Record<string, string | string[]>;
   cache_hits: number;
   live_queries: number;
+  incomplete: boolean;
+  sql_error?: string;
+  total_panels?: number;
   panels: PanelDigest[];
   siblings: { id: number; title: string }[];
   dashboards: { uid: string; title: string }[];
@@ -240,7 +301,7 @@ async function callDashboardRpc<T>(
   });
   const text = await res.text().catch(() => "");
   if (!res.ok) {
-    throw new Error(describeRpcError(res.status, text));
+    throw new HttpStatusError(describeRpcError(res.status, text), res.status, sqlstateOf(text));
   }
   try {
     return (text ? JSON.parse(text) : null) as T;
@@ -300,7 +361,7 @@ function summarizePoints(name: string, pts: [number, number][], includeRaw: bool
   }
   const last = valid[valid.length - 1]![1];
 
-  // Downsample to <= 12 representative buckets, always preserving peak point.
+  // Downsample to <= 12 evenly spaced points plus the peak (up to 13 total).
   const samples: { ts: string; value: number }[] = [];
   if (valid.length <= DOWNSAMPLE_BUCKETS) {
     for (const [ts, v] of valid) {
@@ -461,22 +522,64 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
   const fromIso = new Date(fromMs).toISOString();
   const toIso = new Date(toMsVal).toISOString();
 
-  // 3. Merge defaults with explicit URL/flag vars.
+  // 3. Merge explicit URL/flag vars with defaults and dashboard variable definitions.
   const effectiveVars: Record<string, string | string[]> = {};
-  if (firstGet.defaults?.cluster_name) effectiveVars.cluster_name = firstGet.defaults.cluster_name;
-  if (firstGet.defaults?.node_name) effectiveVars.node_name = firstGet.defaults.node_name;
   for (const [k, v] of Object.entries(params.vars ?? {})) {
+    if (!isValidDashboardVarName(k)) continue;
     if (Array.isArray(v)) {
-      effectiveVars[k] = v.length === 1 ? v[0]! : v;
+      const nonEmpty = v.filter((x) => x !== "");
+      if (nonEmpty.length) effectiveVars[k] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
     } else if (v !== "") {
       effectiveVars[k] = v;
     }
   }
+  const varDefs = dash.variables ?? [];
+  const clusterVar = varDefs.find((v) => v.name === "cluster_name");
+  const nodeVar = varDefs.find((v) => v.name === "node_name");
+  if (effectiveVars.cluster_name === undefined && firstGet.defaults?.cluster_name && !clusterVar?.multi) {
+    effectiveVars.cluster_name = firstGet.defaults.cluster_name;
+  }
+  const clusterMatchesDefault =
+    !firstGet.defaults?.cluster_name || effectiveVars.cluster_name === firstGet.defaults.cluster_name;
+  if (effectiveVars.node_name === undefined && firstGet.defaults?.node_name && !nodeVar?.multi && clusterMatchesDefault) {
+    effectiveVars.node_name = firstGet.defaults.node_name;
+  }
+
+  const missingVars: string[] = [];
+  for (const v of varDefs) {
+    if (!v.name || effectiveVars[v.name] !== undefined) continue;
+    if (v.type === "constant") continue;
+    if (v.type === "custom") {
+      const fallback = Array.isArray(v.default) ? v.default[0] : (v.default ?? v.options?.[0]?.value);
+      if (fallback !== undefined && fallback !== null && String(fallback) !== "") {
+        effectiveVars[v.name] = String(fallback);
+        continue;
+      }
+    } else if (v.default !== undefined && v.default !== null) {
+      if (Array.isArray(v.default)) {
+        const nonEmpty = v.default.map(String).filter((s) => s !== "");
+        if (nonEmpty.length) {
+          effectiveVars[v.name] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
+          continue;
+        }
+      } else if (String(v.default) !== "") {
+        effectiveVars[v.name] = String(v.default);
+        continue;
+      }
+    }
+    if (v.includeAll) {
+      effectiveVars[v.name] = "$__all";
+      continue;
+    }
+    missingVars.push(v.name);
+  }
 
   // 4. Pick panels & keys.
   const allPanels = flattenPanels(dash.layout?.panels);
+  const queryablePanels = allPanels.filter((p) => panelKeys(p).length > 0);
   const siblings = allPanels.map((p) => ({ id: p.id, title: p.title || `Panel ${p.id}` }));
   let selectedPanels: RawPanel[];
+  let totalPanels: number | undefined;
   if (params.panelId !== undefined) {
     const match = allPanels.find((p) => p.id === params.panelId);
     if (!match) {
@@ -485,12 +588,30 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
     }
     selectedPanels = [match];
   } else {
-    selectedPanels = allPanels.filter((p) => panelKeys(p).length > 0).slice(0, DEFAULT_PANEL_CAP);
+    selectedPanels = queryablePanels.slice(0, DEFAULT_PANEL_CAP);
+    totalPanels = queryablePanels.length;
+  }
+
+  // Fail early when any variable needed by the selected panels has no value.
+  if (missingVars.length > 0) {
+    const selectedTargets = selectedPanels.flatMap((p) => (p.targets ?? []).filter((t) => !t.hide));
+    const hasExplicitTargetVars = selectedTargets.length > 0 && selectedTargets.every((t) => Array.isArray(t.vars));
+    const neededVars = hasExplicitTargetVars
+      ? new Set(selectedTargets.flatMap((t) => t.vars!))
+      : new Set(varDefs.filter((v) => v.type !== "constant").map((v) => v.name));
+    const missingRequired = missingVars.filter((n) => neededVars.has(n));
+    if (missingRequired.length > 0) {
+      const hints = missingRequired.map((n) => `--var ${n}=<value>`).join(" ");
+      throw new Error(
+        `Missing required dashboard variable${missingRequired.length > 1 ? "s" : ""}: ${missingRequired.join(", ")}. Pass ${hints} (or var-${missingRequired[0]}=... in the URL).`,
+      );
+    }
   }
 
   const allKeys = [...new Set(selectedPanels.flatMap(panelKeys))];
   const results = new Map<string, KeyResult>();
   const sqlMap: Record<string, string> = {};
+  let sqlError: string | undefined;
   let cacheHits = 0;
   let liveQueries = 0;
 
@@ -500,24 +621,39 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
     const chunk = allKeys.slice(i, i + MAX_KEYS_PER_BATCH);
     const pending = new Set(chunk);
     let safety = 0;
+    let conflictAttempt = 0;
     while (pending.size > 0 && safety < 20 && Date.now() < deadline) {
       safety++;
       const beforeSize = pending.size;
       const batchKeys = [...pending];
-      const enq = await callDashboardRpc<EnqueueReply>(
-        "monitoring_dashboard_enqueue",
-        params.apiKey,
-        {
-          p_instance_id: params.instanceId,
-          p_uid: dash.uid,
-          p_keys: batchKeys,
-          p_vars: effectiveVars,
-          p_from: fromIso,
-          p_to: toIso,
-          p_max_points: DEFAULT_MAX_POINTS,
-        },
-        rpcOpts,
-      );
+      let enq: EnqueueReply;
+      try {
+        enq = await callDashboardRpc<EnqueueReply>(
+          "monitoring_dashboard_enqueue",
+          params.apiKey,
+          {
+            p_instance_id: params.instanceId,
+            p_uid: dash.uid,
+            p_keys: batchKeys,
+            p_vars: effectiveVars,
+            p_from: fromIso,
+            p_to: toIso,
+            p_max_points: DEFAULT_MAX_POINTS,
+          },
+          rpcOpts,
+        );
+        conflictAttempt = 0;
+      } catch (err) {
+        if (err instanceof HttpStatusError && err.status === 409 && Date.now() < deadline) {
+          safety--;
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise((r) => setTimeout(r, Math.min(asyncPollDelayMs(conflictAttempt++), remaining)));
+            continue;
+          }
+        }
+        throw err;
+      }
       for (const [k, v] of Object.entries(enq.cached ?? {})) {
         results.set(k, v);
         pending.delete(k);
@@ -528,7 +664,9 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       let attempt = 0;
       let finalRes: ResultReply | null = null;
       while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, asyncPollDelayMs(attempt++)));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((r) => setTimeout(r, Math.min(asyncPollDelayMs(attempt++), remaining)));
         const polled = await callDashboardRpc<ResultReply>(
           "monitoring_dashboard_result",
           params.apiKey,
@@ -550,20 +688,33 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
         }
       }
       if (finalRes.status !== "done") {
-        // Record terminal job failure for any key not already reported, and stop retrying.
+        // Record terminal job failure for enq.keys not already reported, then continue
+        // for any remaining pending keys unless no progress was made.
         for (const k of enq.keys ?? []) {
           if (!results.has(k)) {
             results.set(k, { outcome: "error", error_class: finalRes.status, message: `Dashboard job ${finalRes.status}` });
           }
           pending.delete(k);
         }
-        break;
+        if (pending.size === beforeSize) break;
+        continue;
       }
       if (!enq.keys?.length || pending.size === beforeSize) break;
     }
 
-    // 6. Fetch unwrapped filled DuckDB SQL (optional; ignore if older platform lacks RPC).
-    if (params.includeSql !== false && chunk.length > 0) {
+    // Record unanswered pending keys explicitly so panels never render "No data" silently.
+    for (const k of pending) {
+      if (!results.has(k)) {
+        results.set(k, {
+          outcome: "error",
+          error_class: "incomplete",
+          message: "Query not answered (deferred or timed out)",
+        });
+      }
+    }
+
+    // 6. Fetch unwrapped filled DuckDB SQL (ignore 404 on older platforms lacking the RPC).
+    if (params.includeSql !== false && chunk.length > 0 && Date.now() < deadline) {
       try {
         const sqlReply = await callDashboardRpc<SqlReply>(
           "monitoring_dashboard_sql",
@@ -580,8 +731,10 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
           rpcOpts,
         );
         Object.assign(sqlMap, sqlReply?.sql ?? {});
-      } catch {
-        // Older platform before v1.monitoring_dashboard_sql — omit SQL gracefully.
+      } catch (err) {
+        if (!(err instanceof HttpStatusError && err.status === 404)) {
+          sqlError ??= err instanceof Error ? err.message : String(err);
+        }
       }
     }
   }
@@ -590,7 +743,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
   const panels: PanelDigest[] = selectedPanels.map((p) => {
     const keys = panelKeys(p);
     const series: SeriesDigest[] = [];
-    const errors: { key: string; message: string }[] = [];
+    const errors: { key: string; error_class?: string; message: string }[] = [];
     let table: PanelDigest["table"];
     const panelSql: Record<string, string> = {};
 
@@ -600,7 +753,11 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       const r = results.get(key);
       if (!r) continue;
       if (r.outcome === "error") {
-        errors.push({ key, message: r.message || r.error_class || "Query failed" });
+        errors.push({
+          key,
+          ...(r.error_class ? { error_class: r.error_class } : {}),
+          message: r.message || r.error_class || "Query failed",
+        });
         continue;
       }
       if (p.type === "table") {
@@ -608,8 +765,9 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
           const rows = r.rows ?? [];
           table = {
             columns: r.columns ?? [],
-            rows: params.raw ? rows : rows.slice(0, 20),
-            truncated: r.truncated || (!params.raw && rows.length > 20),
+            rows: params.raw ? rows : rows.slice(0, DEFAULT_TABLE_ROW_CAP),
+            total_rows: rows.length,
+            truncated: r.truncated || (!params.raw && rows.length > DEFAULT_TABLE_ROW_CAP),
           };
         }
       } else {
@@ -622,7 +780,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
 
     // Sort series by peak descending, keeping top 8 unless raw.
     series.sort((a, b) => (b.peak ?? -Infinity) - (a.peak ?? -Infinity));
-    const shownSeries = params.raw ? series : series.slice(0, 8);
+    const shownSeries = params.raw ? series : series.slice(0, DEFAULT_SERIES_CAP);
 
     // Align single-panel timeline across the top series on a shared timestamp
     // grid (preserving each top series's peak timestamp with sibling values).
@@ -664,14 +822,18 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       unit: p.fieldConfig?.defaults?.unit,
       keys,
       series: shownSeries,
+      ...(series.length > shownSeries.length ? { total_series: series.length } : {}),
       ...(table ? { table } : {}),
       ...(errors.length ? { errors } : {}),
       ...(Object.keys(panelSql).length ? { sql: panelSql } : {}),
     };
   });
 
+  const incomplete = panels.some((p) => (p.errors?.length ?? 0) > 0);
+  const resolvedOrg = params.org ?? orgLabelFromScope(params.orgScope ?? getActiveOrgScope());
+
   return {
-    ...(params.org ? { org: params.org } : {}),
+    ...(resolvedOrg ? { org: resolvedOrg } : {}),
     instance_id: params.instanceId,
     dashboard: {
       uid: dash.uid,
@@ -683,6 +845,9 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
     vars: effectiveVars,
     cache_hits: cacheHits,
     live_queries: liveQueries,
+    incomplete,
+    ...(sqlError ? { sql_error: sqlError } : {}),
+    ...(totalPanels !== undefined && totalPanels > panels.length ? { total_panels: totalPanels } : {}),
     panels,
     siblings,
     dashboards: dashboards.map((d) => ({ uid: d.uid, title: d.title.replace(/^\d+\.\s*/, "") })),
@@ -696,32 +861,74 @@ function fmtNum(n: number | null): string {
   return n.toPrecision(3);
 }
 
-/** Render a compact, agent-friendly Markdown digest (<1.5 KB for a single panel). */
+function escapeMdCell(value: unknown, maxLen = 200): string {
+  if (value === null || value === undefined) return "";
+  const cleaned = String(value)
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\|/g, "\\|")
+    .replace(/`/g, "\\`")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function escapeMdInline(value: unknown, maxLen = 200): string {
+  if (value === null || value === undefined) return "";
+  const cleaned = String(value)
+    .replace(/[\r\n]+/g, " ")
+    .replace(/`/g, "\\`")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function markdownCodeFence(content: string): string {
+  let maxRun = 2;
+  for (const m of content.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  return "`".repeat(maxRun + 1);
+}
+
+/** Render a compact, agent-friendly Markdown digest. */
 export function formatDashboardMarkdown(res: DashboardFetchResult): string {
   const lines: string[] = [];
   const varStr = Object.entries(res.vars)
-    .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`)
+    .map(([k, v]) => `${k}=${escapeMdInline(Array.isArray(v) ? v.join(",") : v)}`)
     .join(", ");
 
-  lines.push(`# ${res.dashboard.title} (${res.dashboard.uid})`);
+  lines.push(`# ${escapeMdInline(res.dashboard.title)} (${escapeMdInline(res.dashboard.uid)})`);
   lines.push(
-    `- Instance: \`${res.instance_id}\`${res.org ? ` · Org: \`${res.org}\`` : ""} · Window: \`${res.from}\` to \`${res.to}\``,
+    `- Instance: \`${res.instance_id}\`${res.org ? ` · Org: \`${escapeMdInline(res.org)}\`` : ""} · Window: \`${res.from}\` to \`${res.to}\``,
   );
   if (varStr) lines.push(`- Filters: ${varStr}`);
   lines.push(`- Source: ${res.cache_hits} cached, ${res.live_queries} live`);
+  if (res.incomplete) {
+    lines.push("- Status: partial (one or more panel queries failed or were not answered)");
+  }
+  if (res.sql_error) {
+    lines.push(`- SQL unavailable: ${escapeMdInline(res.sql_error)}`);
+  }
+  if (res.total_panels !== undefined && res.total_panels > res.panels.length) {
+    lines.push(`- Panels: showing ${res.panels.length} of ${res.total_panels} (use --panel <id> to inspect a specific panel)`);
+  }
+
+  const windowMs = Date.parse(res.to) - Date.parse(res.from);
+  const showDate = Number.isFinite(windowMs) && windowMs > ONE_DAY_MS;
 
   for (const p of res.panels) {
     lines.push("");
-    lines.push(`## Panel ${p.id}: ${p.title}${p.unit ? ` (${p.unit})` : ""}`);
+    lines.push(`## Panel ${p.id}: ${escapeMdInline(p.title)}${p.unit ? ` (${escapeMdInline(p.unit)})` : ""}`);
     if (p.errors?.length) {
-      for (const e of p.errors) lines.push(`- Error (${e.key}): ${e.message}`);
+      for (const e of p.errors) lines.push(`- Error (${escapeMdInline(e.key)}): ${escapeMdInline(e.message)}`);
     }
     if (p.series.length) {
       lines.push("");
-      lines.push("| Series | Baseline (p50) | Peak | Peak Time (UTC) | Last |");
+      lines.push("| Series | Baseline (p50) | Peak | Peak time (UTC) | Last |");
       lines.push("|---|---:|---:|---|---:|");
       for (const s of p.series) {
-        lines.push(`| ${s.name} | ${fmtNum(s.p50)} | ${fmtNum(s.peak)} | ${s.peak_ts ?? "—"} | ${fmtNum(s.last)} |`);
+        lines.push(`| ${escapeMdCell(s.name)} | ${fmtNum(s.p50)} | ${fmtNum(s.peak)} | ${s.peak_ts ?? "—"} | ${fmtNum(s.last)} |`);
+      }
+      if (p.total_series !== undefined && p.total_series > p.series.length) {
+        lines.push(`_Showing ${p.series.length} of ${p.total_series} series (pass --raw for all)._`);
       }
       // Show compact timeline aligned by timestamp across the top series.
       if (res.panels.length === 1 && p.series[0]?.samples.length) {
@@ -743,20 +950,25 @@ export function formatDashboardMarkdown(res: DashboardFetchResult): string {
             })();
         lines.push("");
         lines.push(`Timeline (downsampled, UTC):`);
-        lines.push(`| Time (UTC) | ${top.map((s) => s.name).join(" | ")} |`);
+        lines.push(`| Time (UTC) | ${top.map((s) => escapeMdCell(s.name)).join(" | ")} |`);
         lines.push(`|---|${top.map(() => "---:").join("|")}|`);
         for (const fullTs of shownTs) {
-          const ts = fullTs.slice(11, 19);
+          const ts = showDate ? `${fullTs.slice(0, 10)} ${fullTs.slice(11, 19)}` : fullTs.slice(11, 19);
           const vals = bySeries.map((m) => fmtNum(m.get(fullTs) ?? null));
           lines.push(`| ${ts} | ${vals.join(" | ")} |`);
         }
       }
     } else if (p.table) {
       lines.push("");
-      lines.push(`| ${p.table.columns.join(" | ")} |`);
+      lines.push(`| ${p.table.columns.map((c) => escapeMdCell(c)).join(" | ")} |`);
       lines.push(`|${p.table.columns.map(() => "---").join("|")}|`);
-      for (const row of p.table.rows.slice(0, 15)) {
-        lines.push(`| ${row.map((c) => (c === null || c === undefined ? "" : String(c).replace(/\|/g, "\\|"))).join(" | ")} |`);
+      const shownRows = p.table.rows.slice(0, MARKDOWN_TABLE_ROW_CAP);
+      for (const row of shownRows) {
+        lines.push(`| ${row.map((c) => escapeMdCell(c)).join(" | ")} |`);
+      }
+      const totalRows = p.table.total_rows ?? p.table.rows.length;
+      if (totalRows > shownRows.length || p.table.truncated) {
+        lines.push(`_Showing ${shownRows.length} of ${totalRows}${p.table.truncated ? "+" : ""} rows._`);
       }
     } else if (!p.errors?.length) {
       lines.push("_No data in this window._");
@@ -764,12 +976,14 @@ export function formatDashboardMarkdown(res: DashboardFetchResult): string {
 
     if (p.sql && Object.keys(p.sql).length) {
       lines.push("");
-      lines.push("DuckDB SQL (editable for `npx pgai mon sql`):");
+      lines.push("DuckDB SQL (editable for `pgai mon sql`):");
       for (const [k, q] of Object.entries(p.sql)) {
-        lines.push(`\`\`\`sql`);
-        lines.push(`-- ${k}`);
-        lines.push(q.trim());
-        lines.push(`\`\`\``);
+        const body = q.trim();
+        const fence = markdownCodeFence(body);
+        lines.push(`${fence}sql`);
+        lines.push(`-- ${escapeMdInline(k)}`);
+        lines.push(body);
+        lines.push(fence);
       }
     }
   }
@@ -778,11 +992,11 @@ export function formatDashboardMarkdown(res: DashboardFetchResult): string {
     const others = res.siblings
       .filter((s) => s.id !== res.panels[0]!.id)
       .slice(0, 12)
-      .map((s) => `${s.id}: ${s.title}`)
+      .map((s) => `${s.id}: ${escapeMdInline(s.title)}`)
       .join(", ");
     if (others) {
       lines.push("");
-      lines.push(`Other panels on \`${res.dashboard.uid}\`: ${others}`);
+      lines.push(`Other panels on \`${escapeMdInline(res.dashboard.uid)}\`: ${others}`);
     }
   }
 

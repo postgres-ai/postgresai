@@ -1,6 +1,12 @@
 import { stringifyLossless } from "./lossless-json";
 import { resolveMonitoringInstanceId, enqueueQuery, awaitQueryResult, isTerminal, queryFailureMessage, queryTimeoutSeconds } from "./instance-query";
-import { fetchMonitoringDashboard, formatDashboardMarkdown, parseDashboardUrl } from "./mon-dashboard";
+import {
+  fetchMonitoringDashboard,
+  formatDashboardMarkdown,
+  isValidDashboardVarName,
+  orgLabelFromScope,
+  parseDashboardUrl,
+} from "./mon-dashboard";
 import pkg from "../package.json";
 import * as config from "./config";
 import { listOrgs } from "./org-scope";
@@ -211,13 +217,24 @@ export async function handleToolCall(
         }
         panelId = args.panel;
       }
-      const timeoutSeconds = args.timeout_seconds !== undefined ? Number(args.timeout_seconds) : 90;
-      if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 1800) {
-        throw new Error("timeout_seconds must be an integer between 1 and 1800.");
+      let timeoutSeconds = 90;
+      if (args.timeout_seconds !== undefined) {
+        if (
+          typeof args.timeout_seconds !== "number" ||
+          !Number.isSafeInteger(args.timeout_seconds) ||
+          args.timeout_seconds < 1 ||
+          args.timeout_seconds > 1800
+        ) {
+          throw new Error("timeout_seconds must be an integer between 1 and 1800.");
+        }
+        timeoutSeconds = args.timeout_seconds;
       }
       const vars: Record<string, string | string[]> = { ...(parsedUrl?.vars ?? {}) };
       if (args.vars && typeof args.vars === "object" && !Array.isArray(args.vars)) {
         for (const [k, v] of Object.entries(args.vars as Record<string, unknown>)) {
+          if (!isValidDashboardVarName(k)) {
+            throw new Error(`Invalid dashboard variable name "${k}".`);
+          }
           if (Array.isArray(v)) vars[k] = v.map(String);
           else if (v !== undefined && v !== null) vars[k] = String(v);
         }
@@ -226,7 +243,7 @@ export async function handleToolCall(
         apiKey,
         apiBaseUrl,
         orgScope: scope.orgScope,
-        org: parsedUrl?.org,
+        org: orgLabelFromScope(scope.orgScope, scope.orgId),
         instanceId,
         uid: (typeof args.uid === "string" && args.uid.trim() ? args.uid.trim() : undefined) ?? parsedUrl?.uid,
         panelId,
@@ -726,7 +743,7 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
         {
           name: "mon_dashboard",
           annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-          description: "Inspect a Monitoring v4 dashboard or single panel by Console URL or instance/uid/panel flags. Hits the platform result cache when recently viewed, and returns baseline (p50), peak with exact UTC timestamp, downsampled timeline, sibling panel IDs, and the exact server-filled DuckDB SQL so you can follow up with mon_sql without guessing metric names.",
+          description: "Inspect a Monitoring v4 dashboard or single panel by Console URL or instance/uid/panel flags (defaults: 6h window, first dashboard, up to 12 panels, top 8 series). Hits the platform result cache when recently viewed, and returns baseline (p50), peak with exact UTC timestamp, server-filled DuckDB SQL for mon_sql follow-ups, plus a downsampled timeline and sibling panel IDs when focused on one panel. When url is passed without org_id, the organization alias is inferred from the URL; explicit org_id overrides it.",
           inputSchema: {
             type: "object",
             properties: {
@@ -734,13 +751,13 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
               url: { type: "string", minLength: 1, description: "Console monitoring dashboard URL (carries org, instance UUID, dashboard uid, from/to, var-* filters, and optional panel=<id>)." },
               project: { type: "string", minLength: 1, description: "Project ID, alias or name (when url and instance_id are omitted)." },
               instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID (overrides url)." },
-              uid: { type: "string", minLength: 1, description: "Dashboard UID (overrides url)." },
-              panel: { type: "integer", minimum: 0, description: "Numeric panel ID to focus on (overrides url)." },
-              from: { type: "string", minLength: 1, description: "Start time: ISO UTC, epoch ms, or relative like now-6h (overrides url)." },
-              to: { type: "string", minLength: 1, description: "End time: ISO UTC, epoch ms, or now (overrides url)." },
-              vars: { type: "object", description: "Optional dashboard variable overrides (e.g. { db_name: 'app' })." },
+              uid: { type: "string", minLength: 1, description: "Dashboard UID (default: first dashboard; overrides url)." },
+              panel: { type: "integer", minimum: 0, description: "Numeric panel ID to focus on (default: first 12 panels; overrides url)." },
+              from: { type: "string", minLength: 1, description: "Start time: ISO UTC, epoch ms/s, or relative like now-6h (default: now-6h; overrides url)." },
+              to: { type: "string", minLength: 1, description: "End time: ISO UTC, epoch ms/s, or relative like now or now-1h (default: now; overrides url)." },
+              vars: { type: "object", description: "Optional dashboard variable overrides (replaces URL var for each key, e.g. { db_name: 'app' })." },
               include_sql: { type: "boolean", description: "Include server-filled DuckDB SQL per panel query (default: true)." },
-              raw: { type: "boolean", description: "Include full un-downsampled points (default: false)." },
+              raw: { type: "boolean", description: "Include all series, rows, and full un-downsampled points (default: false)." },
               format: { type: "string", enum: ["markdown", "json"], description: "Output format: compact markdown digest (default) or structured json." },
               timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds for uncached panels (default: 90)." },
             },
