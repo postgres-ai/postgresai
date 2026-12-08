@@ -42,6 +42,7 @@ with fk_cols as (
   join pg_class c on c.oid = con.conrelid
   join pg_namespace n on n.oid = c.relnamespace
   where con.contype = 'f'
+    and con.conparentid = 0
     and c.relkind = 'r'
     and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
 )
@@ -150,5 +151,5 @@ alter table api_tokens
 ## `CHECK` constraints vs `ENUM` types
 
 - **Prefer `text` + `CHECK (status IN (...))` or a small lookup table** for statuses that evolve over time. Changing a `CHECK` constraint online uses `NOT VALID` -> `VALIDATE CONSTRAINT` -> `DROP CONSTRAINT` with brief metadata locks.
-- **Treat `ENUM` types carefully.** PostgreSQL lets you append new labels with `ALTER TYPE ... ADD VALUE`, and PG 17 allows using an enum value in the same transaction when the enum type was created in that same transaction. However, you still cannot drop or rename-merge enum values cleanly without recreating the type and rewriting dependent columns.
+- **Treat `ENUM` types carefully.** PostgreSQL lets you append new labels with `ALTER TYPE ... ADD VALUE`, and PG 17 allows using a new value in the same transaction only when the enum type was **created in that same transaction** (adding a value to an **existing** enum still fails with `SQLSTATE 55P04` if used in the same transaction). You also cannot drop or rename-merge enum values cleanly without recreating the type and rewriting dependent columns.
 - **PG 18+ additions:** Foreign keys on partitioned tables support `NOT VALID`, and `CHECK` / `FOREIGN KEY` constraints support `NOT ENFORCED` for catalog-documented integrity during staged migrations.

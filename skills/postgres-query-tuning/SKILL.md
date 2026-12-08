@@ -18,7 +18,7 @@ license: Apache-2.0
 
 # PostgreSQL query tuning
 
-Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact in `pg_stat_statements` first, then tune single queries with `EXPLAIN (ANALYZE, BUFFERS)`, disciplined indexing, and targeted SQL rewrites.
+Query tuning workflow for PG 17, 18, and 19. Rank workload impact in `pg_stat_statements` first, then tune single queries with `EXPLAIN (ANALYZE, BUFFERS)`, disciplined indexing, and targeted SQL rewrites.
 
 ## Never generate
 
@@ -26,7 +26,7 @@ Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact 
 - Tuning advice from raw ms alone without `BUFFERS` (`shared hit + read`), temp I/O, and worker counts.
 - Deep `OFFSET` pagination (`OFFSET 100000 LIMIT 20`) instead of keyset cursors on non-null sort keys.
 - No-op `ON CONFLICT DO UPDATE` writes on hot tables just to return existing rows.
-- `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables (or inside a transaction).
+- `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables (except `ON ONLY` / pre-indexed partitioned parent shells, where `CONCURRENTLY` fails with `0A000`), or inside a transaction.
 - `DROP INDEX CONCURRENTLY` without verifying zero scans on primary and **all** read replicas over a full cycle and saving a `CREATE INDEX CONCURRENTLY` rollback.
 
 ## Hard rules
@@ -34,10 +34,10 @@ Query optimization workflow for PostgreSQL 17, 18, and 19. Rank workload impact 
 - **Build/drop live indexes concurrently:** run outside transactions, with `SET statement_timeout = 0;` / `RESET statement_timeout;` for large builds.
 - **Run `ANALYZE` after adding columns or expression indexes:** missing stats trigger `OR` + `LIMIT` `Seq Scan`s and hide new expression indexes.
 - **Protect constraint and FK indexes before dropping:** check PG19 per-index `stats_reset` where available, and keep `PRIMARY KEY`, `UNIQUE`, exclusion, replica-identity, and FK indexes.
-- **Keep index counts lean on hot tables:** PG17-19 allow HOT updates only when changed columns appear in summarizing indexes (BRIN) alone; indexing an updated column in any non-summarizing index (including `INCLUDE` and partial B-tree `WHERE`) breaks HOT across **all** indexes, adds planning CPU, and risks `LWLock:LockManager`.
+- **Keep index counts lean on hot tables:** HOT requires changed columns stay out of all non-summarizing indexes (even `INCLUDE` and partial `WHERE`); breaking HOT blocks it across every index, adds planning CPU, and risks `LWLock:LockManager`.
 - **Order composite keys equality first, range/sort last:** match `ORDER BY` direction and `NULLS`; check PG18 Skip Scan `Index Searches` instead of relying on it over high-cardinality leading columns.
-- **Use keyset cursors and batching:** replace `OFFSET` with `(created_at, id) < ($1, $2)` (or `>`). Replace N+1 loops with `= ANY($1::bigint[])` or validated `unnest()`. Use select-first CTE (PG17-18) or `ON CONFLICT DO SELECT` (PG19+, keeping leading `SELECT` if sequence burn matters).
-- **Prepared-statement generic plans on partitioned tables:** open [references/prepared-statements-and-generic-plans.md](references/prepared-statements-and-generic-plans.md) before diagnosing `LWLock:LockManager` storms, call-6 transitions, PG 17/18/19 fast-path limits, or `plan_cache_mode` fixes.
+- **Use keyset cursors and batching:** replace `OFFSET` with `(created_at, id) < ($1, $2)` (or `>`). Replace N+1 loops with `= ANY($1::bigint[])` or validated `unnest()`. Use select-first CTE (PG17-18) or `ON CONFLICT DO SELECT` (PG19+, unless sequence burn matters).
+- **Prepared-statement generic plans on partitioned tables:** open [references/prepared-statements-and-generic-plans.md](references/prepared-statements-and-generic-plans.md) for `LWLock:LockManager` storms, call-6 transitions, PG 17-19 fast-path limits, and `plan_cache_mode`.
 - **Keep global `work_mem` conservative, then raise per session/role:** account for `hash_mem_multiplier`, parallel workers, autovacuum, and cgroup limits; tune locally for measured spills, lossy bitmaps, or `Memoize` evictions.
 
 ## Reference guide

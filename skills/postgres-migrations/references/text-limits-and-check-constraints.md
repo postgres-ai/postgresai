@@ -30,7 +30,7 @@ alter table users drop constraint if exists chk_users_bio_len_1000;
 
 Apply the same two-step `NOT VALID` + `VALIDATE CONSTRAINT` pattern to every `CHECK` constraint added to an existing table:
 
-1. `ALTER TABLE t ADD CONSTRAINT chk_name CHECK (predicate) NOT VALID;` inside a `lock_timeout` retry loop. New inserts and updates are checked right away; existing rows are not scanned.
+1. `ALTER TABLE t ADD CONSTRAINT chk_name CHECK (predicate) NOT VALID;` inside a `lock_timeout` retry loop. New inserts and updates are checked right away; existing rows are not scanned. Note three-valued logic: `CHECK` treats `NULL` as `UNKNOWN` and passes, so pair with `NOT NULL` when `NULL` must be rejected.
 2. `ALTER TABLE t VALIDATE CONSTRAINT chk_name;` in a separate transaction with `SET LOCAL statement_timeout = 0` and a `2s`-`5s` `lock_timeout`. It holds only `SHARE UPDATE EXCLUSIVE`, so reads and writes continue during the scan, and exceeding the default `1s` `deadlock_timeout` lets PostgreSQL cancel regular autovacuum instead of timing out repeatedly.
 
 Inspect unvalidated `CHECK` constraints across the database:
@@ -52,5 +52,5 @@ order by c.relname, con.conname;
 
 ## PG 18 and PG 19 `NOT ENFORCED` constraints
 
-- **PG 18+:** Supports `NOT ENFORCED` on `CHECK` and `FOREIGN KEY` constraints (`ALTER TABLE t ADD CONSTRAINT chk_name CHECK (...) NOT ENFORCED;`). A `NOT ENFORCED` constraint is stored in metadata for documentation or staged rollouts, does not validate writes, and is **not** trusted by the query planner for constraint exclusion or optimizations.
-- **PG 19+:** Supports `ALTER TABLE t ALTER CONSTRAINT chk_name [NOT] ENFORCED` for `CHECK` constraints. **Locking warning:** switching from `NOT ENFORCED` to `ENFORCED` via `ALTER CONSTRAINT ... ENFORCED` holds `ACCESS EXCLUSIVE` for a **full table scan**. On live large tables, do **not** run `ALTER CONSTRAINT ... ENFORCED`; instead, add a new `CHECK (...) NOT VALID` constraint, run `VALIDATE CONSTRAINT` under `SHARE UPDATE EXCLUSIVE`, and drop the old `NOT ENFORCED` constraint.
+- **PG 18+:** Supports `NOT ENFORCED` on `CHECK` and `FOREIGN KEY` constraints (`ALTER TABLE t ADD CONSTRAINT chk_name CHECK (...) NOT ENFORCED;`) and `ALTER CONSTRAINT ... [NOT] ENFORCED` on foreign keys. A `NOT ENFORCED` constraint is stored in metadata for documentation or staged rollouts, does not validate writes, and is **not** trusted by the query planner for constraint exclusion or optimizations.
+- **PG 19+:** Extends `ALTER TABLE t ALTER CONSTRAINT chk_name [NOT] ENFORCED` to `CHECK` constraints as well. **Locking warning:** switching from `NOT ENFORCED` to `ENFORCED` via `ALTER CONSTRAINT ... ENFORCED` on **either** a foreign key (PG 18+) or a `CHECK` constraint (PG 19+) holds `ACCESS EXCLUSIVE` for a **full table scan**. On live large tables, do **not** run `ALTER CONSTRAINT ... ENFORCED`; instead, add a new `NOT VALID` constraint, run `VALIDATE CONSTRAINT` under `SHARE UPDATE EXCLUSIVE`, and drop the old `NOT ENFORCED` constraint.

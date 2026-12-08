@@ -98,7 +98,7 @@ limit 20;
 
 ## Monitoring XID and MultiXact wraparound risk
 
-PostgreSQL uses 32-bit XIDs and MultiXact IDs with modulo arithmetic, giving ~2.14B usable IDs before the server refuses new XIDs to prevent wraparound. Monitor both databases and individual tables (including their TOAST tables).
+PostgreSQL uses 32-bit XIDs and MultiXact IDs (~2.14B usable IDs before refusing new XIDs). On PG 17-18 (before PG 19's 64-bit member offsets), `mxid_age(datminmxid)` alone misses MultiXact **member-space** exhaustion (~8x faster under heavy overlapping parent FK/row locks); also monitor `pg_control_checkpoint().next_multi_offset` and `pg_multixact/members` size alongside database and table (plus TOAST) ages.
 
 Cluster-wide database ages:
 

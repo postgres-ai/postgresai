@@ -16,11 +16,11 @@ order by created_at desc
 limit 20;
 ```
 
-**Execution safety:** `EXPLAIN ANALYZE` **executes** the statement. A `statement_timeout` does not stop a destructive write from committing before the timeout fires. Even inside `BEGIN; EXPLAIN (ANALYZE, BUFFERS, WAL) ...; ROLLBACK;`, rollback cannot undo sequence consumption, generated WAL, locks already held, or external side effects from triggers or functions (a volatile `SELECT` carries the same risk). Default to plain `EXPLAIN` on production, and run mutating `EXPLAIN ANALYZE` only on an isolated restore or snapshot-pinned copy-on-write clone with external effects contained.
+**Execution safety:** `EXPLAIN ANALYZE` **executes** the statement. `statement_timeout` does not stop writes that finish before timeout. Even inside `BEGIN; EXPLAIN (ANALYZE, BUFFERS, WAL) ...; ROLLBACK;`, rollback cannot undo sequence consumption, generated WAL, locks already held, or external side effects from triggers or functions (a volatile `SELECT` carries the same risk). Default to plain `EXPLAIN` on production, and run mutating `EXPLAIN ANALYZE` only on an isolated restore or snapshot-pinned copy-on-write clone with external effects contained.
 
 ## Compare buffer visits and latency
 
-Wall-clock time shifts with shared buffer warmth, OS page cache, CPU contention, and storage latency. Buffer visits (`shared hit + shared read`) give a more stable measure of work done, but they are **neither strictly deterministic** (visibility-map state, concurrent writes, and parallel scheduling vary counts) **nor equal to physical disk bytes** (repeated hits on one 8 KiB page count multiple times, and `shared read` can hit the OS page cache). Report latency, temp I/O (`temp read/written`), and worker counts alongside buffer visits:
+Wall-clock time shifts with buffer/OS cache warmth, CPU contention, and storage latency. Buffer visits (`shared hit + shared read`) give a more stable measure of work done, but they are **neither strictly deterministic** (visibility-map state, concurrent writes, and parallel scheduling vary counts) **nor equal to physical disk bytes** (repeated hits on one 8 KiB page count multiple times, and `shared read` can hit the OS page cache). Report latency, temp I/O, and workers alongside buffers:
 
 - Read `shared hit + shared read` on the top node (root totals include child nodes).
 - Multiply total buffer visits by `block_size` (default 8 KiB) to gauge logical page volume (100,000 buffer visits = ~781 MiB processed).
@@ -39,7 +39,7 @@ If you see `Rows Removed by Index Recheck` on a `Bitmap Heap Scan`, check for `H
 
 ### 2. Estimated vs actual row divergence and `CREATE STATISTICS`
 
-Compare estimated `rows=<est>` (per invocation) against `actual rows=<act>` **per loop**. A 10x to 1000x mismatch drives wrong join order (`Nested Loop` over 200,000 rows instead of `Hash Join`) and wrong scan type. Common causes:
+Compare estimated `rows=<est>` against `actual rows=<act>` **per loop**. A 10x to 1000x mismatch drives wrong join order (`Nested Loop` over 200,000 rows instead of `Hash Join`) and wrong scan type. Common causes:
 
 - Stale or missing statistics: run `ANALYZE table_name;` (especially right after `ADD COLUMN` or bulk loads).
 - Non-sargable expressions (`WHERE lower(email) = ...`): rewrite the predicate or add an expression index and run `ANALYZE`.
@@ -47,7 +47,7 @@ Compare estimated `rows=<est>` (per invocation) against `actual rows=<act>` **pe
 - **Correlated columns on the same table:** PostgreSQL assumes column independence by default, multiplying selectivities (`P(city) * P(zip_code)`). Create extended statistics (`dependencies` for functional correlation, `mcv` for combined equality frequencies) and run `ANALYZE`:
 
 ```sql
--- Reproducible skewed 2-column fixture (100,000 rows; city -> zip_code 1:1):
+-- Skewed 2-column fixture (100k rows; city -> zip_code 1:1):
 create temp table addresses_demo as
 select
   g as id,
@@ -72,7 +72,7 @@ explain (analyze, buffers)
 select * from addresses_demo where city = 'city_1' and zip_code = 'zip_1';
 ```
 
-**Applicability limit:** `CREATE STATISTICS` only models columns and expressions within **one table**. It does **not** fix cross-table join-selectivity misestimates.
+**Applicability limit:** `CREATE STATISTICS` models columns and expressions within **one table** only (never cross-table joins). Fixing row estimates can also flip a warm-RAM `Nested Loop` to a slower `Hash Join` if `random_page_cost` is still `4.0`; re-check `EXPLAIN` after `ANALYZE`.
 
 ### 3. `loops` multiplier and PG 18 fractional `rows`
 
@@ -98,12 +98,12 @@ An `Index Only Scan` skips the heap only when the visibility map marks a page al
 
 ## PG 19 additions: `EXPLAIN (ANALYZE, IO)` and plan advice
 
-- **`EXPLAIN (ANALYZE, IO)`:** reports scan-node read-stream prefetch queue stats along with I/O request counts, sizes, and wait stats to separate CPU time from storage wait time.
+- **`EXPLAIN (ANALYZE, IO)`:** reports scan-node read-stream prefetch stats (`Prefetch: ...`) and I/O request counts, wait counts, sizes, and concurrency (`I/O: count=... waits=... size=... in-progress=...`), **not** storage wait time in ms; pair with `track_io_timing = on` + `BUFFERS` (`I/O Timings:`) to separate CPU time from storage wait time.
 - **Other PG 19 `EXPLAIN` additions:** `EXPLAIN (ANALYZE, WAL)` adds WAL full-page image bytes (`fpi bytes` / `wal_fpi_bytes`, distinct from `wal_fpi` count), and `Memoize` nodes report hit-ratio estimates.
 - **`pg_plan_advice` vs `pg_stash_advice`:**
-  - **`pg_plan_advice`** is a loadable module (`shared_preload_libraries` or `LOAD 'pg_plan_advice'`). Run `EXPLAIN (PLAN_ADVICE)` to emit the plan's advice string, and test candidate hints in a session with `SET pg_plan_advice.advice = '...';`.
+  - **`pg_plan_advice`** is a loadable module (`shared_preload_libraries` or `LOAD 'pg_plan_advice'`). Run `EXPLAIN (PLAN_ADVICE)` to emit advice, and test hints via `SET pg_plan_advice.advice = '...';`.
   - **`pg_stash_advice`** builds on `pg_plan_advice` to persist and match stashed advice strings across sessions without changing application SQL.
-  - **Advice lifecycle:** run `EXPLAIN (PLAN_ADVICE)` after applying advice to confirm each item is **matched/honored** (rather than conflicting or ignored). Treat stashed advice as a temporary regression stabilizer, reset session tests, and **remove stale stash entries** once underlying statistics, indexes, or SQL are fixed:
+  - **Advice lifecycle:** re-run `EXPLAIN (PLAN_ADVICE)` after applying advice to confirm each hint is matched/honored (not conflicting/ignored). Treat stashed advice as a temporary regression stabilizer, reset session tests, and **remove stale stash entries** once underlying statistics, indexes, or SQL are fixed:
 
 ```sql
 -- Session-scoped test and reset (pg_plan_advice; INDEX_SCAN takes relation + index name):

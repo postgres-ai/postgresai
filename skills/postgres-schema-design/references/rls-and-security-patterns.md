@@ -25,13 +25,13 @@ create policy invoices_tenant_isolation on invoices
 Key details in this pattern:
 - Pass `true` (`missing_ok`) as the second argument to `current_setting('app.tenant_id', true)` so unset variables return `NULL` (zero rows matched) instead of raising an error.
 - Use `nullif(..., '')` because once a custom GUC has been set in a session, `SET LOCAL` reverts it to `''` (empty string) at transaction end rather than `NULL`, which would fail the `::bigint` cast.
-- Set the tenant context inside each transaction with `SET LOCAL app.tenant_id = '...'` so values do not leak across pooled connections.
+- Set the tenant context inside each transaction with `SET LOCAL app.tenant_id = '...'` so values do not leak across pooled connections (in autocommit outside `BEGIN ... COMMIT`, `SET LOCAL` emits only a `WARNING` with 0 SQL errors and skips applying, leaving the variable unset or at an earlier session value).
 
 ## Trust boundary for `app.*` custom settings
 
 `app.tenant_id` and `app.user_id` are caller-settable custom GUCs. `SET LOCAL` limits their lifetime to the current transaction, not their authenticity.
 
-- **Trusted application servers:** Custom `app.*` GUCs work as defense-in-depth when only trusted server code executes SQL as `app_user` and sets `SET LOCAL` at transaction start. The policy catches omitted `WHERE` predicates in application queries.
+- **Trusted application servers:** Custom `app.*` GUCs add defense-in-depth when trusted server code runs as `app_user` and sets `SET LOCAL` at tx start, catching omitted `WHERE` predicates.
 - **Untrusted SQL clients:** Any client that can run arbitrary SQL as `app_user` can run `SET LOCAL app.tenant_id = ...` and choose any identity for both the RLS policy and helper functions that read those GUCs.
 - **Database-enforced isolation:** When SQL callers are not fully trusted, derive identity from the authenticated database role (`session_user`, or `current_user` outside `SECURITY DEFINER`) plus a protected membership mapping table, or verify a cryptographically signed token inside trusted database code before deriving the tenant ID.
 
@@ -48,6 +48,7 @@ Enabling RLS alone (`ENABLE ROW LEVEL SECURITY`) does **not** apply policies to:
 1. **The table owner**, unless you also run `ALTER TABLE t FORCE ROW LEVEL SECURITY;`.
 2. **Superusers** (`rolsuper = true`), who bypass RLS even with `FORCE`.
 3. **Roles with `BYPASSRLS`** (`rolbypassrls = true`), who also bypass RLS even with `FORCE`.
+4. **Default views (`security_invoker = false`):** views execute as the view owner and bypass caller RLS policies unless created `WITH (security_invoker = true)` (PG 15+).
 
 Follow this role separation pattern:
 - **Owner / migration role (`app_migrator`):** Owns tables, runs DDL migrations, has `NOBYPASSRLS` unless specifically needed for maintenance dumps.
@@ -102,7 +103,7 @@ grant execute on function app_security.current_tenant_id() to app_user;
 commit;
 ```
 
-Inside a `SECURITY DEFINER` function, `current_user` resolves to the function owner (definer), not the caller; `session_user` resolves to the authenticated login role and ignores `SET ROLE`. For multi-tenant roles, return `SETOF bigint` and filter with `tenant_id = ANY (SELECT ...)`. For a shared login pool, verify the tenant claim in trusted code instead of mapping by `session_user`.
+Inside a `SECURITY DEFINER` function, `current_user` resolves to the function owner (definer), not the caller; `session_user` resolves to the authenticated login role and ignores `SET ROLE`. For multi-tenant roles, return `SETOF bigint` and filter with `tenant_id = ANY (SELECT ...)`. On shared login pools, verify the tenant claim in trusted code.
 
 If a `SECURITY DEFINER` helper reads `app.tenant_id` or `app.user_id` instead of `session_user`, it inherits the same caller-settable GUC trust boundary described above.
 

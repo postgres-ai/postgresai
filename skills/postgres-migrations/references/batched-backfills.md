@@ -24,7 +24,7 @@ with batch as (
     and id < 101000
     and id_bigint is distinct from id
   order by id
-  for update skip locked
+  for no key update skip locked
 )
 update events e
 set id_bigint = e.id
@@ -34,7 +34,7 @@ where e.id = b.id;
 commit;
 ```
 
-`FOR UPDATE SKIP LOCKED` avoids blocking live application transactions that hold row locks in the current range, which means individual rows can be skipped during the first pass. **Required final sweep:** after the main cursor finishes, run a follow-up sweep (or replay recorded skipped ranges) for all remaining rows matching `WHERE id_bigint IS DISTINCT FROM id` and confirm zero mismatched rows remain before moving to index creation or constraint validation.
+`FOR NO KEY UPDATE SKIP LOCKED` avoids blocking concurrent child foreign-key `INSERT`s (`FOR KEY SHARE`) as well as live row-lock holders (use `FOR UPDATE SKIP LOCKED` only when modifying key columns). Because locked rows are skipped during the first pass, **run a required final sweep** (or replay recorded skipped ranges) for all remaining rows matching `WHERE id_bigint IS DISTINCT FROM id` and confirm zero mismatched rows remain before moving to index creation or constraint validation.
 
 ## Throttling health checks
 

@@ -43,7 +43,7 @@ where e.extname = 'pg_stat_statements';
 
 ## Two-snapshot workload diff pattern
 
-If `pgai mon sql` (`postgresai`) is available, query historical deltas directly. Otherwise, capture two `clock_timestamp()` snapshots in `psql` keyed on `(dbid, userid, queryid, toplevel)` while guarding against `stats_reset` and `dealloc`:
+If `pgai mon sql` (`postgresai`) is available, query historical deltas directly. Otherwise, capture two `clock_timestamp()` snapshots in `psql` keyed on `(dbid, userid, queryid, toplevel)` while guarding against `stats_reset` and `dealloc` (`CREATE TEMP VIEW` / `CREATE TEMP TABLE` fail on read-only standbys with `25006`; diff snapshots client-side on replicas):
 
 ```sql
 -- verify: pg17+ (catalog)

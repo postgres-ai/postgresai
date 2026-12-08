@@ -88,7 +88,7 @@ Match the lagging stage to the bottleneck:
 - **`replay_lag_b` grows (most common):**
   - **Single-threaded WAL replay:** PostgreSQL replays WAL in a single startup process. Heavy parallel primary writes (bulk `UPDATE`/`DELETE`, parallel `CREATE INDEX`, `VACUUM` full-page writes) outpace single-threaded replay. Batch bulk writes and reduce WAL rate (`wal_compression`, tuned `max_wal_size`).
   - **Standby I/O saturation:** Heavy read queries on the standby compete with the startup process for disk IOPS and shared buffers. Set `recovery_prefetch = try` (default) and verify `maintenance_io_concurrency`.
-  - **Recovery conflicts:** Long-running read queries on the standby pause WAL replay up to `max_standby_streaming_delay` (default `30s`) before cancelling the query. Enable `log_recovery_conflict_waits = on` and check `pg_stat_database_conflicts` to spot stalled replay. Use `hot_standby_feedback = on` cautiously (it can pin primary `xmin` and bloat the primary).
+  - **Recovery conflicts:** Long-running read queries on the standby pause WAL replay up to `max_standby_streaming_delay` (default `30s`; avoid `-1`, which stalls replay indefinitely behind a slow query) before cancelling the query. Enable `log_recovery_conflict_waits = on` and check `pg_stat_database_conflicts` to spot stalled replay. Use `hot_standby_feedback = on` cautiously (it can pin primary `xmin` and bloat the primary, and does **not** stop `VACUUM` trailing-page truncation under default `vacuum_truncate = on` from cancelling standby queries via `confl_lock` / `40001`; set `vacuum_truncate = off` per table on PG 17+ or globally on PG 18+).
 
 ## Protecting the primary disk
 

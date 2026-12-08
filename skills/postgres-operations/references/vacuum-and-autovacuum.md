@@ -12,7 +12,7 @@ Autovacuum considers a table eligible when dead or inserted tuples exceed these 
   - **PG 18 and PG 19:** `autovacuum_vacuum_insert_threshold + autovacuum_vacuum_insert_scale_factor * reltuples * pcnt_unfrozen`, where `pcnt_unfrozen = 1 - relallfrozen / relpages`. Multiplying by the unfrozen page fraction makes insert-heavy tables with mostly frozen history trigger freezing sooner.
 - **Analyze:** `autovacuum_analyze_threshold + autovacuum_analyze_scale_factor * reltuples` (defaults: `50 + 0.10 * reltuples`).
 
-On a 100M-row table, the default `0.20` scale factor waits for 20M dead rows before vacuuming. Lower the global defaults for OLTP (`scale_factor = 0.01`, `analyze_scale_factor = 0.01`, `insert_scale_factor = 0.02`, `autovacuum_naptime = 1s`, `autovacuum_vacuum_cost_delay = 2ms`) and set per-table overrides on hot or large tables:
+Default `0.20` waits for 20M dead rows on a 100M-row table. Lower global defaults for OLTP (`scale_factor = 0.01`, `analyze_scale_factor = 0.01`, `insert_scale_factor = 0.02`, `autovacuum_naptime = 1s`, `autovacuum_vacuum_cost_delay = 2ms`) and set per-table overrides on hot tables (target leaf partitions: `ALTER TABLE ... SET (autovacuum_...)` fails on partitioned parents with `42809`):
 
 ```sql
 alter table public.hot_orders set (

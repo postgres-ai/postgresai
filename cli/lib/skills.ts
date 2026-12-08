@@ -607,11 +607,19 @@ export function registerSkillsCommand(program: Command): void {
               : "";
             console.log(`${status}: ${target.path} (${target.agents.join(", ")}${fileNote}${preservedNote})`);
           }
-          const hasUninstalledOptIn = effectiveAction === "list"
-            ? result.targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
-            : (effectiveAction === "install" && !result.dry_run && result.errors.length === 0);
-          if (!opts.all && !opts.includeHacking && !opts.skill && OPT_IN_SKILLS.length > 0 && hasUninstalledOptIn) {
-            console.log(`Opt-in skills available: ${OPT_IN_SKILLS.join(", ")} (install with --skill ${OPT_IN_SKILLS[0]} or --all).`);
+          const shouldCheckOptIn = !opts.all && !opts.includeHacking && !opts.skill && OPT_IN_SKILLS.length > 0;
+          const hasUninstalledOptIn = shouldCheckOptIn && (
+            effectiveAction === "list"
+              ? result.targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
+              : effectiveAction === "install" && !result.dry_run && result.errors.length === 0 && runSkills("list", {
+                global: opts.global,
+                project: opts.project,
+                agent: opts.agent,
+                skill: OPT_IN_SKILLS.join(","),
+              }).targets.some((t) => OPT_IN_SKILL_SET.has(t.skill) && t.status === "missing")
+          );
+          if (hasUninstalledOptIn) {
+            console.log(`Opt-in skills available: ${OPT_IN_SKILLS.join(", ")} (install with --include-hacking, --skill ${OPT_IN_SKILLS[0]}, or --all).`);
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);

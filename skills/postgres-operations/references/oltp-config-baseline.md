@@ -30,7 +30,7 @@ alter role app_user set transaction_timeout = '2min';
 - **`statement_timeout`:** `15s` to `30s` for web/mobile OLTP traffic.
 - **`idle_in_transaction_session_timeout`:** `15s` to `30s` to end abandoned open transactions.
 - **`transaction_timeout` (PG 17+):** `1min` to `5min` for app roles so chatty transactions with many short queries cannot stay open indefinitely.
-- **`lock_timeout`:** Do **not** set a tiny `lock_timeout` globally for all OLTP queries; set it explicitly (`100ms` to `2s`) inside schema migrations with a retry loop.
+- **`lock_timeout`:** Do **not** set a tiny `lock_timeout` globally for all OLTP queries; set it explicitly (`2s` to `5s`, exceeding the `1s` `deadlock_timeout` so regular autovacuum can yield) inside schema migrations with a retry loop.
 
 ## Observability and logging baseline
 
@@ -78,7 +78,7 @@ Apply in `/etc/sysctl.d/99-postgres.conf` (`sysctl --system`) on dedicated Linux
 
 ## Live config audit and reload verification
 
-After every configuration reload, verify `pg_file_settings` has no rejected lines, then inspect active OLTP settings and pending restarts:
+After every configuration reload, verify `pg_file_settings` has no rejected lines, then inspect active OLTP settings, `sourcefile` (both `postgresql.conf` and `postgresql.auto.conf` report `source = 'configuration file'`, so stale `ALTER SYSTEM` entries silently mask `postgresql.conf` reloads unless cleared with `ALTER SYSTEM RESET`), and pending restarts:
 
 ```sql
 -- verify: pg17+ (catalog)
@@ -91,6 +91,7 @@ select
   setting,
   unit,
   source,
+  sourcefile,
   pending_restart
 from pg_settings
 where name in (

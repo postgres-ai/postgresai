@@ -25,12 +25,12 @@ In `transaction` mode, state attached to the backend can leak to the next client
 
 | Hazard in transaction mode | Safe replacement |
 |---|---|
-| `SET work_mem = '64MB'` or `SET search_path` | Use `SET LOCAL` inside an explicit `BEGIN ... COMMIT` block |
-| `CREATE TEMP TABLE ...` | Create inside a transaction with `ON COMMIT DROP`, or route to a session pool |
+| `SET work_mem = '64MB'` or `SET search_path` | Use `SET LOCAL` inside an explicit `BEGIN ... COMMIT` block (in autocommit, `SET LOCAL` raises only a `WARNING` with 0 SQL errors and skips applying, risking stale tenant context) |
+| `CREATE TEMP TABLE ...` | Create inside a transaction with `ON COMMIT DROP` (high-frequency use bloats `pg_attribute`), or route to a session pool |
 | `pg_advisory_lock()` / `pg_advisory_unlock()` | Use transaction-scoped `pg_advisory_xact_lock()` |
 | `LISTEN` (subscriber) | Use a dedicated direct or session-pooled connection (`NOTIFY` senders work in `transaction` mode) |
 | `DECLARE ... CURSOR WITH HOLD` | Use regular cursors inside a transaction, or route to a session pool |
-| `PREPARE` / `EXECUTE` SQL commands | Use protocol-level prepares with PgBouncer 1.21+ `max_prepared_statements`, or run `DEALLOCATE` in the same transaction |
+| `PREPARE` / `EXECUTE` SQL commands | Use protocol-level prepares with PgBouncer 1.21+ `max_prepared_statements`, unnamed queries, or a session pool (never rely on `DEALLOCATE` in the same tx: SQL `PREPARE` is session-scoped and survives `ROLLBACK`, so an earlier error leaks it and triggers `SQLSTATE 42P05` collisions) |
 
 `server_reset_query` defaults to `DISCARD ALL` and runs on client disconnect in `session` mode. In `transaction` mode, it does **not** run between transactions unless `server_reset_query_always = 1`, so do not rely on it to clean up session-scoped `SET` statements.
 
@@ -42,7 +42,7 @@ Size PostgreSQL server pools for hardware concurrency rather than client count, 
 - **Sum of `(database, user)` pools vs `max_connections`:** PgBouncer creates one pool per **(database, user)** pair per PgBouncer instance. Verify:
   `(sum over active (database, user) pairs of (default_pool_size + reserve_pool_size)) * pgbouncer_instances` (or explicit `max_db_connections` / `max_user_connections` caps summed across instances) stays below PostgreSQL `max_connections - superuser_reserved_connections - reserved_connections`, leaving extra headroom for monitoring, replication, and direct admin/migration sessions.
 - **Client side (`max_client_conn`) and file descriptors:** Size `max_client_conn` for peak app pods/workers (for example, `2000-10000`). Raise OS `nofile` (`LimitNOFILE`) above `max_client_conn` plus total server connections across **all `(database, user)` pools** on that PgBouncer instance, plus headroom for listening sockets and logs.
-- **Single-threaded PgBouncer CPU:** One PgBouncer process uses one CPU core. On very high QPS (> 50k-100k QPS), run multiple PgBouncer processes with `so_reuseport = 1` or deploy PgBouncer per app tier, dividing per-instance pool sizes accordingly.
+- **Single-threaded PgBouncer CPU:** One PgBouncer process uses one CPU core and typically saturates around ~30k-36k statements/s (earlier than 50k-100k QPS under TLS/auth). For higher throughput, run multiple PgBouncer processes with `so_reuseport = 1` or deploy PgBouncer per app tier, dividing per-instance pool sizes accordingly.
 
 Baseline `pgbouncer.ini` snippet for OLTP:
 

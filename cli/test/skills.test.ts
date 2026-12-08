@@ -744,7 +744,7 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     expect(install.exitCode).toBe(0);
     expect(install.stdout).toContain("PostgresAI skills -- global");
     expect(install.stdout).toContain("installed:");
-    expect(install.stdout).toContain("Opt-in skills available: postgres-hacking");
+    expect(install.stdout).toContain("Opt-in skills available: postgres-hacking (install with --include-hacking, --skill postgres-hacking, or --all).");
     expect(install.stdout).not.toContain("npx pgai init");
     expect(install.stdout).not.toContain("Ask your agent:");
 
@@ -817,6 +817,11 @@ describe("registerSkillsCommand in-process CLI behavior", () => {
     const allList = runCmd(env, ["skills", "list", "-p", "-a", "claude"]);
     expect(allList.exitCode).toBe(0);
     expect(allList.stdout).not.toContain("Opt-in skills available:");
+
+    // Re-running plain default install when postgres-hacking is already installed also omits the opt-in hint.
+    const reinstallWithHackingPresent = runCmd(env, ["skills", "-p", "-a", "claude"]);
+    expect(reinstallWithHackingPresent.exitCode).toBe(0);
+    expect(reinstallWithHackingPresent.stdout).not.toContain("Opt-in skills available:");
 
     // --include-hacking also suppresses opt-in hint and supports JSON output.
     const incJson = runCmd(env, ["skills", "--include-hacking", "-p", "-a", "claude", "--json"]);
