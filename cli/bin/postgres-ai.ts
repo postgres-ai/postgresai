@@ -61,6 +61,11 @@ import {
   resolveMonitoringInstanceId,
   runLocalSql,
 } from "../lib/instance-query";
+import {
+  fetchMonitoringDashboard,
+  formatDashboardMarkdown,
+  parseDashboardUrl,
+} from "../lib/mon-dashboard";
 import { registerAasCollection, parseVcpus, aasSuccessMessage, aasArmingPath } from "../lib/aas-onboard";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "../lib/storage";
 import { addHostMetrics, removeHostMetrics } from "../lib/clickhouse";
@@ -1568,7 +1573,19 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
     return;
   }
 
-  const opts = actionCommand.opts<OrgOptions>();
+  const opts = { ...actionCommand.opts<OrgOptions>() };
+  // For `pgai mon dashboard "<console-url>"`, infer --org from the URL when neither
+  // --org nor --org-id was passed explicitly, so global tokens work with a raw paste.
+  if (
+    actionCommand.parent?.name() === "mon" &&
+    actionCommand.name() === "dashboard" &&
+    opts.org === undefined &&
+    opts.orgId === undefined &&
+    typeof actionCommand.args[0] === "string"
+  ) {
+    const parsed = parseDashboardUrl(actionCommand.args[0]);
+    if (parsed?.org) opts.org = parsed.org;
+  }
   const { apiKey } = getConfig(program.opts<CliOptions>());
 
   try {
@@ -8139,6 +8156,133 @@ Example:
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       if (queuedJobId) console.error(`Job ${queuedJobId} was queued; it was not re-sent.`);
+      process.exitCode = 1;
+    }
+  });
+
+withOrgOptions(mon.command("dashboard"))
+  .description("inspect a Monitoring v4 dashboard or panel (cached time-series + filled DuckDB SQL) from a Console URL or flags")
+  .argument("[url]", "Console dashboard URL (carries org, instance, dashboard uid, from/to, var-*, and optional panel=<id>)")
+  .option("--instance <uuid>", "monitoring instance UUID (overrides URL)")
+  .option("--project <id|alias>", "project id, alias or name (when no URL or --instance is passed)")
+  .option("--uid <uid>", "dashboard UID (overrides URL)")
+  .option("--panel <id>", "numeric panel ID to focus on (overrides URL)", (v) => (/^\d+$/.test(v) ? Number(v) : NaN))
+  .option("--from <time>", "start time (ISO UTC, epoch ms, or relative like now-6h; overrides URL)")
+  .option("--to <time>", "end time (ISO UTC, epoch ms, or now; overrides URL)")
+  .option("--var <key=value>", "dashboard filter variable (repeatable, e.g. --var db_name=app)", (val: string, prev: string[] = []) => [...prev, val], [] as string[])
+  .option("--no-sql", "omit filled DuckDB SQL from output")
+  .option("--raw", "include full un-downsampled points in JSON output")
+  .option("--timeout <duration>", "wait budget for uncached panels (default: 90s)")
+  .option("--json", "output structured JSON instead of Markdown")
+  .addHelpText("after", `
+Examples:
+  pgai mon dashboard "https://console.postgres.ai/acme/monitoring/instances/<uuid>/dashboards/node-overview?from=now-6h&to=now&panel=14"
+  pgai mon dashboard --org acme --project my-db --uid node-overview --panel 14 --from now-1h --to now
+`)
+  .action(async (urlArg: string | undefined, opts: OrgOptions & {
+    instance?: string;
+    project?: string;
+    uid?: string;
+    panel?: number;
+    from?: string;
+    to?: string;
+    var?: string[];
+    sql?: boolean;
+    raw?: boolean;
+    timeout?: string;
+    json?: boolean;
+  }) => {
+    try {
+      const rootOpts = program.opts<CliOptions>();
+      const cfg = config.readConfig();
+      const { apiKey } = getConfig(rootOpts);
+      if (!apiKey) {
+        console.error("API key is required. Run 'npx pgai auth login' first or set --api-key.");
+        process.exitCode = 1;
+        return;
+      }
+      const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+
+      const parsed = urlArg ? parseDashboardUrl(urlArg) : null;
+      if (urlArg && !parsed) {
+        console.error(`Invalid PostgresAI Console dashboard URL: ${urlArg}`);
+        process.exitCode = 1;
+        return;
+      }
+
+      if (opts.instance && opts.project) {
+        console.error("Pass --instance or --project, not both.");
+        process.exitCode = 1;
+        return;
+      }
+
+      const instanceId =
+        opts.instance ||
+        parsed?.instanceId ||
+        (opts.project
+          ? await resolveMonitoringInstanceId({
+              apiKey,
+              apiBaseUrl,
+              project: opts.project,
+              orgId: configOrgIdForBody(apiKey, cfg.orgId),
+            })
+          : readInstanceIdFromProject());
+      if (!instanceId) {
+        console.error("No monitoring instance. Pass a Console dashboard URL, --instance <uuid>, or --project <id|alias>.");
+        process.exitCode = 1;
+        return;
+      }
+
+      const vars: Record<string, string | string[]> = { ...(parsed?.vars ?? {}) };
+      for (const entry of opts.var ?? []) {
+        const eq = entry.indexOf("=");
+        if (eq <= 0) {
+          console.error(`Invalid --var "${entry}": expected key=value.`);
+          process.exitCode = 1;
+          return;
+        }
+        const k = entry.slice(0, eq).trim();
+        const v = entry.slice(eq + 1);
+        const existing = vars[k];
+        vars[k] = existing === undefined ? v : Array.isArray(existing) ? [...existing, v] : [existing, v];
+      }
+
+      const panelId = opts.panel !== undefined ? opts.panel : parsed?.panelId;
+      if (panelId !== undefined && (!Number.isInteger(panelId) || panelId < 0)) {
+        console.error(`Invalid --panel value: expected a non-negative integer.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const timeoutS = opts.timeout ? parseDurationSeconds(opts.timeout) : 90;
+      if (timeoutS === null || timeoutS < 1) {
+        console.error(`Invalid --timeout ${opts.timeout}: expected a duration like 60s or 2m.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const result = await fetchMonitoringDashboard({
+        apiKey,
+        apiBaseUrl,
+        org: opts.org ?? parsed?.org,
+        instanceId,
+        uid: opts.uid ?? parsed?.uid,
+        panelId,
+        from: opts.from ?? parsed?.from,
+        to: opts.to ?? parsed?.to,
+        vars,
+        includeSql: opts.sql !== false,
+        raw: !!opts.raw,
+        timeoutMs: timeoutS * 1000,
+      });
+
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(formatDashboardMarkdown(result));
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
       process.exitCode = 1;
     }
   });

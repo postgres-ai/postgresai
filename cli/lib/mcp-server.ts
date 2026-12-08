@@ -1,5 +1,6 @@
 import { stringifyLossless } from "./lossless-json";
 import { resolveMonitoringInstanceId, enqueueQuery, awaitQueryResult, isTerminal, queryFailureMessage, queryTimeoutSeconds } from "./instance-query";
+import { fetchMonitoringDashboard, formatDashboardMarkdown, parseDashboardUrl } from "./mon-dashboard";
 import pkg from "../package.json";
 import * as config from "./config";
 import { listOrgs } from "./org-scope";
@@ -176,6 +177,68 @@ export async function handleToolCall(
       } catch (err) {
         throw new Error(`${err instanceof Error ? err.message : String(err)}${jobId && !terminal ? ` Job ${jobId} was queued; it was not re-sent.` : ""}`);
       }
+    }
+
+    if (toolName === "mon_dashboard") {
+      for (const key of ["org_id", "url", "project", "instance_id", "uid", "panel", "from", "to", "vars", "include_sql", "raw", "format", "timeout_seconds"]) {
+        if (args[key] === null) delete args[key];
+      }
+      const parsedUrl = typeof args.url === "string" && args.url.trim() ? parseDashboardUrl(args.url) : null;
+      if (args.url !== undefined && !parsedUrl) {
+        throw new Error("url must be a valid PostgresAI Console monitoring dashboard URL.");
+      }
+      // If a Console URL carries an org alias and org_id was not passed, let orgScope use that alias.
+      const scope = args.org_id === undefined && parsedUrl?.org
+        ? { orgScope: { alias: parsedUrl.org, source: "--org" as const }, orgId: undefined }
+        : resolveMcpOrgScope(args, apiKey, cfg);
+      if ("error" in scope && scope.error) return scope.error;
+
+      if (args.project && args.instance_id) throw new Error("Pass project or instance_id, not both.");
+      const options = { apiBaseUrl, orgScope: scope.orgScope };
+      const instanceId =
+        (typeof args.instance_id === "string" && args.instance_id.trim() ? args.instance_id.trim() : undefined) ??
+        parsedUrl?.instanceId ??
+        (typeof args.project === "string" && args.project.trim()
+          ? await resolveMonitoringInstanceId({ apiKey, ...options, project: args.project.trim(), orgId: scope.orgId })
+          : undefined);
+      if (!instanceId) {
+        throw new Error("Pass url, instance_id, or project.");
+      }
+      let panelId: number | undefined = parsedUrl?.panelId;
+      if (args.panel !== undefined) {
+        if (typeof args.panel !== "number" || !Number.isSafeInteger(args.panel) || args.panel < 0) {
+          throw new Error("panel must be a non-negative integer.");
+        }
+        panelId = args.panel;
+      }
+      const timeoutSeconds = args.timeout_seconds !== undefined ? Number(args.timeout_seconds) : 90;
+      if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 1800) {
+        throw new Error("timeout_seconds must be an integer between 1 and 1800.");
+      }
+      const vars: Record<string, string | string[]> = { ...(parsedUrl?.vars ?? {}) };
+      if (args.vars && typeof args.vars === "object" && !Array.isArray(args.vars)) {
+        for (const [k, v] of Object.entries(args.vars as Record<string, unknown>)) {
+          if (Array.isArray(v)) vars[k] = v.map(String);
+          else if (v !== undefined && v !== null) vars[k] = String(v);
+        }
+      }
+      const result = await fetchMonitoringDashboard({
+        apiKey,
+        apiBaseUrl,
+        orgScope: scope.orgScope,
+        org: parsedUrl?.org,
+        instanceId,
+        uid: (typeof args.uid === "string" && args.uid.trim() ? args.uid.trim() : undefined) ?? parsedUrl?.uid,
+        panelId,
+        from: (typeof args.from === "string" && args.from.trim() ? args.from.trim() : undefined) ?? parsedUrl?.from,
+        to: (typeof args.to === "string" && args.to.trim() ? args.to.trim() : undefined) ?? parsedUrl?.to,
+        vars,
+        includeSql: args.include_sql !== false,
+        raw: args.raw === true,
+        timeoutMs: timeoutSeconds * 1000,
+      });
+      const text = args.format === "json" ? JSON.stringify(result, null, 2) : formatDashboardMarkdown(result);
+      return { content: [{ type: "text", text }] };
     }
 
     // `pgai mon deploy`, same steps and JSON; it does not wait for the box (a tool
@@ -657,6 +720,30 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
               timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds; default matches CLI poll pacing (11 minutes if unavailable)." },
             },
             required: ["query"],
+            additionalProperties: false,
+          },
+        },
+        {
+          name: "mon_dashboard",
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+          description: "Inspect a Monitoring v4 dashboard or single panel by Console URL or instance/uid/panel flags. Hits the platform result cache when recently viewed, and returns baseline (p50), peak with exact UTC timestamp, downsampled timeline, sibling panel IDs, and the exact server-filled DuckDB SQL so you can follow up with mon_sql without guessing metric names.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              url: { type: "string", minLength: 1, description: "Console monitoring dashboard URL (carries org, instance UUID, dashboard uid, from/to, var-* filters, and optional panel=<id>)." },
+              project: { type: "string", minLength: 1, description: "Project ID, alias or name (when url and instance_id are omitted)." },
+              instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID (overrides url)." },
+              uid: { type: "string", minLength: 1, description: "Dashboard UID (overrides url)." },
+              panel: { type: "integer", minimum: 0, description: "Numeric panel ID to focus on (overrides url)." },
+              from: { type: "string", minLength: 1, description: "Start time: ISO UTC, epoch ms, or relative like now-6h (overrides url)." },
+              to: { type: "string", minLength: 1, description: "End time: ISO UTC, epoch ms, or now (overrides url)." },
+              vars: { type: "object", description: "Optional dashboard variable overrides (e.g. { db_name: 'app' })." },
+              include_sql: { type: "boolean", description: "Include server-filled DuckDB SQL per panel query (default: true)." },
+              raw: { type: "boolean", description: "Include full un-downsampled points (default: false)." },
+              format: { type: "string", enum: ["markdown", "json"], description: "Output format: compact markdown digest (default) or structured json." },
+              timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds for uncached panels (default: 90)." },
+            },
             additionalProperties: false,
           },
         },

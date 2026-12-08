@@ -107,6 +107,7 @@ would show, and stop.
   PostgresAI produces: PostgresAI's reports and the issues it opens. Do not examine the database yourself: no `psql` or SQL, no
   `pgai checkup`, no `pgai mon sql`, and no analysis beyond what PostgresAI
   reported. Applying a fix the user approved is not research (see Read-only).
+  When the user shares a PostgresAI Console dashboard or panel URL (or asks to investigate a chart or time window on an already-monitored instance), run `npx pgai@latest mon dashboard "<url>"` (or MCP `mon_dashboard`) to inspect the cached series and exact filled DuckDB SQL, then use `npx pgai@latest mon sql` (or MCP `mon_sql`) for targeted follow-up queries over that period.
   For standalone PostgreSQL debugging when the user is not setting up PostgresAI
   monitoring, use the `postgres-*` skills instead.
 - **Read-only.** Never change the database yourself (DDL, settings, VACUUM,
