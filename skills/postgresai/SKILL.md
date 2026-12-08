@@ -125,6 +125,11 @@ would show, and stop.
   on setting up monitoring. Then, until the initial checkup arrives (step 6),
   do not read, interpret or explain any health data, even if some arrived
   early.
+- **Dashboard URLs (already-monitored instances, after initial checkup).** When
+  the user shares a PostgresAI Console monitoring dashboard or panel URL,
+  inspect it with `pgai mon dashboard "<url>"` (or MCP `mon_dashboard`) to get
+  cached metrics and editable DuckDB SQL, then use `pgai mon sql` (or MCP
+  `mon_sql`) only for targeted follow-ups on that incident or time window.
 - **Deleting monitoring.** Before you ask for the OK to run `pgai mon instances
   delete`, tell the user what it does and what it leaves. It stops monitoring
   and deletes the monitoring box. If this was the last database cluster on the

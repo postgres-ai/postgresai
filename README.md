@@ -105,7 +105,7 @@ Monitoring v4 replaces the legacy 10-service v3 stack with one Rust binary (`pga
 | **Footprint** | 10 services (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; optional Compose services |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
 | **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`npx pgai mon sql`) |
-| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **Agent skills** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
+| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **Agent skills** (`npx pgai skills`), **19-tool MCP server**, dashboard inspection (`npx pgai mon dashboard`), and SQL over metrics |
 
 ### Monitoring architecture
 
@@ -114,7 +114,7 @@ flowchart LR
   PG["PostgreSQL 14+<br/>Supabase · AWS RDS · ClickHouse · Self-Hosted"] -->|read-only least-privilege| MON["pgai-mon<br/>(single Rust binary)"]
   MON -->|Parquet| STORE["Local volume or S3"]
   STORE --> DUCK["Embedded DuckDB<br/>Read-only SQL engine"]
-  DUCK --> AGENT["AI Agents<br/>Skill · MCP · npx pgai mon sql"]
+  DUCK --> AGENT["AI Agents<br/>Skill · MCP · mon dashboard · mon sql"]
   DUCK --> CONSOLE["PostgresAI Console<br/>Database Health & Issues"]
   DUCK --> GRAF["Grafana (optional)<br/>ASH & Four Golden Signals"]
 ```
@@ -147,7 +147,7 @@ Prefer starting in the browser? Open [PostgresAI Console](https://console.postgr
 
 ## MCP server
 
-Install the 17-tool stdio MCP server with one command (requires Node.js 18+ and `npx` in your client's PATH; no global npm install needed):
+Install the 19-tool stdio MCP server with one command (requires Node.js 18+ and `npx` in your client's PATH; no global npm install needed):
 
 | Client | Install command | Config target |
 |---|---|---|
@@ -163,7 +163,7 @@ Manual stdio configuration: command `npx`, arguments `["-y", "pgai", "mcp", "sta
 
 ## Query monitoring in plain SQL
 
-Query live or historical metrics, wait events, and normalized `pg_stat_statements` text straight from your terminal or agent with `npx pgai mon sql` (pass `--project <name>` for Cloud or `--local` for self-hosted).
+Query live or historical metrics, wait events, and normalized `pg_stat_statements` text straight from your terminal or agent with `npx pgai mon sql` (pass `--project <name>` for Cloud or `--local` for self-hosted), or inspect a Console monitoring dashboard or panel URL directly with `npx pgai mon dashboard "<console-url>"` to get a cached metric digest and editable DuckDB SQL.
 
 **Top 10 collected queries by execution time over the last hour:**
 
@@ -231,7 +231,7 @@ This ASH query sums per-series averages over recorded samples without zero-filli
 |---|---|
 | [`skills/`](skills/) | 6 free PostgreSQL 17-19 engineering skills (`postgres-*`) + scoped [`postgresai`](skills/postgresai/SKILL.md) platform skill |
 | [`mon/`](mon/) | `pgai-mon` Rust binary: Postgres collector (`mon/metrics.yml`), Parquet/S3 store, DuckDB SQL engine, and v4 Grafana dashboards |
-| [`cli/`](cli/) | `pgai` / `postgresai` CLI and 17-tool stdio MCP server ([CLI reference](cli/README.md)) |
+| [`cli/`](cli/) | `pgai` / `postgresai` CLI and 19-tool stdio MCP server ([CLI reference](cli/README.md)) |
 | [`reporter/`](reporter/) | Continuous Database Health insight generator reading from `pgai-mon` |
 | [`docs/COLOR_SCHEME.md`](docs/COLOR_SCHEME.md) | Wait-event visualization color standard |
 
