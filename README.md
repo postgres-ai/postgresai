@@ -1,61 +1,113 @@
 <div align="center">
 
-<img src="assets/postgresai.png" alt="PostgresAI Monitoring v4" width="460">
+<img src="assets/postgresai.png" alt="PostgresAI" width="460">
 
 # PostgresAI
 
-### Open-source PostgreSQL Monitoring v4 — built for humans and AI agents
+### Free PostgreSQL 17-19 agent skills and open-source Monitoring v4
 
-[![npm](https://img.shields.io/npm/v/postgresai?style=flat-square&logo=npm)](https://www.npmjs.com/package/postgresai)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](LICENSE)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14--19-336791?style=flat-square&logo=postgresql&logoColor=white)](https://postgresql.org)
-[![CLI Coverage](https://img.shields.io/gitlab/pipeline-coverage/postgres-ai%2Fpostgresai?branch=main&job_name=cli%3Anode%3Atests&label=CLI%20coverage&style=flat-square)](https://gitlab.com/postgres-ai/postgresai/-/pipelines)
-[![Reporter Coverage](https://img.shields.io/gitlab/pipeline-coverage/postgres-ai%2Fpostgresai?branch=main&job_name=reporter%3Atests&label=Reporter%20coverage&style=flat-square)](https://gitlab.com/postgres-ai/postgresai/-/pipelines)
+[![skills.sh](assets/badges/skills-sh.svg)](https://skills.sh/postgres-ai/postgresai)
+[![npm pgai](assets/badges/npm-pgai.svg)](https://www.npmjs.com/package/pgai)
+[![PostgreSQL 14-19](assets/badges/postgresql-14-19.svg)](https://postgresql.org)
+[![PG 17-19 checks](assets/badges/pg-checks-361.svg)](https://postgres.ai/blog/20261207-postgres-agent-skills)
+[![License](assets/badges/license-apache-2.0.svg)](LICENSE)
 
-**One Rust binary (`pgai-mon`). Parquet on disk or S3. Plain SQL queries via DuckDB. Active Session History (ASH) and continuous Database Health.**
+**Standalone agent skills** for Claude Code, Codex, Cursor, OpenCode, and Google Antigravity · **Monitoring v4 (`pgai-mon`)** for Supabase, AWS RDS / Aurora, ClickHouse Managed Postgres, and self-hosted PostgreSQL
 
-Works with **Supabase** · **AWS RDS (incl. PrivateLink) / Aurora (direct)** · **ClickHouse Managed Postgres** · **Self-hosted PostgreSQL**
-
-[PostgresAI Console](https://console.postgres.ai/addorg) ·
-[Docs](https://postgres.ai/docs) ·
-[Quick start](#quick-start) ·
+[Agent skills](#free-postgresql-17-19-agent-skills) ·
+[Monitoring v4](#monitoring-v4-pgai-mon) ·
+[MCP server](#mcp-server) ·
 [Query in SQL](#query-monitoring-in-plain-sql) ·
+[Console](https://console.postgres.ai/addorg) ·
+[Docs](https://postgres.ai/docs) ·
 [Pricing](https://postgres.ai/pricing)
 
 </div>
 
 ---
 
-The commands below target Monitoring v4; see [installation versions](#installation-versions) for release-channel requirements.
+## Free PostgreSQL 17-19 agent skills
 
-Give your AI coding agent (Claude Code, Codex, Cursor, OpenCode, Google Antigravity) one command and let it connect, monitor, and diagnose your Postgres:
+**Use these skills standalone with your coding agent.** No PostgresAI account, monitoring stack, MCP server, or extra tools required.
 
 ```bash
+# Install 5 core PG 17-19 production skills + scoped postgresai platform skill
 npx pgai skills
-```
 
-Or start a local demo with sample Postgres traffic (requires Docker):
+# Optional: add postgres-hacking for PostgreSQL C core development
+npx pgai skills --include-hacking
+
+# Or pick any individual skill interactively via skills.sh
+npx skills add postgres-ai/postgresai
+
+# Or install as a native Claude Code plugin (pure PG skills only, or full bundle)
+claude plugin marketplace add postgres-ai/postgresai
+claude plugin install postgres-skills@postgresai
+```
 
 ```bash
-npx pgai mon local-install --demo
+# Preview paths, inspect installed skills, or uninstall cleanly (modified and unrelated files are preserved)
+npx pgai skills --dry-run
+npx pgai skills list
+npx pgai skills uninstall          # or: npx pgai skills --uninstall
 ```
 
-Battle-tested in the PostgresAI team's work with companies including [GitLab, Miro, Chewy, Suno, Supabase, Gadget, and more](https://postgres.ai).
+Six modular, vendor-agnostic PostgreSQL engineering skills (Apache 2.0) give coding agents production PostgreSQL 17, 18, and 19 discipline. Every SQL snippet, catalog query, and version-specific claim passes `361/361` automated checks on live Postgres servers across PostgreSQL 17.12, 18.7, and 19.0. In our 13-arm blind benchmark (covering Pre-PG 19 and PG 19 production tasks), these skills ranked `#1` overall at `93.8%` average (`17/18 Strong`, `11/18 Perfect`) and averaged `90.6%` across Claude, Codex/GPT, and Gemini.
+
+Read the [launch writeup and benchmark methodology](https://postgres.ai/blog/20261207-postgres-agent-skills) or the [skills installation docs](https://postgres.ai/docs/postgresai-howtos/how-to-install-skills).
+
+### What is included and when to use each skill
+
+Each skill in [`skills/`](skills/) opens with a compact `SKILL.md` router and a `Never generate` blocklist, then loads deeper version-tagged reference guides only when the task needs them.
+
+| Skill | Use cases | Key guardrails and PG 17-19 coverage |
+|---|---|---|
+| [`postgres-migrations`](skills/postgres-migrations/SKILL.md) | Adding columns, constraints, indexes, or FKs on live tables; ORM migrations; major upgrades | `lock_timeout` retry loops (never `100ms` vs `1s` `deadlock_timeout`), `NOT NULL ... NOT VALID`, never combining `SET NOT NULL` + `DROP CONSTRAINT` (full-table scan on PG 12-19), `ADD COLUMN` + `ANALYZE`, `DETACH PARTITION CONCURRENTLY`, `int4` to `int8` PK swaps, `pg_upgrade` and logical upgrades |
+| [`postgres-query-tuning`](skills/postgres-query-tuning/SKILL.md) | Fixing slow SQL, designing indexes, reading `EXPLAIN` plans, triaging `pg_stat_statements` | Buffer-first `EXPLAIN (ANALYZE, BUFFERS)`, partial/composite/covering/GIN/GiST/BRIN indexes, `OR` + `LIMIT` and `OFFSET` traps, prepared-statement generic plan cliffs, PG 18 AIO and `PARAM_EXTERN` squashing, PG 19 `pg_stat_statements` 1.13 (`generic_plan_calls`/`custom_plan_calls`), `pg_plan_advice`/`pg_stash_advice` |
+| [`postgres-schema-design`](skills/postgres-schema-design/SKILL.md) | Modeling new tables, picking keys and types, partitioning, JSONB/TOAST, Row-Level Security | `BIGINT` identity vs PG 18 `uuidv7()`, column alignment, virtual generated columns, temporal constraints, 64-subtransaction SLRU limits, partition lock budgets, index-friendly RLS |
+| [`postgres-operations`](skills/postgres-operations/SKILL.md) | Triaging production incidents, bloat, disk/connection exhaustion, replication lag, backups | Autovacuum tuning, `pg_repack` and PG 19 `REPACK (CONCURRENTLY)`, XID/MultiXact wraparound and `xmin` blockers, PG 19 `Buffer:*` waits and `io_min_workers`/`io_max_workers`, `pg_stat_io`, PgBouncer, WAL/checkpoints, pgBackRest/PITR |
+| [`postgres-testing`](skills/postgres-testing/SKILL.md) | Proving migration locks and query plans before deploying to production | Lock-mode proofs, three-state migration checks, PG 18+ `pg_restore_*_stats()`, cold vs warm cache runs, `pg_stat_statements` diffs, `pgbench` harnesses, vendor-neutral thin clones |
+| [`postgres-hacking`](skills/postgres-hacking/SKILL.md) *(opt-in)* | Building PostgreSQL from source, debugging C internals, submitting core patches | Meson/autotools builds with assertions and ASan/UBSan, regress/isolation/TAP tests, injection points, minimal reproducers, `pgindent`, CommitFest, `pgsql-hackers` etiquette |
+
+```text
+skills/
+├── postgres-migrations/     # Live DDL safety, lock queues, ORM migrations, upgrades
+│   ├── SKILL.md             # Trigger router + "Never generate" blocklist
+│   └── references/          # 12 focused topic guides loaded on demand
+├── postgres-query-tuning/   # Slow SQL, EXPLAIN (ANALYZE, BUFFERS), indexes, PG 18/19 planner
+├── postgres-schema-design/  # New schemas, keys/types, partitioning, subtransactions, RLS
+├── postgres-operations/     # Production triage, VACUUM/bloat, PG 19 REPACK, waits, WAL, PITR
+├── postgres-testing/        # Lock proofs, 3-state migration tests, stats cloning, pgbench
+├── postgres-hacking/        # Opt-in (--include-hacking): PostgreSQL C core development
+└── postgresai/              # Scoped: activates only when you ask for PostgresAI monitoring/checkups
+```
+
+**Safe installer behavior:** `npx pgai skills` auto-detects installed agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, plus universal `.agents/skills`), preserves user-modified files on re-install (unless `--force` is passed), prunes stale files on upgrade, and removes cleanly with `npx pgai skills --uninstall`.
+
+<p align="center">
+  <a href="https://postgres.ai/blog/20261207-postgres-agent-skills">
+    <img src="assets/skills-benchmark-13way.png" alt="13-arm PostgreSQL 17-19 agent skills benchmark leaderboard" width="760">
+  </a>
+</p>
+
+**Scoped platform skill:** `npx pgai skills` (requires Node.js 18+) installs the 5 core production skills above plus [`postgresai`](skills/postgresai/SKILL.md), which activates only when you ask to onboard, monitor, or check a database with PostgresAI (never on standalone PostgreSQL questions). Prefer only the standalone PostgreSQL skills with zero platform skill? Pick them interactively via `npx skills add postgres-ai/postgresai` (which lists all 7 skills in `skills/`), or install the standalone Claude Code plugin (`claude plugin marketplace add postgres-ai/postgresai` then `claude plugin install postgres-skills@postgresai`).
+
+Battle-tested in the PostgresAI team's work with [GitLab, Miro, Chewy, Suno, Supabase, Gadget, and more](https://postgres.ai). Spotted a PostgreSQL 19 edge case or want to add a production pattern? Open an issue or pull request.
 
 ---
 
-## Why Monitoring v4?
+## Monitoring v4 (`pgai-mon`)
 
-Monitoring v4 combines collection, Parquet storage, and SQL querying in one Rust binary designed for Postgres engineers and AI agents. The legacy v3 stack used 10 containers; the full v4 Compose deployment adds supporting services for dashboards, Database Health, jobs, and host metrics.
+Monitoring v4 replaces the legacy 10-service v3 stack with one Rust binary (`pgai-mon`) for metric collection, Parquet storage (local disk or S3), and plain SQL querying through embedded DuckDB, plus Active Session History (ASH) and continuous Database Health. The full Compose deployment adds supporting services for Grafana dashboards, Database Health reports, jobs, and host metrics.
 
-| | Legacy stacks (v3 / pgwatch + TSDB) | PostgresAI Monitoring v4 (`pgai-mon`) |
+| | Legacy v3 (pgwatch + TSDB) | PostgresAI Monitoring v4 (`pgai-mon`) |
 |---|---|---|
-| **Footprint** | 10 containers (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; supporting services in Compose |
+| **Footprint** | 10 services (pgwatch, VictoriaMetrics, sink DB, Flask, vmalert, exporters) | **1 Rust binary** (`pgai-mon`) for collection, storage, and SQL; optional Compose services |
 | **Storage** | Stateful time-series database + separate Postgres sink | **Parquet files** on local disk or **S3** |
 | **Query language** | PromQL | **Plain SQL** via embedded DuckDB (`npx pgai mon sql`) |
-| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **1-liner agent skill** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
+| **AI agents** | MCP server for Issues and reports; metrics via PromQL | **Agent skills** (`npx pgai skills`), **17-tool MCP server**, and SQL over metrics |
 
-## Architecture
+### Monitoring architecture
 
 ```mermaid
 flowchart LR
@@ -67,23 +119,17 @@ flowchart LR
   DUCK --> GRAF["Grafana (optional)<br/>ASH & Four Golden Signals"]
 ```
 
-## Quick start
+### Quick start
 
-### Installation versions
+Check `npm view pgai dist-tags` before installing and use `npx pgai@rc` for release-candidate testing. Installing an agent skill does not select a CLI release channel.
 
-Choose the CLI release channel required by your environment. Check `npm view pgai dist-tags` before installing; for release-candidate testing use `npx pgai@rc`. MCP registration launches unversioned `npx -y pgai mcp start`; to pin its runtime version or channel, edit the client's command arguments after registration. Installing an agent skill does not select a CLI release channel.
-
-### 1. With your AI coding agent (fastest)
+**1. Try a local demo with sample Postgres traffic (requires Docker):**
 
 ```bash
-npx pgai skills
+npx pgai mon local-install --demo
 ```
 
-Requires Node.js 18+ for `npx pgai skills`. Your agent loads [`.claude/skills/postgresai/SKILL.md`](.claude/skills/postgresai/SKILL.md) and guides authentication, read-only database setup (`postgres_ai_mon`), Cloud or self-hosted deployment, and root-cause analysis.
-
-Prefer starting in the browser? Open [PostgresAI Console](https://console.postgres.ai/addorg) and choose **Set up with your AI agent**.
-
-### 2. Directly from your terminal
+**2. Set up from your terminal (Cloud or self-hosted):**
 
 ```bash
 # Preview the setup SQL (creates a role, grants, and supported extensions)
@@ -97,24 +143,27 @@ npx pgai auth login
 npx pgai mon deploy postgresql://admin@host:5432/dbname
 ```
 
-### 3. MCP server (Claude Code, Antigravity, Codex, Cursor, OpenCode)
+Prefer starting in the browser? Open [PostgresAI Console](https://console.postgres.ai/addorg) and choose **Set up with your AI agent**.
 
-No global npm installation is required. Each client launches `npx -y pgai mcp start`, not a resolved executable inside npm's temporary cache. Node.js 18+ and `npx` must be available in the client's PATH.
+## MCP server
 
-- Claude Code: `npx pgai mcp install claude-code` (alias: `claude`)
-- Antigravity: `npx pgai mcp install antigravity` (alias: `agy`)
-- Codex: `npx pgai mcp install codex`
-- Cursor: `npx pgai mcp install cursor`
-- OpenCode: `npx pgai mcp install opencode`
+Install the 17-tool stdio MCP server with one command (requires Node.js 18+ and `npx` in your client's PATH; no global npm install needed):
 
-Run `npx pgai mcp install` for the interactive menu. Claude Code and Codex must have their own CLI installed; registration uses `claude mcp add -s user postgresai -- npx -y pgai mcp start` and `codex mcp add postgresai -- npx -y pgai mcp start` respectively.
-Antigravity writes `~/.gemini/config/mcp_config.json`, Cursor writes `~/.cursor/mcp.json`, and OpenCode writes `~/.config/opencode/opencode.json`. Existing unrelated keys and servers are preserved; malformed configs and symlinked config files or ancestors beneath the resolved home directory are refused without overwriting them. Restart your client after installation.
+| Client | Install command | Config target |
+|---|---|---|
+| **Claude Code** | `npx pgai mcp install claude-code` (alias: `claude`) | `claude mcp add -s user postgresai -- npx -y pgai mcp start` |
+| **Antigravity** | `npx pgai mcp install antigravity` (alias: `agy`) | `~/.gemini/config/mcp_config.json` |
+| **Codex** | `npx pgai mcp install codex` | `codex mcp add postgresai -- npx -y pgai mcp start` |
+| **Cursor** | `npx pgai mcp install cursor` | `~/.cursor/mcp.json` |
+| **OpenCode** | `npx pgai mcp install opencode` | `~/.config/opencode/opencode.json` |
+
+Run `npx pgai mcp install` for an interactive menu, then restart your client. Claude Code and Codex require their own CLIs to be installed. Each client runs unversioned `npx -y pgai mcp start` directly rather than pinning a temporary npm cache path (edit the client's command arguments to pin a release channel). File-based installers preserve unrelated keys and servers, and refuse malformed configs or symlinks beneath your home directory without overwriting them.
 
 Manual stdio configuration: command `npx`, arguments `["-y", "pgai", "mcp", "start"]`.
 
 ## Query monitoring in plain SQL
 
-No PromQL required. Query live or historical metrics, wait events, and normalized `pg_stat_statements` text straight from your terminal or agent with `npx pgai mon sql` (pass `--project <name>` for Cloud or `--local` for self-hosted):
+Query live or historical metrics, wait events, and normalized `pg_stat_statements` text straight from your terminal or agent with `npx pgai mon sql` (pass `--project <name>` for Cloud or `--local` for self-hosted).
 
 **Top 10 collected queries by execution time over the last hour:**
 
@@ -139,7 +188,7 @@ limit 10
 "
 ```
 
-A series with no sample before the one-hour window is counted from zero by `prom_increase_pure`; during the first hour of collection, that can include execution time accumulated before monitoring started.
+When a series has no sample before the one-hour window, `prom_increase_pure` counts from zero, so the first hour of collection can include execution time accumulated before monitoring started.
 
 **Active Session History (top wait events over the last hour):**
 
@@ -160,7 +209,7 @@ limit 15
 "
 ```
 
-The ASH example sums per-series averages over recorded samples. Missing wait-event series are not zero-filled, so this is not a wall-clock average active-session count; use the ASH dashboards for that view. Both examples aggregate across the selected monitoring instance and need collected data.
+This ASH query sums per-series averages over recorded samples without zero-filling missing wait-event series, so it is not a wall-clock average active-session count (use the ASH dashboards for that view). Both examples aggregate across the selected monitoring instance and require collected data.
 
 ## Supported platforms
 
@@ -169,38 +218,39 @@ The ASH example sums per-series averages over recorded samples. Missing wait-eve
 | **Supabase** | OAuth consent via Supabase Management API (no DB password needed) | Supabase metrics endpoint; self-hosted installs need the [host-metrics relay](docs/host-metrics.md) enabled |
 | **AWS RDS & Aurora** | Direct URL; private **AWS PrivateLink** for RDS instances (not Aurora or RDS Proxy endpoints) | CloudWatch / Enhanced Monitoring with AWS permissions configured |
 | **ClickHouse Managed Postgres** | Standard URL + `--ip-first` allowlist flow | Built-in via ClickHouse Cloud API (`--clickhouse-key`) |
-| **Self-hosted / Bare metal / Docker** | Direct URL or self-hosted `mon local-install` | Bundled exporters cover the monitoring host only. [Custom scrapes](mon/README.md#scrape) expose raw `node_*` metrics for SQL; remote self-hosted database nodes have no normalized `host_*` panels |
+| **Self-hosted / Bare metal / Docker** | Direct URL or self-hosted `mon local-install` | Bundled exporters cover the monitoring host only; [custom scrapes](mon/README.md#scrape) expose raw `node_*` metrics for SQL (remote self-hosted DB nodes have no normalized `host_*` panels) |
 
-## Cloud vs. Self-Hosted
+## Cloud vs. self-hosted
 
-- **Self-Hosted (Apache 2.0):** Run the full `pgai-mon` + Grafana + reporter stack on your own Linux/Docker host with zero account required (`npx pgai mon local-install`). Store Parquet history on local disk or in your own S3 bucket (`PGAI_MON_STORE=s3://bucket/prefix`).
-- **PostgresAI Cloud:** Fully managed monitoring boxes, continuous Database Health analysis, prioritized Issues workflow, and team Console — **Starter at $16/cluster/month** and **Scale at $512/cluster/month** ([pricing](https://postgres.ai/pricing)). Confirm your exact quote before any billed deployment.
+- **Self-Hosted (Apache 2.0):** Run `pgai-mon`, Grafana, and the reporter on your own Linux or Docker host with no account required (`npx pgai mon local-install`). Store Parquet history on local disk or in your own S3 bucket (`PGAI_MON_STORE=s3://bucket/prefix`).
+- **PostgresAI Cloud:** Managed monitoring, continuous Database Health analysis, prioritized Issues workflow, and team Console. **Starter is $16/cluster/month** and **Scale is $512/cluster/month** ([pricing](https://postgres.ai/pricing)). Confirm your exact quote before any billed deployment.
 
 ## Repository map
 
 | Path | What lives here |
 |---|---|
+| [`skills/`](skills/) | 6 free PostgreSQL 17-19 engineering skills (`postgres-*`) + scoped [`postgresai`](skills/postgresai/SKILL.md) platform skill |
 | [`mon/`](mon/) | `pgai-mon` Rust binary: Postgres collector (`mon/metrics.yml`), Parquet/S3 store, DuckDB SQL engine, and v4 Grafana dashboards |
 | [`cli/`](cli/) | `pgai` / `postgresai` CLI and 17-tool stdio MCP server ([CLI reference](cli/README.md)) |
 | [`reporter/`](reporter/) | Continuous Database Health insight generator reading from `pgai-mon` |
-| [`.claude/skills/postgresai/`](.claude/skills/postgresai/SKILL.md) | Official AI agent skill for setup and Postgres diagnostics |
 | [`docs/COLOR_SCHEME.md`](docs/COLOR_SCHEME.md) | Wait-event visualization color standard |
 
 <details>
 <summary><strong>Upgrading from Monitoring v3 (pgwatch + VictoriaMetrics) &amp; self-hosted configuration</strong></summary>
 
-- **Upgrading from v3 starts metric history fresh.** `npx pgai mon update` switches an existing v3 compose stack to `pgai-mon`, keeps a backup of your old compose file, and leaves old volumes untouched so you can roll back if needed. Legacy v3 maintenance lives on [`GEN3_STABLE`](https://gitlab.com/postgres-ai/postgresai/-/tree/GEN3_STABLE).
+- **Upgrading from v3 starts metric history fresh.** `npx pgai mon update` switches an existing v3 Compose stack to `pgai-mon`, saves a backup of your old Compose file, and leaves old volumes untouched for rollback. Legacy v3 maintenance lives on [`GEN3_STABLE`](https://gitlab.com/postgres-ai/postgresai/-/tree/GEN3_STABLE).
   ```bash
   npx pgai@latest mon update
   ```
-- **Key `.env` knobs for self-hosted installs:** `PGAI_MON_STORE=s3://bucket/prefix` (S3 Parquet storage), `GRAFANA_PORT` / `PGAI_MON_PORT` (default bound to `127.0.0.1:3000` and `127.0.0.1:8765`), `GRAFANA_BIND_HOST=0.0.0.0:` (expose behind TLS), `PGAI_MON_TOKEN` (bearer token for the local API), `GRAFANA_SCALE=0` (headless mode, also set by `mon local-install --no-grafana`). See [`.env.example`](.env.example).
-- **Kubernetes:** The archived Helm chart targets v3, not `pgai-mon`; it is retained in [`old/postgres_ai_helm`](old/postgres_ai_helm) for reference.
-- `mon update` prints the backup-specific rollback commands. Full CLI commands and storage options: [`cli/README.md`](cli/README.md) and [`mon/README.md`](mon/README.md).
+- **Key `.env` knobs for self-hosted installs:** `PGAI_MON_STORE=s3://bucket/prefix` (S3 Parquet storage), `GRAFANA_PORT` / `PGAI_MON_PORT` (bound to `127.0.0.1:3000` and `127.0.0.1:8765` by default), `GRAFANA_BIND_HOST=0.0.0.0:` (expose behind TLS), `PGAI_MON_TOKEN` (bearer token for the local API), and `GRAFANA_SCALE=0` (headless mode, also set by `mon local-install --no-grafana`). See [`.env.example`](.env.example).
+- **Kubernetes:** The archived Helm chart targets legacy v3 only and stays in [`old/postgres_ai_helm`](old/postgres_ai_helm) for reference.
+- `mon update` prints backup-specific rollback commands. Full CLI and storage reference: [`cli/README.md`](cli/README.md) and [`mon/README.md`](mon/README.md).
 
 </details>
 
 ## Links & community
 
+[Skills launch post](https://postgres.ai/blog/20261207-postgres-agent-skills) ·
 [PostgresAI Console](https://console.postgres.ai/addorg) ·
 [Documentation](https://postgres.ai/docs) ·
 [llms.txt](https://postgres.ai/llms.txt) ·
@@ -212,4 +262,4 @@ The ASH example sums per-series averages over recorded samples. Missing wait-eve
 
 ---
 
-Apache License 2.0 — see [LICENSE](LICENSE). Built by [PostgresAI](https://postgres.ai) as part of [Self-Driving Postgres](https://postgres.ai/blog/20250725-self-driving-postgres).
+Apache License 2.0 (see [LICENSE](LICENSE)). Built by [PostgresAI](https://postgres.ai) as part of [Self-Driving Postgres](https://postgres.ai/blog/20250725-self-driving-postgres).
