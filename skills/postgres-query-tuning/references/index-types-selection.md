@@ -32,7 +32,7 @@ reset statement_timeout;
 
 BRIN effectiveness depends on how tightly values cluster within each block range (`pages_per_range`, default 128 pages = 1 MiB) and on the chosen operator class (`minmax`, `minmax_multi`, `inclusion`, or `bloom`):
 
-- Global `abs(correlation)` near `1.0` in `pg_stats` is a practical **heuristic** for default `minmax` BRIN, **not** a universal requirement for every BRIN index. For example, `minmax_multi` stores multiple value ranges per block group and tolerates several value clusters per range, and `bloom` supports equality on unordered values with bounded distinctness.
+- Global `abs(correlation)` near `1.0` in `pg_stats` is a practical **heuristic** for default `minmax` BRIN, **not** a universal requirement for every BRIN index. However, even ~1% out-of-order rows (`correlation = +0.99`) can span many block ranges and defeat default `minmax` pruning (~8-9x more buffers). Prefer `minmax_multi` (which stores multiple value ranges per block group) when outliers exist, or `bloom` for unordered equality with bounded distinctness.
 - Inspect `pg_stats.correlation` as a first check for `minmax` candidates, then verify actual range pruning with `EXPLAIN (ANALYZE, BUFFERS)` on representative queries:
 
 ```sql

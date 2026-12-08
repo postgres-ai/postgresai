@@ -8,7 +8,7 @@ Do not run `VACUUM FULL` on a live production table:
 
 - It holds an `ACCESS EXCLUSIVE` lock for the entire duration, blocking all `SELECT`, `INSERT`, `UPDATE`, and `DELETE` queries.
 - It rewrites the full table and every index from scratch, requiring up to 2x the relation's disk space simultaneously.
-- It emits heavy WAL volume that can spike replication lag and fill `pg_wal` or archive queues.
+- It emits heavy WAL that spikes replication lag and fills `pg_wal`.
 
 Use `VACUUM FULL` only on offline tables, scratch tables, or non-production clones.
 
@@ -16,7 +16,7 @@ Use `VACUUM FULL` only on offline tables, scratch tables, or non-production clon
 
 Before compacting a table, measure both wasted bytes and the root cause of bloat:
 
-- **Fast catalog estimates:** Queries based on `pg_stats` (`avg_width`, `null_frac`) and `pg_class.relpages` run without extensions and finish in seconds, but can report 30-40% false-positive bloat on tables with alignment padding or variable-width columns. Run them infrequently (daily or weekly), not every minute.
+- **Fast catalog estimates:** Queries based on `pg_stats` (`avg_width`, `null_frac`) and `pg_class.relpages` run without extensions and finish in seconds, but can report 30-40% false-positive bloat on tables with alignment padding or variable-width columns. Run daily/weekly, not per minute.
 - **`pgstattuple` measurements:** Install `pgstattuple`. `pgstattuple_approx('public.orders')` skips visibility-map all-visible pages, so its live-tuple and free-space figures are **estimates** rather than exact counts; use full `pgstattuple()` only when exact page-by-page counts justify a full sequential scan. Use `pgstatindex('public.orders_pkey')` for B-tree leaf density.
 - **Dead tuples vs heap bloat:** Dead-tuple percentage (`dead_pct`) measures unvacuumed dead tuples, not post-vacuum free space (heap bloat). High `dead_pct` points to autovacuum lag or a pinned `xmin` horizon, not necessarily a table that needs repacking.
 
@@ -61,10 +61,10 @@ Operational notes for `REINDEX CONCURRENTLY`:
 
 Before PG 19, compact bloated tables online with external tools:
 
-- **`pg_repack`:** Installs temporary triggers and a log table, copies live rows into a new table, builds indexes, replays logged changes, and swaps files under a brief `ACCESS EXCLUSIVE` lock. Requirements: a primary key or unique `NOT NULL` index on the table, and free disk equal to at least 2x the table plus indexes. Pass `--wait-timeout` and `--no-kill-backend` first on sensitive OLTP systems so you control lock retries.
+- **`pg_repack`:** Installs temporary triggers and a log table, copies live rows into a new table, builds indexes, replays logged changes, and swaps files under a brief `ACCESS EXCLUSIVE` lock. Requirements: a primary key or unique `NOT NULL` index on the table, and free disk equal to at least 2x the table plus indexes. Pass `--wait-timeout` and `--no-kill-backend` on OLTP so you control lock retries.
 - **`pg_squeeze`:** Uses logical decoding (`wal_level = logical`) inside a background worker instead of write triggers, reducing write amplification on hot tables.
 
-Do not schedule blind weekly full-table repacks. Fix the root cause of bloat first (autovacuum tuning, `xmin` horizon leaks, unbatched updates) and repack only when absolute reclaimable bytes justify the disk, WAL, and lock cost.
+Avoid scheduled weekly repacks. Fix the root cause first (autovacuum, `xmin` leaks, unbatched updates) and repack only when reclaimable bytes justify disk, WAL, and lock cost.
 
 ## PG 19 native `REPACK (CONCURRENTLY)`
 
@@ -82,9 +82,9 @@ Verify these exact `REPACK (CONCURRENTLY)` semantics before running it in produc
 
 - **MVCC snapshot hazard:** A transaction whose snapshot was taken **before repacking started** and that first accesses the table after the swap sees an empty table. Avoid running `REPACK (CONCURRENTLY)` alongside long transactions started earlier that may later query the table.
 - **Concurrent change ceiling:** Fails if more than ~104 million concurrent **`UPDATE` and `DELETE`** row changes occur on the table during the run (concurrent `INSERT`s do not count toward this limit).
-- **Replica identity index requirement:** Requires a valid, unique, non-deferrable index matching the table's replica identity (for example, a non-deferrable primary key with default replica identity, or `REPLICA IDENTITY USING INDEX`). Having a primary key alone is insufficient if `REPLICA IDENTITY FULL` or `REPLICA IDENTITY NOTHING` is set, or if the only primary key is `DEFERRABLE`.
+- **Replica identity index requirement:** Requires a valid, unique, non-deferrable index matching the table's replica identity (e.g. non-deferrable PK with default identity, or `REPLICA IDENTITY USING INDEX`). Having a primary key alone is insufficient if `REPLICA IDENTITY FULL` or `REPLICA IDENTITY NOTHING` is set, or if the only primary key is `DEFERRABLE`.
 - **Eligible targets:** Ordinary permanent heap tables and eligible leaf partitions qualify. Cannot run on a partitioned parent directly (repack leaf partitions individually), unlogged tables, materialized views, tables with invalid indexes (fix or drop them first), or inside an explicit transaction block.
-- **Disk, WAL, `xmin`, and final lock:** Requires up to 2x disk space, generates full-copy WAL, holds a long `backend_xid` (pinning `xmin`), uses a logical slot (`max_repack_replication_slots`, default `5`), and takes a brief final `ACCESS EXCLUSIVE` lock during swap.
+- **Disk, WAL, `xmin`, and final lock:** Requires up to 2x disk space, generates full-copy WAL (spiking streaming standby replay lag), holds a long `backend_xid` (pinning `xmin`), uses a logical slot (`max_repack_replication_slots`, default `5`), and takes a final `ACCESS EXCLUSIVE` swap lock (cancelling conflicting standby queries with `40001`). Avoid a short `lock_timeout` under active readers: it aborts at the final swap after doing all copy work.
 
 Monitor active `REPACK` runs on PG 19+:
 
@@ -108,7 +108,7 @@ select bt_index_check('public.orders_pkey', heapallindexed => true);
 select gin_index_check('public.documents_body_gin_idx');
 ```
 
-- **`bt_index_parent_check()` cannot run on a physical hot standby** (it requires lock/transaction behavior unsupported in recovery). Use `bt_index_check()` on hot standbys, and schedule `bt_index_parent_check()` on a writable instance (primary or isolated restored clone) during an acceptable write-blocking window (`ShareLock`).
+- **`bt_index_parent_check()` cannot run on a physical hot standby** (unsupported in recovery). Use `bt_index_check()` on standbys, and run `bt_index_parent_check()` on a writable primary/clone during a `ShareLock` window.
 
 ## Proactive bloat prevention
 

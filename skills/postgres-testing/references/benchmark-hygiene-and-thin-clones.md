@@ -84,3 +84,10 @@ Copy-on-write storage lets you branch a multi-terabyte database in seconds witho
    ```
 3. **Reset to the exact same pinned snapshot between arms.** Run the baseline `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL)` or migration check, reset the clone (or create a sibling branch from the same snapshot/LSN), and run the candidate arm with identical planner GUCs.
 4. **Destroy temporary clones and branches when finished.** Long-lived CoW branches pin old storage blocks and accumulate copy-on-write divergence over time.
+
+### What even a prod-sized clone misses
+
+- **Hardware & shared-cache cliffs:** thin clones share host OS/ZFS caches that hide cold IOPS, and low clone concurrency misses `LockManager` fast-path lock cliffs.
+- **Standby conflicts & replay lag:** single-node clones skip streaming replica recovery conflicts (`SQLSTATE 40001`), single-threaded WAL redo lag, and `hot_standby_feedback` bloat.
+- **Pooler transaction-mode semantics:** direct `psql` runs miss `42P05` prepared-statement collisions, autocommit `SET LOCAL` drops, and PgBouncer core saturation.
+- **Long-horizon drift:** short clone tests do not reproduce days of autovacuum lag, `pg_attribute` temp-table bloat, or XID/MultiXact wraparound.

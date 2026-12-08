@@ -15,7 +15,7 @@ Not every execution node spills to disk the same way:
 - Default `work_mem` is **`4MB`**.
 - **Per-node, not per-query:** one query with 2 `Sort` nodes and 3 `Hash Join` nodes can allocate memory 5 separate times, and parallel workers (`max_parallel_workers_per_gather`) multiply allocations further.
 - **Why simple formulas are only a rough upper bound:** dividing RAM by `max_connections * 4 to 5` omits `hash_mem_multiplier`, parallel worker multipliers, `autovacuum_work_mem` / `maintenance_work_mem`, per-backend overhead, and container/cgroup memory caps.
-- **Practical sizing strategy:** size against the **effective memory limit** (cgroup cap or host RAM minus `shared_buffers`, OS cache, and autovacuum/maintenance headroom), measured **active concurrency**, and observed plan shapes. Keep global `work_mem` conservative (often `4MB` to `16MB` on high-concurrency OLTP behind a pooler like PgBouncer), then raise it **locally** per transaction or reporting role for measured spills, lossy bitmaps, or `Memoize` evictions.
+- **Practical sizing strategy:** size against the **effective memory limit** (cgroup cap or host RAM minus `shared_buffers`, OS cache, and autovacuum/maintenance headroom), measured **active concurrency**, and observed plan shapes. Keep global `work_mem` conservative (often `4MB` to `16MB` on high-concurrency OLTP behind a pooler like PgBouncer), then raise it **locally** per transaction or reporting role for measured spills, lossy bitmaps, or `Memoize` evictions. Re-check `EXPLAIN (ANALYZE, BUFFERS)` after raising `work_mem`: plan flips (such as `GroupAggregate` to `HashAggregate`) can be non-monotonic and slower if cache behavior worsens.
 
 ## Detecting and sizing temp-file spills
 
@@ -98,6 +98,7 @@ Sequential scans, bitmap heap scans, and `VACUUM` benefit directly from PostgreS
 - **PG 19:** replaces static `io_workers` with dynamic worker scaling:
   - `io_min_workers` (default `2`), `io_max_workers` (default `8`), and `io_worker_idle_timeout`.
   - Scales I/O workers up automatically during heavy scan bursts and retires idle workers afterward.
+- **Cold Bitmap Heap Scan caveat:** benchmark cold scans before keeping defaults: PG 18/19 `io_method = 'worker'` can run ~2x slower than `'sync'` on cold Bitmap Heap Scans until worker concurrency is tuned (`io_workers` on PG 18, `io_min_workers`/`io_max_workers` on PG 19) or `'io_uring'` is used on Linux.
 
 Inspect current memory and AIO configuration, plus live AIO handles on PG 18+:
 

@@ -6,7 +6,7 @@ A single `EXPLAIN (ANALYZE, BUFFERS)` run misleads in either direction. A cold r
 
 Restrict `pg_ctl restart`, host-level `drop_caches` / `purge`, and cluster-wide `pg_stat_reset()` / `pg_stat_reset_shared(null)` to a **positively identified disposable test instance on a dedicated host**:
 
-- **Shared hosts and thin clones:** Thin clones often share the host OS page cache and underlying storage or ZFS ARC cache with other clones or databases. Dropping OS caches disrupts every neighbor on the host, while shared storage caches can still serve pages warm. Record exactly which cache layers you controlled (`shared_buffers`, host OS page cache, storage cache).
+- **Shared hosts and thin clones:** Thin clones often share the host OS page cache and underlying storage or ZFS ARC cache with other clones or databases. Dropping OS caches disrupts neighbors, and shared storage caches still stay warm. Record exactly which cache layers you controlled (`shared_buffers`, host OS page cache, storage cache).
 - **Autovacuum impact of `pg_stat_reset()`:** Resetting database stats wipes `n_live_tup`, `n_dead_tup`, and `n_mod_since_analyze` counters that autovacuum and autoanalyze rely on. On any shared or long-lived instance, **do not call `pg_stat_reset()`**; take before/after counter deltas instead.
 
 ## The cold + warm test discipline
@@ -14,14 +14,14 @@ Restrict `pg_ctl restart`, host-level `drop_caches` / `purge`, and cluster-wide 
 Run every candidate query through the same sequence before drawing conclusions:
 
 1. **Cold pass (run 1):** Flush the targeted cache layers, then run `EXPLAIN (ANALYZE, BUFFERS)`. Record `shared read`, `shared hit`, I/O timing (`track_io_timing = on`), temp I/O, and execution time.
-2. **Warm passes (runs 2-4):** Re-run the identical query 2 to 3 times without flushing. Confirm `shared read` drops toward zero and compare `shared hit + shared read` and latency across old and new plans.
+2. **Warm passes (runs 2-4):** Re-run 2-3 times without flushing; confirm `shared read` drops near zero and compare `hit + read` and latency across plans.
 3. **Name the cache layers flushed:** Evicting only PostgreSQL `shared_buffers` leaves pages warm in the OS page cache ("cold PG buffer pool, warm OS cache"), which is useful for buffer-pool sizing tests and much faster than cold storage reads.
 
 ## Flushing PostgreSQL `shared_buffers`
 
 ### PostgreSQL 18+ (online relation or full eviction)
 
-Install `pg_buffercache` in your test database and evict buffers online without restarting the server (requires superuser). **TOAST caveat:** `pg_buffercache_evict_relation('public.orders')` evicts only the main heap and skips regular indexes, `pg_class.reltoastrelid` (the TOAST table), and its TOAST index, leaving out-of-line `text` and `jsonb` pages warm. Evict the heap, its indexes, its TOAST table, and its TOAST index together, or call `pg_buffercache_evict_all()` on a dedicated disposable instance. Inspect `buffers_skipped` to verify pinned buffers did not resist eviction:
+Install `pg_buffercache` in your test database and evict buffers online without restarting (superuser required). **TOAST & partition caveat:** `pg_buffercache_evict_relation('public.orders')` evicts only the main heap and skips regular indexes, `reltoastrelid`, and its TOAST index, leaving TOAST pages warm. On partitioned parents (`relkind = 'p'`), `pg_buffercache_evict_relation()` silently returns `(0,0,0)` and `pg_prewarm()` errors; expand leaf partitions via `pg_partition_tree(...) where isleaf` first, or call `pg_buffercache_evict_all()` on a dedicated disposable instance. Inspect `buffers_skipped` to verify no pinned buffers resisted eviction:
 
 ```sql
 create extension if not exists pg_buffercache;
@@ -99,7 +99,7 @@ pg_ctl restart -D "$PGDATA" -m fast
 
 ### PostgreSQL 19 (dirty-buffer eviction testing)
 
-PG 19 adds `pg_buffercache_mark_dirty_relation('public.orders')` and `pg_buffercache_mark_dirty_all()`, letting you test dirty-buffer writeback and checkpoint pressure deterministically without running a large `UPDATE` first.
+PG 19 adds `pg_buffercache_mark_dirty_relation('public.orders')` and `pg_buffercache_mark_dirty_all()` for deterministic dirty-buffer writeback and checkpoint tests without a large `UPDATE`.
 
 ## Flushing the OS page cache (dedicated host only)
 
@@ -119,7 +119,7 @@ vm_stat
 
 ## Warming caches consistently with `pg_prewarm`
 
-When testing steady-state warm performance across iterations, pre-load the target table explicitly instead of relying on accidental warmup. Just like eviction, `pg_prewarm('public.orders', 'buffer')` skips indexes, `pg_class.reltoastrelid`, and its TOAST index, leaving out-of-line `text` and `jsonb` pages cold unless you prewarm them too:
+When testing steady-state warm performance across iterations, pre-load the target table explicitly instead of relying on accidental warmup. Just like eviction, `pg_prewarm('public.orders', 'buffer')` skips indexes, TOAST relations, and leaf partitions (erroring on `relkind = 'p'`); resolve leaf partitions via `pg_partition_tree(...) where isleaf` and prewarm heap, indexes, and TOAST together:
 
 ```sql
 create extension if not exists pg_prewarm;

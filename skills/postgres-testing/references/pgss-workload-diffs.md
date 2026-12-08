@@ -124,7 +124,7 @@ limit 25;
 PostgreSQL 17-19 allow HOT updates when the new tuple fits on the same page and changed columns are not referenced by non-summarizing indexes:
 
 - **Summarizing indexes (such as BRIN) do not block HOT.**
-- **Partial B-tree indexes still block HOT** when any key, expression, or `WHERE`-predicate column changes, even for rows outside the predicate.
+- **Partial B-tree indexes still block HOT** when any key, `INCLUDE`, expression, or `WHERE`-predicate column changes, even for rows outside the predicate.
 
 Compare `n_tup_hot_upd` deltas before and after adding an index:
 

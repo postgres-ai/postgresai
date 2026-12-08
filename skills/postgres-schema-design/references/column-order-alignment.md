@@ -99,6 +99,7 @@ with cols as (
     and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
     and a.attnum > 0
     and not a.attisdropped
+    and a.attgenerated <> 'v'
 ),
 gaps as (
   select
@@ -117,13 +118,13 @@ select
   table_name,
   count(*) filter (
     where (prev_len = -1 and attlen > 0)
-       or (prev_len > 0 and attlen > 0 and (prev_align < align_bytes or attlen > prev_len))
+       or (prev_len > 0 and attlen > 0 and prev_align < align_bytes)
   ) as alignment_jumps
 from gaps
 group by schema_name, table_name
 having count(*) filter (
   where (prev_len = -1 and attlen > 0)
-     or (prev_len > 0 and attlen > 0 and (prev_align < align_bytes or attlen > prev_len))
+     or (prev_len > 0 and attlen > 0 and prev_align < align_bytes)
 ) > 0
 order by alignment_jumps desc, schema_name, table_name;
 ```

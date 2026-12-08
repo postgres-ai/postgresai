@@ -14,23 +14,23 @@ license: Apache-2.0
 
 # PostgreSQL zero-downtime migrations
 
-Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). Load only the reference file matching the DDL decision or incident.
+Safe DDL patterns for live PostgreSQL 17, 18, and 19. Load only the reference file matching the decision or incident.
 
 ## Never generate
 
 - Bare `ALTER TABLE` or `DROP` on live tables without a short `lock_timeout` and a client-side retry loop.
-- `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables, or inside a transaction block.
+- `CREATE INDEX` or `DROP INDEX` without `CONCURRENTLY` on live tables (except `ON ONLY` / pre-indexed partitioned parent shells, where `CONCURRENTLY` fails with `0A000`), or inside a transaction block.
 - Direct `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL` or `ALTER COLUMN ... TYPE` that scans or rewrites a live table.
 - `ADD COLUMN` followed by queries that filter, join, or sort on the new column without standalone `ANALYZE`.
-- `DROP COLUMN ... CASCADE` or `DROP TABLE ... CASCADE`.
+- `DROP COLUMN ... CASCADE`, `DROP TABLE ... CASCADE`, or `DROP EXTENSION ... CASCADE`.
 - DDL retries inside an outer transaction or PL/pgSQL `EXCEPTION` block, or unscoped `statement_timeout = 0`.
 
 ## Core rules
 
-1. **Wrap `ALTER TABLE` and `DROP` in a short `lock_timeout` and client-side retry loop.** Even metadata DDL queues behind long queries and stalls reads and writes.
+1. **Wrap `ALTER TABLE` and `DROP` in a short `lock_timeout` and client-side retry loop.** Even metadata DDL queues behind long queries and stalls traffic.
 2. **Use `CONCURRENTLY` for `CREATE INDEX` and `DROP INDEX` on live tables.** Run outside any transaction block, on a direct or session-pooled connection, with an explicit index name.
 3. **Avoid plain `ALTER COLUMN ... SET NOT NULL` on large tables.** Add `NOT VALID`, then run `VALIDATE CONSTRAINT` (or native `NOT NULL ... NOT VALID` on PG 18+).
-4. **Index child FK columns before adding a foreign key when parents are deleted/updated or the child is filtered/joined by FK, and add the FK `NOT VALID` first.** Match opclass and collation, and lock tables in your workload's lock order (typically parent before child) inside the retry tx.
+4. **Index child FK columns before adding an FK (when parents delete/update or child queries filter by FK), and add the FK `NOT VALID` first.** Match opclass and collation, and lock tables in your workload's lock order (typically parent before child) inside the retry tx.
 5. **Avoid `ALTER COLUMN ... TYPE` when it rewrites a live table.** Use `text` + `CHECK` for length limits, or expand-contract with a shadow column for type changes.
 6. **Run standalone `ANALYZE` before deploying queries that filter, join, or sort on a newly added column (especially `OR` + `LIMIT`).** Missing stats fall back to `0.005` selectivity and cause sequential scans.
 7. **Drop or rename columns across 3 releases, and never run `DROP COLUMN ... CASCADE`.** Audit views, triggers, policies, and ORM caches first; `DROP COLUMN` already removes local indexes and constraints.
@@ -45,7 +45,7 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 | DDL lock matrix by object/phase, lock queues, skip no-op DDL | [references/lock-matrix-and-queues.md](references/lock-matrix-and-queues.md) |
 | `lock_timeout` retry loops, subtransactions, log blockers (`deadlock_timeout < lock_timeout`) | [references/lock-timeout-and-retries.md](references/lock-timeout-and-retries.md) |
 | Add columns (PG 11+ defaults, PG 18+ virtual), missing-stats `OR` + `LIMIT 1` Seq Scan trap | [references/add-column-and-analyze-trap.md](references/add-column-and-analyze-trap.md) |
-| Concurrent indexes, `INVALID` recovery, partitions, `DETACH PARTITION CONCURRENTLY` (no `DEFAULT` partition, non-tx, `FINALIZE`), parallel `REINDEX` | [references/indexes-concurrently.md](references/indexes-concurrently.md) |
+| Concurrent indexes, `INVALID` recovery, partitions, `DETACH CONCURRENTLY` (no `DEFAULT`, non-tx, `FINALIZE`), parallel `REINDEX` | [references/indexes-concurrently.md](references/indexes-concurrently.md) |
 | Add/drop `NOT NULL` safely (PG 12-17 `CHECK`, PG 18+ native `NOT NULL NOT VALID`) | [references/not-null-constraints.md](references/not-null-constraints.md) |
 | Safe FKs without AB-BA deadlocks, index order, PG 18+ referencing partitioned FKs | [references/foreign-keys-safe.md](references/foreign-keys-safe.md) |
 | 3-release column drops/renames, `pg_repack` / PG 19 `REPACK`, defaults, table renames | [references/drop-and-rename-columns.md](references/drop-and-rename-columns.md) |
@@ -59,4 +59,4 @@ Safe schema change patterns for live production PostgreSQL (PG 17, 18, and 19). 
 
 - **New table/key/partition design:** `postgres-schema-design`, `references/partitioning-decisions.md`.
 - **Proving lock behavior or plan parity:** `postgres-testing`. **Other runtime incidents** (bloat, wraparound, lag, pools): `postgres-operations`.
-- **Verify before production:** Test migrations and affected plans on an isolated production-sized restore (`pg_basebackup`, `pgBackRest`, `WAL-G`) or a snapshot-pinned copy-on-write clone (ZFS/LVM, DBLab Engine, Neon, Aurora, Supabase) with `psql`; dev tables hide lock queues, backfill duration, and missing-stats scans.
+- **Verify before production:** Test migrations and plans on an isolated prod-sized restore (`pg_basebackup`, `pgBackRest`, `WAL-G`) or pinned CoW clone (ZFS/LVM, DBLab, Neon, Aurora, Supabase) with `psql`; dev tables hide lock queues, backfill time, and missing-stats scans.

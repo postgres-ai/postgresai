@@ -34,7 +34,7 @@ Practical day-2 runbooks, live diagnostic SQL, and configuration baselines for P
 - **Cancel before terminating blocking sessions.** Run `pg_cancel_backend(pid)` before `pg_terminate_backend(pid)`. Cancel a waiting `ACCESS EXCLUSIVE` DDL first when it queues traffic.
 - **Bound replication slot WAL retention.** Set `max_slot_wal_keep_size` and PG 18+ `idle_replication_slot_timeout` so a broken subscriber cannot fill primary disk.
 - **Enforce OLTP timeouts:** set `statement_timeout`, `idle_in_transaction_session_timeout`, and (PG 17+) `transaction_timeout` on app roles; override inside maintenance or batch sessions.
-- **Protect DDL with `lock_timeout` (100ms-2s) and retries.**
+- **Protect DDL with `lock_timeout` (> `1s` `deadlock_timeout`, e.g. `2s`-`5s`) and retries** (anti-wraparound never yields).
 - **Set `jit = off` on PG 17 and PG 18 OLTP clusters** (default in PG 19).
 - **Keep data checksums on and drill PITR restores** on an isolated host with `standby.signal` removed and `archive_mode = off`.
 

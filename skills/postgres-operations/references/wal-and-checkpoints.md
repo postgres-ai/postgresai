@@ -86,7 +86,7 @@ Start with these settings for write-heavy OLTP (all reloadable without restart e
 - **`checkpoint_timeout = '15min'` to `'30min'`** (default `5min`). Longer intervals reduce full-page writes and repeated dirty-buffer flushes. Trade-off: crash recovery and new-replica startup replay more WAL.
 - **`max_wal_size = '16GB'` to `'64GB'`** (default `1GB`). Size it above peak WAL generated during one `checkpoint_timeout` window (at least 2x-3x) so checkpoints trigger by timer rather than WAL volume. Remember it is a soft limit; ensure the `pg_wal` filesystem holds at least 2x `max_wal_size` plus slot/archive headroom.
 - **`checkpoint_completion_target = 0.9`** (default in PG 14+). Spreads dirty-buffer writes across 90% of the checkpoint interval to smooth I/O.
-- **`wal_compression = 'lz4'`** or **`'zstd'`**. Compresses full-page images (FPIs) in WAL, often cutting WAL volume 30-60% at modest CPU cost. On PG 19+, `wal_compression = on` picks the best compiled algorithm.
+- **`wal_compression = 'lz4'`** (preferred OLTP default) or **`'zstd'`**. Compresses full-page images (FPIs) in WAL, cutting WAL volume 30-60%. Prefer `'lz4'`: `'zstd'` slows WAL redo (~+41% vs `'lz4'` on PG 19.0), hurting crash recovery and single-threaded standby replay. Note that PG 19 `wal_compression = on` picks `'zstd'` first when compiled in (PG 18 `on` picks `'pglz'`).
 - **`wal_buffers = '64MB'`** (requires restart; `-1` auto-tunes up to 16 MB; explicit 64 MB helps high-concurrency write bursts; watch `pg_stat_statements.wal_buffers_full` on PG 18+).
 
 ## Reducing full-page writes (FPI)
