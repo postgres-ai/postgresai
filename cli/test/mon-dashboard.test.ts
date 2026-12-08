@@ -904,7 +904,8 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     expect(md).not.toContain("__series=");
     expect(md).not.toContain("__sid=");
     // At active's peak (index 11), both idle and active have concrete values (no spurious "—").
-    const peakLine = md.split("\n").find((l) => l.includes("| 12.00 |")) ?? "";
+    const timeline = md.split("Timeline (downsampled, UTC):")[1] ?? "";
+    const peakLine = timeline.split("\n").find((l) => l.includes("| 12.00 |")) ?? "";
     expect(peakLine).toContain("| 20.00 | 12.00 |");
   });
 });
