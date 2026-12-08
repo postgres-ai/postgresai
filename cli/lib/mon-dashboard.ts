@@ -230,6 +230,9 @@ async function callDashboardRpc<T>(
     headers: {
       "Content-Type": "application/json",
       "access-token": apiKey,
+      // Opt into staff recognition (`public.user_is_staff`) for token callers so
+      // staff can read dashboards while `monitoring_dashboards_staff_only` is on.
+      "x-pgai-include-hidden": "true",
       ...orgScopeHeaders(opts.orgScope ?? getActiveOrgScope()),
     },
     body: JSON.stringify(body),

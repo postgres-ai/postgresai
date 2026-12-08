@@ -58,10 +58,12 @@ describe("resolveDashboardTime", () => {
 describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
   test("returns cached panel digest + filled SQL without polling when cache hits", async () => {
     const calls: string[] = [];
-    globalThis.fetch = (async (input: string | URL | Request) => {
+    const seenHeaders: Record<string, string>[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const u = String(input);
       const rpc = u.split("/rpc/")[1]!;
       calls.push(rpc);
+      seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
 
       if (rpc === "monitoring_dashboard_get") {
         return new Response(
@@ -147,6 +149,9 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
       "monitoring_dashboard_enqueue",
       "monitoring_dashboard_sql",
     ]);
+    for (const h of seenHeaders) {
+      expect(h["x-pgai-include-hidden"]).toBe("true");
+    }
     expect(res.cache_hits).toBe(1);
     expect(res.live_queries).toBe(0);
     expect(res.panels.length).toBe(1);
