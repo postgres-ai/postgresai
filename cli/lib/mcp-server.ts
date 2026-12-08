@@ -9,7 +9,7 @@ import {
 } from "./mon-dashboard";
 import pkg from "../package.json";
 import * as config from "./config";
-import { listOrgs } from "./org-scope";
+import { listOrgs, resolveOrgScope } from "./org-scope";
 import { resolveMcpOrgScope } from "./org-scope-mcp";
 import {
   fetchIssuesPage,
@@ -193,12 +193,20 @@ export async function handleToolCall(
       if (args.url !== undefined && !parsedUrl) {
         throw new Error("url must be a valid PostgresAI Console monitoring dashboard URL.");
       }
-      // Use the URL org alias only when neither org_id nor PGAI_ORG / PGAI_ORG_ID is set,
-      // matching CLI org-selection precedence.
-      const hasEnvOrg = Boolean(process.env.PGAI_ORG?.trim() || process.env.PGAI_ORG_ID?.trim());
-      const scope = args.org_id === undefined && !hasEnvOrg && parsedUrl?.org
-        ? { orgScope: { alias: parsedUrl.org, source: "--org" as const }, orgId: undefined }
-        : resolveMcpOrgScope(args, apiKey, cfg);
+      // Org selection precedence (matching CLI): explicit org_id > PGAI_ORG / PGAI_ORG_ID env > URL org > config.
+      let scope: ReturnType<typeof resolveMcpOrgScope>;
+      if (args.org_id !== undefined) {
+        scope = resolveMcpOrgScope(args, apiKey, cfg);
+      } else {
+        const envScope = resolveOrgScope({});
+        if (envScope.source !== "none") {
+          scope = { orgScope: envScope, orgId: envScope.id };
+        } else if (parsedUrl?.org) {
+          scope = { orgScope: { alias: parsedUrl.org, source: "--org" as const }, orgId: undefined };
+        } else {
+          scope = resolveMcpOrgScope(args, apiKey, cfg);
+        }
+      }
       if ("error" in scope && scope.error) return scope.error;
 
       if (args.project && args.instance_id) throw new Error("Pass project or instance_id, not both.");

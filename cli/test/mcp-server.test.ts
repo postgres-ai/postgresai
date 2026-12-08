@@ -3229,6 +3229,24 @@ describe("mon_dashboard", () => {
     expect(enq?.body.p_vars.db_name).toBe("billing");
   });
 
+  test("PGAI_ORG env overrides URL org under a global token and sends x-pgai-org", async () => {
+    const globalToken = `${config.GLOBAL_TOKEN_PREFIX}${"a".repeat(43)}`;
+    configSpy.mockReturnValue({ apiKey: globalToken, baseUrl: "https://api.example.com" });
+    process.env.PGAI_ORG = "env-org";
+    try {
+      const res = await handleToolCall(createRequest("mon_dashboard", { url: URL_WITH_ORG, format: "json" }));
+      expect(res.isError).not.toBe(true);
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      for (const c of calls) {
+        expect(c.headers["x-pgai-org"]).toBe("env-org");
+      }
+      const parsed = JSON.parse(getResponseText(res));
+      expect(parsed.org).toBe("env-org");
+    } finally {
+      delete process.env.PGAI_ORG;
+    }
+  });
+
   test("format: 'json' outputs valid structured JSON", async () => {
     const res = await handleToolCall(
       createRequest("mon_dashboard", { url: URL_WITH_ORG, format: "json" }),

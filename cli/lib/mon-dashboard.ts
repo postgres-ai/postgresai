@@ -564,7 +564,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
   }
 
   // 4. Merge explicit URL/flag vars with defaults and resolve "All" / missing query
-  //    variables identically to Console (`variables.ts`):
+  //    variables (following Console `variables.ts` conventions):
   //      - When a variable defines `allValue` (D7 table_name, D13 db_name), send `["$__all"]`
   //        so the server fills its regex allValue directly.
   //      - Otherwise expand missing/"$__all" query variables by asking `v.<name>` for the
@@ -670,7 +670,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
   if (missingStaticVars.length > 0) {
     const hints = missingStaticVars.map((n) => `--var ${n}=<value>`).join(" ");
     throw new Error(
-      `Missing required dashboard variable${missingStaticVars.length > 1 ? "s" : ""}: ${missingStaticVars.join(", ")}. Pass ${hints} (or var-${missingStaticVars[0]}=... in the URL).`,
+      `Missing required dashboard variable${missingStaticVars.length > 1 ? "s" : ""}: ${missingStaticVars.join(", ")}. Pass ${hints}, MCP vars, or var-${missingStaticVars[0]}=... in the URL.`,
     );
   }
 
@@ -776,6 +776,9 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
 
   // Resolve needed query variables (`v.<name>`) in dependency order so "All" expands to
   // the real option list rather than literal "$__all" (which matches 0 rows in sqlstring).
+  // Empty or failed option lists (e.g. `replica` on a single-node box) do NOT abort
+  // panels whose target vars do not depend on that variable — only dependent keys error.
+  const missingQueryVars = new Map<string, string>();
   let unresolvedVars = [...queryVarsToResolve];
   let varRounds = 0;
   while (unresolvedVars.length > 0 && varRounds < varDefs.length + 1) {
@@ -799,9 +802,11 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       const opts = r && r.outcome === "ok" ? extractVariableOptions(r) : [];
       if (opts.length === 0) {
         const reason = r?.outcome === "error" && r.message ? ` (${r.message})` : "";
-        throw new Error(
-          `Could not resolve options for dashboard variable "${item.def.name}"${reason}. Pass --var ${item.def.name}=<value>.`,
+        missingQueryVars.set(
+          item.def.name,
+          `Could not resolve options for dashboard variable "${item.def.name}"${reason}. Pass --var ${item.def.name}=<value>, MCP vars, or var-${item.def.name}=... in the URL.`,
         );
+        continue;
       }
       if (item.wantAll && (item.def.multi || item.def.includeAll)) {
         effectiveVars[item.def.name] = opts;
@@ -811,22 +816,51 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
     }
     unresolvedVars = nextUnresolved;
   }
-  if (unresolvedVars.length > 0) {
-    const names = unresolvedVars.map((u) => u.def.name);
-    const hints = names.map((n) => `--var ${n}=<value>`).join(" ");
-    throw new Error(
-      `Missing required dashboard variable${names.length > 1 ? "s" : ""}: ${names.join(", ")}. Pass ${hints} (or var-${names[0]}=... in the URL).`,
+  for (const item of unresolvedVars) {
+    missingQueryVars.set(
+      item.def.name,
+      `Missing required dashboard variable "${item.def.name}". Pass --var ${item.def.name}=<value>, MCP vars, or var-${item.def.name}=... in the URL.`,
     );
   }
 
-  const allKeys = [...new Set(selectedPanels.flatMap(panelKeys))];
   const results = new Map<string, KeyResult>();
+  const runnableKeys: string[] = [];
+  const runnableKeySet = new Set<string>();
+  for (const p of selectedPanels) {
+    for (const t of (p.targets ?? []).filter((x) => !x.hide)) {
+      const key = `p${p.id}.${t.refId}`;
+      const missingForTarget = missingQueryVars.size > 0
+        ? (Array.isArray(t.vars)
+            ? t.vars.filter((vn) => missingQueryVars.has(vn))
+            : [...missingQueryVars.keys()])
+        : [];
+      if (missingForTarget.length > 0) {
+        if (!results.has(key)) {
+          results.set(key, {
+            outcome: "error",
+            error_class: "missing_variable",
+            message: missingQueryVars.get(missingForTarget[0]!)!,
+          });
+        }
+      } else if (!runnableKeySet.has(key)) {
+        runnableKeySet.add(key);
+        runnableKeys.push(key);
+      }
+    }
+  }
+
+  // If NO selected panel key can run because a required query variable returned no options,
+  // fail loudly rather than returning an all-error shell.
+  if (runnableKeys.length === 0 && missingQueryVars.size > 0) {
+    throw new Error([...missingQueryVars.values()][0]!);
+  }
+
   const sqlMap: Record<string, string> = {};
   let sqlError: string | undefined;
 
-  // 5. Enqueue panel keys in batches of 16, hitting the platform result cache first.
-  for (let i = 0; i < allKeys.length; i += MAX_KEYS_PER_BATCH) {
-    const chunk = allKeys.slice(i, i + MAX_KEYS_PER_BATCH);
+  // 5. Enqueue runnable panel keys in batches of 16, hitting the platform result cache first.
+  for (let i = 0; i < runnableKeys.length; i += MAX_KEYS_PER_BATCH) {
+    const chunk = runnableKeys.slice(i, i + MAX_KEYS_PER_BATCH);
     await enqueueAndCollect(chunk, effectiveVars, results);
 
     // 6. Fetch unwrapped filled DuckDB SQL (ignore 404 on older platforms lacking the RPC).

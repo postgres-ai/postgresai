@@ -531,6 +531,145 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     ).rejects.toThrow("--var node_name=");
   });
 
+  test("expands default: ['$__all'], resolves 3-level depends chains in order, and keeps independent panels running when a query var is empty (D6)", async () => {
+    const rounds: { keys: string[]; vars: Record<string, unknown> }[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (rpc === "monitoring_dashboard_get") {
+        if (body.p_uid === "d8-chain") {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              defaults: { cluster_name: "c1", node_name: "n1" },
+              dashboards: [{ uid: "d8-chain", title: "D8 Indexes" }],
+              dashboard: {
+                uid: "d8-chain",
+                title: "D8 Indexes",
+                variables: [
+                  { name: "cluster_name", type: "query", multi: false, includeAll: false },
+                  { name: "node_name", type: "query", multi: false, includeAll: false, depends: ["cluster_name"] },
+                  { name: "datname", type: "query", multi: true, includeAll: true, default: ["$__all"], depends: ["cluster_name", "node_name"] },
+                  { name: "schema_name", type: "query", multi: true, includeAll: true, default: ["$__all"], depends: ["datname"] },
+                  { name: "index_name", type: "query", multi: true, includeAll: true, default: ["$__all"], depends: ["schema_name"] },
+                ],
+                layout: {
+                  panels: [
+                    {
+                      id: 10,
+                      type: "timeseries",
+                      title: "Index scans",
+                      // Panel names ONLY the leaf variable; depends closure must pull in datname & schema_name!
+                      targets: [{ refId: "A", vars: ["index_name"] }],
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        // D6 single-node dashboard: replica has 0 rows, panel 102 doesn't use replica, panel 221 does.
+        return new Response(
+          JSON.stringify({
+            available: true,
+            defaults: { cluster_name: "c1", node_name: "n1" },
+            dashboards: [{ uid: "d6-wal", title: "D6 WAL & Replication" }],
+            dashboard: {
+              uid: "d6-wal",
+              title: "D6 WAL & Replication",
+              variables: [
+                { name: "cluster_name", type: "query", multi: false, includeAll: false },
+                { name: "node_name", type: "query", multi: false, includeAll: false, depends: ["cluster_name"] },
+                { name: "replica", type: "query", multi: true, includeAll: true, default: ["$__all"], depends: ["cluster_name", "node_name"] },
+              ],
+              layout: {
+                panels: [
+                  { id: 102, type: "timeseries", title: "WAL bytes/s", targets: [{ refId: "A", vars: ["cluster_name", "node_name"] }] },
+                  { id: 221, type: "timeseries", title: "Replay lag", targets: [{ refId: "A", vars: ["cluster_name", "node_name", "replica"] }] },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        const keys = (body.p_keys as string[]) ?? [];
+        const vars = (body.p_vars as Record<string, unknown>) ?? {};
+        rounds.push({ keys, vars: structuredClone(vars) });
+        // Enforce real server contract: refuse any literal "$__all" or unvalued dependency.
+        for (const [k, v] of Object.entries(vars)) {
+          if (v === "$__all" || (Array.isArray(v) && v.includes("$__all"))) {
+            return new Response(JSON.stringify({ message: `Literal $__all sent for ${k}` }), { status: 400 });
+          }
+        }
+        const cached: Record<string, unknown> = {};
+        for (const k of keys) {
+          if (k === "v.datname") {
+            if (!vars.cluster_name || !vars.node_name) return new Response("missing dep", { status: 400 });
+            cached[k] = { outcome: "ok", columns: ["value"], rows: [["app"], ["analytics"]] };
+          } else if (k === "v.schema_name") {
+            if (!Array.isArray(vars.datname)) return new Response("missing datname dep", { status: 400 });
+            cached[k] = { outcome: "ok", columns: ["value"], rows: [["public"], ["billing"]] };
+          } else if (k === "v.index_name") {
+            if (!Array.isArray(vars.schema_name)) return new Response("missing schema_name dep", { status: 400 });
+            cached[k] = { outcome: "ok", columns: ["value"], rows: [["orders_pkey"]] };
+          } else if (k === "v.replica") {
+            cached[k] = { outcome: "ok", columns: ["value"], rows: [] };
+          } else if (k === "p10.A" || k === "p102.A") {
+            cached[k] = { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000, 1733613600000], [5, 8]]] };
+          } else {
+            return new Response(`unexpected key ${k}`, { status: 400 });
+          }
+        }
+        return new Response(JSON.stringify({ job_id: null, kind: null, keys: [], cached }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    // 1. 3-level chain with real default: ["$__all"] definitions (no allValue).
+    const chainRes = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d8-chain",
+      panelId: 10,
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+    expect(rounds.map((r) => r.keys)).toEqual([["v.datname"], ["v.schema_name"], ["v.index_name"], ["p10.A"]]);
+    expect(rounds[3]?.vars).toEqual({
+      cluster_name: "c1",
+      node_name: "n1",
+      datname: ["app", "analytics"],
+      schema_name: ["public", "billing"],
+      index_name: ["orders_pkey"],
+    });
+    expect(chainRes.incomplete).toBe(false);
+    expect(chainRes.panels[0]!.series[0]!.peak).toBe(8);
+
+    // 2. D6 single-node box: v.replica returns empty -> panel 102 still runs and succeeds,
+    //    while panel 221 gets a per-key missing_variable error and incomplete = true.
+    rounds.length = 0;
+    const d6Res = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d6-wal",
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+    expect(rounds.map((r) => r.keys)).toEqual([["v.replica"], ["p102.A"]]);
+    expect(d6Res.incomplete).toBe(true);
+    const p102 = d6Res.panels.find((p) => p.id === 102)!;
+    const p221 = d6Res.panels.find((p) => p.id === 221)!;
+    expect(p102.series[0]!.peak).toBe(8);
+    expect(p102.errors).toBeUndefined();
+    expect(p221.errors?.[0]?.message).toContain('variable "replica"');
+  });
+
   test("polls running -> done, re-enqueues only deferred keys, and retries HTTP 409 conflicts", async () => {
     let enqueueCalls = 0;
     let pollCalls = 0;
