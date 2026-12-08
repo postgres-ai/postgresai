@@ -937,16 +937,224 @@ fn process_env(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }
 
+fn is_trusted_internal_token_relay_host(host: &str) -> bool {
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "[::1]" | "localhost" | "instance-jobs"
+    )
+}
+
+/// Restrict `password_url` to safe endpoints: HTTPS, or plain HTTP only to loopback or
+/// the compose-internal `instance-jobs` relay (prevents SSRF via misconfigured YAML).
+pub fn validate_password_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    let u = reqwest::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("invalid password_url: {e}"))?;
+    anyhow::ensure!(
+        u.username().is_empty() && u.password().is_none(),
+        "password_url must not contain credentials"
+    );
+    let host = u
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("password_url has no host"))?;
+    match u.scheme() {
+        "https" => Ok(u),
+        "http" if is_trusted_internal_token_relay_host(host) => Ok(u),
+        "http" => anyhow::bail!("password_url over http is allowed only for loopback or instance-jobs, not {host}"),
+        s => anyhow::bail!("unsupported password_url scheme {s:?}"),
+    }
+}
+
+fn password_http_client(internal: bool) -> anyhow::Result<&'static reqwest::Client> {
+    type CachedClient = std::sync::OnceLock<Result<reqwest::Client, String>>;
+    static INTERNAL: CachedClient = CachedClient::new();
+    static EXTERNAL: CachedClient = CachedClient::new();
+    let cache = if internal { &INTERNAL } else { &EXTERNAL };
+    let res = cache.get_or_init(|| {
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none());
+        if internal {
+            // A configured HTTP proxy must never see the relay's Authorization header.
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(|e| e.to_string())
+    });
+    res.as_ref()
+        .map_err(|e| anyhow::anyhow!("password_url HTTP client init failed: {e}"))
+}
+
+fn password_request(url: &str, refresh: bool, bearer: Option<&str>) -> anyhow::Result<reqwest::RequestBuilder> {
+    let mut u = validate_password_url(url)?;
+    if refresh {
+        u.query_pairs_mut().append_pair("refresh", "1");
+    }
+    let trusted = u.host_str().is_some_and(is_trusted_internal_token_relay_host);
+    let req = password_http_client(trusted)?.get(u);
+    Ok(match bearer.filter(|s| trusted && !s.is_empty()) {
+        Some(secret) => req.bearer_auth(secret),
+        None => req,
+    })
+}
+
+/// Fetch an ephemeral password, authenticating only to the internal token relay.
+pub async fn fetch_password(url: &str, refresh: bool, bearer: Option<&str>) -> anyhow::Result<String> {
+    let resp = password_request(url, refresh, bearer)?
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("password_url request failed: {e}"))?;
+    let status = resp.status();
+    let raw_body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        #[derive(serde::Deserialize)]
+        struct ErrBody {
+            status: Option<String>,
+        }
+        let reason = serde_json::from_str::<ErrBody>(&raw_body)
+            .ok()
+            .and_then(|b| b.status)
+            .unwrap_or_default();
+        if reason.is_empty() {
+            anyhow::bail!("password_url returned HTTP {}", status.as_u16());
+        }
+        anyhow::bail!("password_url returned HTTP {} ({reason})", status.as_u16());
+    }
+    #[derive(serde::Deserialize)]
+    struct TokenResp {
+        token: String,
+    }
+    let body: TokenResp =
+        serde_json::from_str(&raw_body).map_err(|_| anyhow::anyhow!("password_url returned invalid JSON"))?;
+    anyhow::ensure!(!body.token.trim().is_empty(), "password_url returned an empty token");
+    Ok(body.token)
+}
+
+/// What a failed login means for the next one. Supabase's shared pooler (Supavisor) blocks
+/// the client IP for 2 minutes after 10 failed logins within 150 s (rejected tokens count),
+/// and every `?refresh=1` rotates the customer's refresh token: only a rejected token is
+/// worth a fresh one (https://supabase.com/docs/guides/platform/database-token-access).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// The token or password was rejected: one `?refresh=1` may fix it.
+    Refresh,
+    /// The pooler blocks this client, or the token login rate limit was hit: wait, do not
+    /// refresh. The text names the cause.
+    Throttled(&'static str),
+    /// Token access is off on the project, or the connection string is wrong: a fresh token
+    /// does not help. The text names the cause.
+    Setup(&'static str),
+}
+
+const POOLER_BLOCKED: &str = "the Supabase pooler temporarily blocks this client after too many failed logins";
+const JIT_RATE_LIMIT: &str =
+    "the Supabase token login rate limit was reached (120 token connections per minute per project)";
+
+/// Checked first, in this order: none of these is fixed by a fresh token.
+const AUTH_NO_REFRESH: &[(&str, AuthFailure)] = &[
+    ("temporarily blocked", AuthFailure::Throttled(POOLER_BLOCKED)),
+    (
+        "too many authentication failures",
+        AuthFailure::Throttled(POOLER_BLOCKED),
+    ),
+    ("failed to reach jit provider", AuthFailure::Throttled(JIT_RATE_LIMIT)),
+    ("ejitrequestfailed", AuthFailure::Throttled(JIT_RATE_LIMIT)),
+    (
+        "jit authentication is not enabled",
+        AuthFailure::Setup("Database Token Access is not enabled on the Supabase project"),
+    ),
+    (
+        "eauthquery",
+        AuthFailure::Setup("the connection string lacks the jit=true option (options=-c jit=true)"),
+    ),
+    (
+        "ssl connection is required",
+        AuthFailure::Setup("the Supabase pooler requires SSL: set sslmode=require or stricter"),
+    ),
+];
+
+/// A rejected token or password.
+const AUTH_REJECTED: &[&str] = &[
+    "password authentication failed",
+    "pam authentication failed",
+    "authentication credentials are invalid",
+];
+
+/// The class of the first login error in the chain (None: not an auth failure).
+pub fn classify_auth_error(e: &anyhow::Error) -> Option<AuthFailure> {
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+        .filter_map(|pe| pe.as_db_error())
+        .find_map(|db| classify_auth_failure(db.code().code(), db.message()))
+}
+
+fn classify_auth_failure(code: &str, message: &str) -> Option<AuthFailure> {
+    let msg = message.to_ascii_lowercase();
+    if let Some((_, class)) = AUTH_NO_REFRESH.iter().find(|(s, _)| msg.contains(s)) {
+        return Some(*class);
+    }
+    if msg.contains("circuit breaker") || msg.contains("max client connections") {
+        return None;
+    }
+    if AUTH_REJECTED.iter().any(|s| msg.contains(s)) {
+        return Some(AuthFailure::Refresh);
+    }
+    // Any other auth error: a refresh, at most one per node per backoff (NodePool).
+    is_other_auth_failure(code, &msg).then_some(AuthFailure::Refresh)
+}
+
+fn is_other_auth_failure(code: &str, msg: &str) -> bool {
+    if matches!(code, "28P01" | "28000") {
+        return true;
+    }
+    matches!(code, "XX000" | "08P01")
+        && !["tenant", "paused", "restoring", "unavailable"]
+            .iter()
+            .any(|s| msg.contains(s))
+        && [
+            "authentication",
+            "password",
+            "token",
+            "sasl",
+            "unauthorized",
+            "jwt",
+            "expired",
+            "invalid",
+            "access denied",
+        ]
+        .iter()
+        .any(|s| msg.contains(s))
+}
+
 /// Parse, resolve against the process environment, and connect. The connection task is
 /// spawned; its end is logged with `label`.
 pub async fn connect(conn_str: &str, application_name: &str) -> anyhow::Result<tokio_postgres::Client> {
-    let p = ConnParams::parse(conn_str)?.resolve(&process_env)?;
+    connect_with_password(conn_str, application_name, None).await
+}
+
+/// Like `connect`, but injects `password_override` (e.g. an ephemeral OAuth token)
+/// without mutating `conn_str` or persisting it anywhere.
+pub async fn connect_with_password(
+    conn_str: &str,
+    application_name: &str,
+    password_override: Option<&str>,
+) -> anyhow::Result<tokio_postgres::Client> {
+    let mut p = ConnParams::parse(conn_str)?.resolve(&process_env)?;
+    if let Some(pw) = password_override {
+        p.set("password", pw);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (cfg, tls) = p.build(application_name, home.as_deref())?;
     if let Some(w) = unverified_tls_warning(&p, tls.verify) {
         eprintln!("{w}");
     }
-    let (client, conn) = cfg.connect(tls).await?;
+    let (client, conn) = cfg.connect(tls).await.map_err(|e| {
+        if let Some(pw) = password_override.filter(|s| !s.is_empty()) {
+            let msg = e.to_string();
+            if msg.contains(pw) {
+                return anyhow::anyhow!("{}", msg.replace(pw, "[REDACTED]"));
+            }
+        }
+        anyhow::Error::new(e)
+    })?;
     let label = p.redacted();
     tokio::spawn(async move {
         if let Err(e) = conn.await {
@@ -1695,5 +1903,165 @@ mod tests {
             let p = ConnParams::parse(&format!("host={h} port=6432 dbname=d")).unwrap();
             assert_eq!(p.redacted(), format!("{h}:6432/d"));
         }
+    }
+
+    #[test]
+    fn password_url_validation_guards_against_ssrf() {
+        assert!(validate_password_url("http://instance-jobs:9188/supabase/db-token").is_ok());
+        assert!(validate_password_url("http://127.0.0.1:9188/supabase/db-token").is_ok());
+        assert!(validate_password_url("http://localhost:9188/supabase/db-token").is_ok());
+        assert!(validate_password_url("https://internal.example.com/token").is_ok());
+        assert!(validate_password_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_password_url("http://example.com/token").is_err());
+        assert!(validate_password_url("http://user:pass@127.0.0.1:9188/token").is_err());
+        assert!(validate_password_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn password_request_scopes_authorization_to_internal_hosts() {
+        for (url, trusted) in [
+            ("https://attacker.tld/token", false),
+            ("https://instance-jobs.attacker.tld/token", false),
+            ("http://instance-jobs:9188/supabase/db-token", true),
+            ("http://127.0.0.1:9188/token", true),
+            ("https://LOCALHOST./token", true),
+            ("http://[::1]/token", true),
+        ] {
+            let req = password_request(url, true, Some("secret")).unwrap().build().unwrap();
+            let header = req.headers().get("authorization").map(|v| v.to_str().unwrap());
+            assert_eq!(header, trusted.then_some("Bearer secret"), "{url}");
+        }
+    }
+
+    #[test]
+    fn supavisor_auth_errors() {
+        let refresh = Some(AuthFailure::Refresh);
+        for code in ["28P01", "28000"] {
+            assert_eq!(classify_auth_failure(code, "login failed"), refresh);
+            assert_eq!(
+                classify_auth_failure(code, "circuit breaker: authentication failed"),
+                None
+            );
+        }
+        for msg in [
+            "authentication failed",
+            "invalid",
+            "token rejected",
+            "UNAUTHORIZED",
+            "JWT",
+            "expired",
+            "access denied",
+        ] {
+            assert_eq!(classify_auth_failure("XX000", msg), refresh, "{msg}");
+        }
+        for msg in [
+            "circuit breaker: token expired",
+            "max client connections: authentication failed",
+            "tenant unavailable",
+        ] {
+            assert_eq!(classify_auth_failure("XX000", msg), None, "{msg}");
+        }
+        assert_eq!(classify_auth_failure("42601", "invalid syntax"), None);
+    }
+
+    /// The messages of https://supabase.com/docs/guides/platform/database-token-access,
+    /// under the SQLSTATEs that would otherwise mean "refresh".
+    #[test]
+    fn supavisor_token_errors_by_class() {
+        let throttled = [
+            "Too many authentication failures from 203.0.113.7, new connections are temporarily blocked",
+            "too many authentication failures",
+            "failed to reach JIT provider for user \"postgresai_user_1.ref\"",
+            "authentication failed (EJITREQUESTFAILED)",
+        ];
+        let setup = [
+            (
+                "JIT authentication is not enabled for user \"postgresai_user_1.ref\"",
+                "Database Token Access is not enabled",
+            ),
+            ("(EAUTHQUERY) unsupported or invalid secret format", "jit=true"),
+            (
+                "SSL connection is required for user \"postgresai_user_1.ref\"",
+                "sslmode=require",
+            ),
+        ];
+        let refresh = [
+            "password authentication failed for user \"postgresai_user_1.ref\"",
+            "PAM authentication failed for user \"postgresai_user_1.ref\"",
+            "Authentication credentials are invalid. Please reconnect with fresh credentials",
+        ];
+        for code in ["28P01", "28000", "XX000", "08P01"] {
+            for msg in throttled {
+                assert!(
+                    matches!(classify_auth_failure(code, msg), Some(AuthFailure::Throttled(_))),
+                    "{code} {msg}"
+                );
+            }
+            for (msg, cause) in setup {
+                match classify_auth_failure(code, msg) {
+                    Some(AuthFailure::Setup(why)) => assert!(why.contains(cause), "{code} {msg}: {why}"),
+                    other => panic!("{code} {msg}: {other:?}"),
+                }
+            }
+            for msg in refresh {
+                assert_eq!(
+                    classify_auth_failure(code, msg),
+                    Some(AuthFailure::Refresh),
+                    "{code} {msg}"
+                );
+            }
+        }
+        // the cause is named for the rate limit apart from the IP block
+        assert_eq!(
+            classify_auth_failure("XX000", "failed to reach JIT provider for user"),
+            Some(AuthFailure::Throttled(JIT_RATE_LIMIT))
+        );
+        assert_eq!(
+            classify_auth_failure("XX000", "new connections are temporarily blocked"),
+            Some(AuthFailure::Throttled(POOLER_BLOCKED))
+        );
+        // a block reported by the circuit breaker is still a block
+        assert!(matches!(
+            classify_auth_failure("XX000", "circuit breaker: new connections are temporarily blocked"),
+            Some(AuthFailure::Throttled(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_password_sends_bearer_and_refresh_param() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for expected_path in ["/supabase/db-token", "/supabase/db-token?refresh=1"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(&format!("GET {expected_path} HTTP/")), "req={req}");
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains("authorization: bearer test-secret-123"),
+                    "missing bearer: {req}"
+                );
+                let body = if expected_path.contains("refresh=1") {
+                    r#"{"token":"tok_rotated"}"#
+                } else {
+                    r#"{"token":"tok_initial"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let url = format!("http://{addr}/supabase/db-token");
+        let t1 = fetch_password(&url, false, Some("test-secret-123")).await.unwrap();
+        assert_eq!(t1, "tok_initial");
+        let t2 = fetch_password(&url, true, Some("test-secret-123")).await.unwrap();
+        assert_eq!(t2, "tok_rotated");
+        server.await.unwrap();
     }
 }

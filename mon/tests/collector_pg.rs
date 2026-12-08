@@ -346,6 +346,7 @@ async fn sessions_are_read_only_with_lock_timeout_and_pinned_search_path() {
         }
     };
     assert_eq!(show("default_transaction_read_only").await, "on");
+    assert_eq!(show("jit").await, "off");
     assert_eq!(show("lock_timeout").await, "100ms");
     assert_eq!(show("statement_timeout").await, "15s");
     assert_eq!(show("application_name").await, "pgai-mon");

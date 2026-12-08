@@ -29,6 +29,9 @@ COPY . /app/reporter
 # overrides it. Source: https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 # (refresh when AWS adds a region or rotates its roots).
 COPY certs/rds-global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem
+# Supabase Root 2021 CA for Database Token Access verify-full connections
+# (source: https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt).
+COPY certs/supabase-prod-ca-2021.crt /etc/ssl/certs/supabase-prod-ca-2021.crt
 
 # Make script executable
 RUN chmod +x /app/reporter/postgres_reports.py

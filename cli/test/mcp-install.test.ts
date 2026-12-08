@@ -87,7 +87,7 @@ test("invalid menu selection exits unsuccessfully without writing", async () => 
     await command.parseAsync(["install"], { from: "user" });
     expect(process.exitCode).toBe(1); expect(errors.join()).toContain("Invalid selection");
     expect(fs.readdirSync(home)).toEqual([]);
-  } finally { process.exitCode = old; }
+  } finally { process.exitCode = old ?? 0; } // Bun: assigning undefined does not clear it
 });
 
 for (const platform of ["linux", "darwin", "win32"] as const) {

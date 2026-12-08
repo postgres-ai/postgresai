@@ -179,11 +179,17 @@ const PGAI_MON_TOKEN_KEY = "PGAI_MON_TOKEN";
  * cannot push samples through the datasource.
  */
 const PGAI_MON_READ_TOKEN_KEY = "PGAI_MON_READ_TOKEN";
+/**
+ * Shared bearer secret for GET /supabase/db-token on instance-jobs. Compose passes
+ * it only to instance-jobs, pgai-mon and postgres-reports (never Grafana).
+ */
+const PGAI_SUPABASE_DB_TOKEN_SECRET_KEY = "PGAI_SUPABASE_DB_TOKEN_SECRET";
 
 const REQUIRED_ENV_KEYS: EnvKeyDefault[] = [
   { key: "REPLICATOR_PASSWORD", defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.13" },
   { key: PGAI_MON_TOKEN_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.18" },
   { key: PGAI_MON_READ_TOKEN_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.18" },
+  { key: PGAI_SUPABASE_DB_TOKEN_SECRET_KEY, defaultValue: () => crypto.randomBytes(32).toString("hex"), introducedIn: "0.19" },
 ];
 
 /**
@@ -240,7 +246,11 @@ function ensureRequiredEnvVars(projectDir: string): string[] {
     // assignment of a duplicated key, so filling only the first would leave the
     // effective value empty while we reported the key as fixed. The replacement
     // is a function so a `$&` in a future default cannot be re-substituted.
-    if (spec.key === PGAI_MON_TOKEN_KEY || spec.key === PGAI_MON_READ_TOKEN_KEY) {
+    if (
+      spec.key === PGAI_MON_TOKEN_KEY ||
+      spec.key === PGAI_MON_READ_TOKEN_KEY ||
+      spec.key === PGAI_SUPABASE_DB_TOKEN_SECRET_KEY
+    ) {
       const blank = new RegExp(
         `^([ \t]*(?:export[ \t]+)?${spec.key}=)[ \t]*(?:""|'')?[ \t]*\r?$`,
         "gm",
@@ -364,6 +374,8 @@ const LOCAL_INSTALL_MANAGED_ENV_KEYS = [
   "REPLICATOR_PASSWORD",
   PGAI_MON_TOKEN_KEY,
   PGAI_MON_READ_TOKEN_KEY,
+  "PGAI_SUPABASE_DB_TOKEN",
+  PGAI_SUPABASE_DB_TOKEN_SECRET_KEY,
   // Owned here so the managed block writes it once, rather than preserving a
   // stale copy alongside the new one. postgresai#366.
   "PGAI_INSTANCE_ID",
@@ -574,6 +586,10 @@ function buildLocalInstallEnv(
   envLines.push(`${PGAI_MON_TOKEN_KEY}=${monToken ? stripMatchingQuotes(monToken) : crypto.randomBytes(32).toString("hex")}`);
   const monReadToken = readRaw(PGAI_MON_READ_TOKEN_KEY);
   envLines.push(`${PGAI_MON_READ_TOKEN_KEY}=${monReadToken ? stripMatchingQuotes(monReadToken) : crypto.randomBytes(32).toString("hex")}`);
+  const dbToken = readRaw("PGAI_SUPABASE_DB_TOKEN");
+  if (dbToken !== null) envLines.push(`PGAI_SUPABASE_DB_TOKEN=${dbToken}`);
+  const dbTokenSecret = readRaw(PGAI_SUPABASE_DB_TOKEN_SECRET_KEY);
+  envLines.push(`${PGAI_SUPABASE_DB_TOKEN_SECRET_KEY}=${dbTokenSecret ?? crypto.randomBytes(32).toString("hex")}`);
   // The monitoring instance id. It reaches this process as --instance-id or
   // PGAI_INSTANCE_ID and was written nowhere on the box, so a service started
   // by compose could not see it: the systemd unit the AWS install writes is a
@@ -5561,6 +5577,7 @@ mon
   .option("--org <alias>", `organization alias (or ${ORG_ENV}); required to register with a global token`)
   .option("--org-id <id>", `organization id (or ${ORG_ID_ENV}); alternative to --org`)
   .option("--db-url <url>", "PostgreSQL connection URL to monitor (or PGAI_DB_URL)")
+  .option("--password-url <url>", "HTTP(S) URL returning ephemeral DB password (or PGAI_PASSWORD_URL)")
   .option("--tag <tag>", "Docker image tag to use (e.g., 0.14.0, 0.14.0-dev.33)")
   .option("--project <name>", "Docker Compose project name (default: postgres_ai)")
   .option(
@@ -5597,7 +5614,7 @@ mon
     false,
   )
   .option("-y, --yes", "accept all defaults and skip interactive prompts", false)
-  .action(async (opts: { demo: boolean; apiKey?: string; dbUrl?: string; tag?: string; project?: string; instanceId?: string; vcpus?: string; instanceJobs?: boolean; grafana?: boolean; prestart: boolean; continuePrestarted: boolean; yes: boolean; org?: string; orgId?: string }) => {
+  .action(async (opts: { demo: boolean; apiKey?: string; dbUrl?: string; passwordUrl?: string; tag?: string; project?: string; instanceId?: string; vcpus?: string; instanceJobs?: boolean; grafana?: boolean; prestart: boolean; continuePrestarted: boolean; yes: boolean; org?: string; orgId?: string }) => {
     // Get apiKey from global program options (--api-key is defined globally)
     // This is needed because Commander.js routes --api-key to the global option, not the subcommand's option
     const globalOpts = program.opts<CliOptions>();
@@ -5851,7 +5868,8 @@ mon
         // Same path as `mon targets add`, so ClickHouse host metrics are set up too;
         // the stack is started below, so nothing is applied here.
         const connStr = opts.dbUrl;
-        const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false });
+        const passwordUrl = (opts.passwordUrl ?? process.env.PGAI_PASSWORD_URL ?? "").trim() || undefined;
+        const saved = await addTarget(instancesPath, projectDir, connStr, undefined, process.env, { apply: false, passwordUrl });
         if (!saved) {
           console.error("✗ The monitoring target was not saved");
           process.exitCode = 1;
@@ -5859,24 +5877,28 @@ mon
         }
         console.log();
 
-        // Test connection
-        console.log("Testing connection to the added instance...");
-        {
-          let testClient: InstanceType<typeof Client> | null = null;
-          try {
-            const testUrl = testConnectionUrl(connStr, saved);
-            warnIfLaxSslmode(testUrl);
-            warnIfTransactionPoolerPort(testUrl);
-            testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
-            await testClient.connect();
-            const result = await testClient.query("select version();");
-            console.log("✓ Connection successful");
-            console.log(`${result.rows[0].version}\n`);
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            console.error(`✗ Connection failed: ${message}\n`);
-          } finally {
-            if (testClient) await testClient.end();
+        if (passwordUrl) {
+          console.log("Skipping pre-start connection test (ephemeral password will be fetched from password_url once instance-jobs starts)\n");
+        } else {
+          // Test connection
+          console.log("Testing connection to the added instance...");
+          {
+            let testClient: InstanceType<typeof Client> | null = null;
+            try {
+              const testUrl = testConnectionUrl(connStr, saved);
+              warnIfLaxSslmode(testUrl);
+              warnIfTransactionPoolerPort(testUrl);
+              testClient = new Client(buildClientConfig(testUrl, { connectionTimeoutMillis: 10000 }));
+              await testClient.connect();
+              const result = await testClient.query("select version();");
+              console.log("✓ Connection successful");
+              console.log(`${result.rows[0].version}\n`);
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              console.error(`✗ Connection failed: ${message}\n`);
+            } finally {
+              if (testClient) await testClient.end();
+            }
           }
         }
       } else if (opts.yes) {
@@ -6917,7 +6939,7 @@ mon
 const CONN_STR_FORMAT = "Invalid connection string format: use postgresql://user:password@host[:port]/database";
 
 /** `<host>-<db>` for a postgres:// URL with user:password@host[:port]/db, else why it is refused. */
-function defaultTargetName(connStr: string): { name: string } | { error: string } {
+function defaultTargetName(connStr: string, { allowPasswordless = false }: { allowPasswordless?: boolean } = {}): { name: string } | { error: string } {
   if (!/^postgres(ql)?:\/\//.test(connStr)) return { error: CONN_STR_FORMAT };
   // WHATWG drops a tab, a newline and a trailing CR; pgx refuses the URL.
   if (/[\x00-\x1f\x7f]/.test(connStr)) return { error: "Invalid connection string format: remove the control character (such as a CR from a CRLF file), or percent-encode it" };
@@ -6942,7 +6964,7 @@ function defaultTargetName(connStr: string): { name: string } | { error: string 
   // user:password encoded as one unit is all user name to WHATWG and pgx, and
   // decodes to user:password: it would be printed as the user.
   if (/%3a/i.test(url.username)) return { error: "Invalid connection string format: percent-encode the user name and the password one at a time, with a raw ':' between them" };
-  if (!url.password) return { error: "Invalid connection string format: put the password in the URL: postgresql://user:password@host[:port]/database" };
+  if (!allowPasswordless && !url.password) return { error: "Invalid connection string format: put the password in the URL: postgresql://user:password@host[:port]/database" };
   // An IPv6 host has no name form.
   if (url.hostname.includes(":")) return { error: "Invalid connection string format: an IPv6 address is not supported as the host; use a host name" };
   const db = url.pathname.slice(1);
@@ -7071,15 +7093,27 @@ const isPlainTargetName = (value: string): boolean => /^[A-Za-z0-9._=-]+$/.test(
  */
 export async function addTarget(
   file: string, projectDir: string, connStr: string | undefined, name: string | undefined,
-  env: NodeJS.ProcessEnv, { apply = true, verifyTls, cluster }: { apply?: boolean; verifyTls?: (url: string) => Promise<void>; cluster?: string } = {},
+  env: NodeJS.ProcessEnv, { apply = true, verifyTls, cluster, passwordUrl }: { apply?: boolean; verifyTls?: (url: string) => Promise<void>; cluster?: string; passwordUrl?: string } = {},
 ): Promise<string | false> {
   if (!connStr) {
     console.error("Connection string required: postgresql://user:pass@host:port/db");
     process.exitCode = 1;
     return false;
   }
+  const effectivePasswordUrl = (passwordUrl ?? env.PGAI_PASSWORD_URL ?? "").trim() || undefined;
+  let existingWithPasswordUrl = false;
+  try {
+    const existingList = loadInstances(file);
+    existingWithPasswordUrl = existingList.some(
+      (i) => i.conn_str === connStr && Boolean(i.password_url) && (!name || !name.trim() || i.name === name.trim()),
+    );
+  } catch {
+    // Parse errors are surfaced in the main try block below.
+  }
   const channelBinding = splitChannelBinding(connStr);
-  const defaultName = defaultTargetName(channelBinding.uri);
+  const defaultName = defaultTargetName(channelBinding.uri, {
+    allowPasswordless: Boolean(effectivePasswordUrl) || existingWithPasswordUrl,
+  });
   if ("error" in defaultName) {
     console.error(defaultName.error);
     process.exitCode = 1;
@@ -7121,10 +7155,17 @@ export async function addTarget(
       connStr = target.url;
       if (target.warning) console.error(`Warning: ${target.warning}`);
     }
-    const instance = existing?.conn_str === connStr ? existing : buildInstance(instanceName, connStr);
+    const instance = existing?.conn_str === connStr ? existing : buildInstance(instanceName, connStr, effectivePasswordUrl);
     if (cluster !== undefined) instance.custom_tags = { ...instance.custom_tags, cluster };
     if (existing && existing.conn_str === connStr) {
-      console.log(`Monitoring target '${instanceName}' already exists`);
+      if (effectivePasswordUrl && existing.password_url !== effectivePasswordUrl) {
+        existing.password_url = effectivePasswordUrl;
+        removeInstanceFromFile(file, instanceName);
+        addInstanceToFile(file, existing);
+        console.log(`Monitoring target '${instanceName}' updated`);
+      } else {
+        console.log(`Monitoring target '${instanceName}' already exists`);
+      }
     } else {
       addInstanceToFile(file, instance);
       console.log(`Monitoring target '${instanceName}' added`);
@@ -7219,6 +7260,7 @@ targets
   .description("add monitoring target database")
   .option("--cluster <name>", "cluster label for this target (default: default)")
   .option("--name <name>", "explicit target name (supports spaces and Unicode with PGAI_DB_URL)")
+  .option("--password-url <url>", "HTTP(S) URL returning ephemeral DB password (or PGAI_PASSWORD_URL)")
   .addHelpText("after", `
 ClickHouse host metrics (non-interactive):
   export CLICKHOUSE_ORG_ID='<org-id>' CLICKHOUSE_KEY_ID='<key-id>' CLICKHOUSE_KEY_SECRET='<secret>'
@@ -7247,12 +7289,15 @@ Environment:
                  sudo sh -c \\
                    'IFS= read -r PGAI_DB_URL < /path/to/db-url; export PGAI_DB_URL; exec postgres-ai mon targets add my-db'
 `)
-  .action(async (connStr: string | undefined, name: string | undefined, options: { name?: string; cluster?: string }) => {
+  .action(async (connStr: string | undefined, name: string | undefined, options: { name?: string; cluster?: string; passwordUrl?: string }) => {
     const { instancesFile: file, projectDir } = await resolveOrInitPaths();
     // Automation passes the URL here, not in argv, where `ps` and the sudo
     // log would show the password. A connection string in argv still wins.
     const envUrl = process.env.PGAI_DB_URL || undefined;
     delete process.env.PGAI_DB_URL; // not for docker and compose
+    const envPasswordUrl = process.env.PGAI_PASSWORD_URL?.trim() || undefined;
+    delete process.env.PGAI_PASSWORD_URL;
+    const passwordUrl = options.passwordUrl?.trim() || envPasswordUrl;
     if (options.name !== undefined) {
       if (name !== undefined || (connStr !== undefined && !looksLikeConnStr(connStr))) {
         console.error("--name cannot be combined with a positional target name");
@@ -7274,7 +7319,7 @@ Environment:
       // PGAI_DB_URL is the admin URL for prepare-db: show whose URL is saved,
       // once it is accepted (a refused one may hold the password in the user).
       let user = "";
-      if (!("error" in defaultTargetName(splitChannelBinding(envUrl).uri))) {
+      if (!("error" in defaultTargetName(splitChannelBinding(envUrl).uri, { allowPasswordless: Boolean(passwordUrl) }))) {
         try {
           user = decodeURIComponent(new URL(envUrl).username);
         } catch {
@@ -7283,7 +7328,7 @@ Environment:
       }
       console.error(`Using PGAI_DB_URL${user ? ` (user ${user})` : ""}`);
     }
-    await addTarget(file, projectDir, connStr, name, process.env, { cluster: options.cluster });
+    await addTarget(file, projectDir, connStr, name, process.env, { cluster: options.cluster, passwordUrl });
   });
 targets
   .command("remove <name>")

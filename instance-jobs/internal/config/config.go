@@ -45,6 +45,8 @@ const DefaultJoeURL = "http://127.0.0.1:2400"
 // an engine and a Joe runs a SECOND CONTAINER of this image, one channel each.
 type Config struct {
 	SupabaseHostMetrics   bool
+	SupabaseDBToken       bool
+	SupabaseDBTokenSecret string
 	SupabaseMetricsListen string
 	Path                  string
 	APIToken              string
@@ -213,6 +215,8 @@ func isLoopback(host string) bool {
 func Load() (Config, error) {
 	cfg := Config{
 		SupabaseHostMetrics:   strings.EqualFold(strings.TrimSpace(os.Getenv("PGAI_SUPABASE_HOST_METRICS")), "true"),
+		SupabaseDBToken:       strings.EqualFold(strings.TrimSpace(os.Getenv("PGAI_SUPABASE_DB_TOKEN")), "true"),
+		SupabaseDBTokenSecret: strings.TrimSpace(os.Getenv("PGAI_SUPABASE_DB_TOKEN_SECRET")),
 		SupabaseMetricsListen: envOr("PGAI_SUPABASE_METRICS_LISTEN", ":9188"),
 		Path:                  envOr("INSTANCE_JOBS_CONFIG_PATH", DefaultPath),
 		APIBaseURL:            envOr("PGAI_API_BASE_URL", DefaultAPIBaseURL),

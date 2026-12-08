@@ -78,6 +78,10 @@ pub struct Source {
     pub name: String,
     #[serde(default)]
     pub conn_str: String,
+    /// Optional HTTP(S) endpoint returning `{"token":"..."}` used as the Postgres password
+    /// on every new connection (e.g. `http://instance-jobs:9188/supabase/db-token`).
+    #[serde(default)]
+    pub password_url: Option<String>,
     /// Labels added to every series (pgwatch `custom_tags`). Non-string YAML values are
     /// written as text; null values are left out.
     #[serde(default, deserialize_with = "de_tags")]

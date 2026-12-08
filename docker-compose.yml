@@ -180,6 +180,9 @@ services:
       RDS_POLL_INTERVAL_SECONDS: ${RDS_POLL_INTERVAL_SECONDS:-60}
       PGAI_CLUSTER: ${PGAI_CLUSTER:-}
       PGAI_NODE_NAME: ${PGAI_NODE_NAME:-}
+      # Bearer secret for fetching ephemeral Supabase DB tokens from instance-jobs
+      # (never passed to Grafana).
+      PGAI_SUPABASE_DB_TOKEN_SECRET: ${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       HOME: /var/lib/pgai-mon
     volumes:
       - pgai_mon_data:/var/lib/pgai-mon
@@ -302,6 +305,9 @@ services:
       # production; the reporter sends it only when both are set).
       - CF_ACCESS_CLIENT_ID=${CF_ACCESS_CLIENT_ID:-}
       - CF_ACCESS_CLIENT_SECRET=${CF_ACCESS_CLIENT_SECRET:-}
+      # Bearer secret for fetching ephemeral Supabase DB tokens from instance-jobs
+      # (never passed to Grafana).
+      - PGAI_SUPABASE_DB_TOKEN_SECRET=${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       # Optional overrides:
       # The first report's window ends at its run time; later reports use the
       # hour-aligned window (USE_CURRENT_TIME=true: every report ends now).
@@ -396,6 +402,10 @@ services:
       - ./.pgwatch-config:/app/.pgwatch-config:ro
     environment:
       - PGAI_SUPABASE_HOST_METRICS=${PGAI_SUPABASE_HOST_METRICS:-false}
+      - PGAI_SUPABASE_DB_TOKEN=${PGAI_SUPABASE_DB_TOKEN:-false}
+      # Shared bearer secret required by GET /supabase/db-token (passed only to
+      # instance-jobs, pgai-mon and postgres-reports; never Grafana).
+      - PGAI_SUPABASE_DB_TOKEN_SECRET=${PGAI_SUPABASE_DB_TOKEN_SECRET:-}
       # Internal compose listener only; never publish this port.
       - PGAI_SUPABASE_METRICS_LISTEN=:9188
       - PGAI_MON_URL=http://pgai-mon:8765

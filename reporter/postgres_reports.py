@@ -1010,6 +1010,13 @@ class PostgresReportGenerator:
             postgres_version=self._get_postgres_version_info(cluster, node_name),
         )
 
+    def _node_source(self, cluster: str, node_name: str):
+        src = next((s for s in read_sources(self.sources_path)
+                    if s["cluster"] == cluster and s["node_name"] == node_name and s["conn_str"]), None)
+        if src is None:
+            return None, None
+        return src["conn_str"], src.get("password_url")
+
     def generate_a005_extensions_report(self, cluster: str = "local", node_name: str = "node-01") -> Dict[str, Any]:
         """
         Generate A005 Extensions report: catalog facts of every database of the node.
@@ -1021,13 +1028,13 @@ class PostgresReportGenerator:
         (postgresai#474). See reporter/a005.py.
         """
         logger.info(f"Generating A005 Extensions report for cluster='{cluster}', node_name='{node_name}'...")
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             result = a005_facts.unreachable_node(RuntimeError("no connection for this node in the sources file"))
         else:
             try:
-                result = a005_facts.node_facts(conn_str)
+                result = a005_facts.node_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 result = a005_facts.unreachable_node(err, conn_str)
                 logger.warning(f"A005: node {node_name} not read: {result['data']['logical_slots_error']}")
@@ -1056,13 +1063,13 @@ class PostgresReportGenerator:
                     if re.match(d001_facts.SETTING_PATTERN, name)}
         facts: Dict[str, Any] = {}
 
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             facts["node_error"] = "no connection for this node in the sources file"
         else:
             try:
-                facts.update(d001_facts.catalog_facts(conn_str))
+                facts.update(d001_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 facts["node_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str))
                 logger.warning(f"D001: node {node_name} not read: {facts['node_error']}")
@@ -1244,13 +1251,13 @@ class PostgresReportGenerator:
             data["lock_waits"] = g003_facts.lock_waits(longest, at, window=window or asked, query_text=texts.get)
             data["lock_waits"].update(self._g003_lock_waits_hourly(where, end))
 
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+        conn_str, password_url = self._node_source(cluster, node_name)
         if conn_str is None:
             data["roles_error"] = "no connection for this node in the sources file"
         else:
             try:
-                data.update(g003_facts.catalog_facts(conn_str))
+                data.update(g003_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
             except Exception as err:  # the node: recorded in the file, the run goes on
                 data["roles_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str))
                 logger.warning(f"G003: node {node_name} not read: {data['roles_error']}")
@@ -2584,12 +2591,12 @@ class PostgresReportGenerator:
         facts: Dict[str, Any] = {}
         conn_str = None
         try:
-            conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                             if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
+            conn_str, password_url = self._node_source(cluster, node_name)
             if conn_str is None:
                 facts["node_error"] = "no connection for this node in the sources file"
             else:
-                facts.update(d004_facts.catalog_facts(conn_str))
+                facts.update(d004_facts.catalog_facts(
+                    conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {})))
         except Exception as err:  # the node: recorded in the file, the run and the other reports go on
             facts["node_error"] = a005_facts.error_text(err, a005_facts._secrets(conn_str) if conn_str else None)
             logger.warning(f"D004: node {node_name} not read: {facts['node_error']}")
@@ -5157,9 +5164,9 @@ class PostgresReportGenerator:
     def _k004_settings(self, cluster: str, node_name: str) -> Dict[str, Any]:
         """The node's spill settings with their context and stored role/database values, read from the
         node (reporter/k004.node_facts); without the node, the values monitoring has (no context)."""
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
-        out = k004_facts.node_facts(conn_str)
+        conn_str, password_url = self._node_source(cluster, node_name)
+        out = k004_facts.node_facts(
+            conn_str, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
         if out.get("settings"):
             return out
         _esc = self._escape_promql_label
@@ -5432,9 +5439,9 @@ class PostgresReportGenerator:
             out["tables"] = tables
 
         # From the node: settings with context, slots, the top tables' indexes.
-        conn_str = next((src["conn_str"] for src in read_sources(self.sources_path)
-                         if src["cluster"] == cluster and src["node_name"] == node_name and src["conn_str"]), None)
-        from_node = k005_facts.node_facts(conn_str, tables)
+        conn_str, password_url = self._node_source(cluster, node_name)
+        from_node = k005_facts.node_facts(
+            conn_str, tables, **({"opener": a005_facts.make_opener(password_url)} if password_url else {}))
         indexes = from_node.pop("indexes", None) or {}
         for table in tables:
             found = indexes.get(f'{table["schema"]}.{table["table"]}')
