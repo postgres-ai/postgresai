@@ -215,6 +215,8 @@ mon:build:
 mon:test:
   extends: .mon-cargo
   stage: test
+  # Builds and tests pgai-mon itself; uses no build-stage artifact.
+  needs: []
   services:
     - name: postgres:17
       alias: pg
@@ -500,6 +502,9 @@ cli:node:smoke:
 cli:node:tests:
   stage: test
   image: node:20-bookworm
+  # Uses no build-stage artifact: start at once instead of waiting ~11 min for
+  # build:test:pgai-mon-image.
+  needs: []
   variables:
     GIT_STRATEGY: fetch
     NPM_CONFIG_AUDIT: "false"
