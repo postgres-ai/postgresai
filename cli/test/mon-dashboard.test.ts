@@ -58,7 +58,7 @@ describe("resolveDashboardTime", () => {
 describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
   test("returns cached panel digest + filled SQL without polling when cache hits", async () => {
     const calls: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
       const u = String(input);
       const rpc = u.split("/rpc/")[1]!;
       calls.push(rpc);
@@ -164,7 +164,7 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
 
   test("polls monitoring_dashboard_result on cache miss and ignores missing monitoring_dashboard_sql on older platform", async () => {
     let pollCount = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
       const rpc = String(input).split("/rpc/")[1]!;
       if (rpc === "monitoring_dashboard_get") {
         return new Response(
@@ -230,7 +230,7 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
 
   test("skips null metric points (never coerces to 0) and stops immediately on failed job", async () => {
     let enqueueCalls = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
       const rpc = String(input).split("/rpc/")[1]!;
       if (rpc === "monitoring_dashboard_get") {
         return new Response(
