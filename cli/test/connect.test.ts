@@ -2073,6 +2073,37 @@ describe("mon deploy for Supabase: connect the org through the browser (platform
     expect((await connect(SB, { waitMs: 0 }, gone.deps)).next).toBe("Add a payment method at https://console.postgres.ai/acme/billing, then re-run.");
   });
 
+  // --plan on Supabase: the platform quotes, places and provisions the plan asked; without it, the org's default (nothing sent).
+  test("--plan: quoted, placed and sent with the box as software_plan; starter is startup; none sent without it", async () => {
+    for (const [plan, sent] of [["growth", "growth"], ["Starter", "startup"], ["scale", "scale"], [undefined, undefined]] as const) {
+      const f = make();
+      f.deps.quote = async (_c, _cl, p) => { f.calls.push(`quote ${p ?? "-"}`); return { ...FREE_QUOTE, plan: p ?? "scale" }; };
+      f.deps.deployOptions = async (args) => {
+        f.calls.push(`options ${args.software_plan ?? "-"}`);
+        return { clouds: [], locations: {}, error: null,
+          choice: { cloud: "aws", cloud_label: "AWS", location: "us-east-1", location_label: null, reason: "database_region", reason_text: "the project's region" } };
+      };
+      f.deps.confirm = async () => true;
+      const r = await connect(SB, { waitMs: 0, yes: true, ...(plan ? { plan } : {}) }, f.deps);
+      expect(r.status).toBe("in_progress");
+      expect(f.calls.filter((c) => c.startsWith("options") || c.startsWith("quote"))).toEqual([`options ${sent ?? "-"}`, `quote ${sent ?? "-"}`]);
+      expect(f.calls.filter((c) => c.startsWith("connect"))).toEqual([
+        `connect ${JSON.stringify({ project_ref: REF, cloud: "aws", location: "us-east-1", ...(sent ? { software_plan: sent } : {}) })}`]);
+    }
+    await expect(connect(SB, { waitMs: 0, plan: "enterprise" }, make().deps)).rejects.toThrow("--plan must be starter, growth, or scale");
+  });
+
+  test("--plan on a platform from before it (no such function): refused with what to do, exit 3", async () => {
+    const old = make({ supabaseConnect: async () => { throw new HttpStatusError("cloud monitoring supabase connect: HTTP 404\nCould not find the function", 404); } });
+    expect(await connect(SB, { waitMs: 0, yes: true, plan: "growth" }, old.deps)).toEqual({
+      status: "action_required", provider: "supabase", name: SB_NAME,
+      next: "This PostgresAI platform does not take --plan for Supabase yet: re-run without it. Nothing was created.",
+    });
+    // The platform's own PT404 (the project is not in the org's connection) keeps its words.
+    const gone = make({ supabaseConnect: async () => { throw new HttpStatusError("cloud monitoring supabase connect: HTTP 404\nSupabase project x is not in this organization's Supabase connection.", 404, "PT404"); } });
+    await expect(connect(SB, { waitMs: 0, yes: true, plan: "growth" }, gone.deps)).rejects.toThrow("is not in this organization's Supabase connection");
+  });
+
   test("the box monitors the project's postgres database: another database is refused before anything is called", async () => {
     const f = make({ rows: [sbRow("active")] });
     expect(await connect(`postgresql://postgres:p@db.${REF}.supabase.co:5432/orders`, { waitMs: 0 }, f.deps)).toEqual({
@@ -2241,6 +2272,14 @@ describe("mon deploy --provider supabase without a URL: pick the project (postgr
       expect([result.status, result.name]).toEqual(["in_progress", A_NAME]);
       expect(f.calls).toEqual(["projects", "list", "quote", `connect ${JSON.stringify({ project_ref: A })}`]);
     }
+  });
+
+  test("--supabase-project with --plan: the plan is quoted and sent with the box", async () => {
+    const f = make();
+    f.deps.quote = async (_c, _cl, p) => { f.calls.push(`quote ${p ?? "-"}`); return { ...FREE_QUOTE, plan: p ?? "scale" }; };
+    const result = await connect("", { supabaseProject: A, waitMs: 0, yes: true, plan: "growth" }, f.deps);
+    expect(result.status).toBe("in_progress");
+    expect(f.calls).toEqual(["projects", "list", "quote growth", `connect ${JSON.stringify({ project_ref: A, software_plan: "growth" })}`]);
   });
 
   // S4a: no terminal and no --supabase-project: the list to choose from, nothing created.
