@@ -2,6 +2,7 @@ import { stringifyLossless } from "./lossless-json";
 import { resolveMonitoringInstanceId, enqueueQuery, awaitQueryResult, isTerminal, queryFailureMessage, queryTimeoutSeconds } from "./instance-query";
 import pkg from "../package.json";
 import * as config from "./config";
+import { listOrgs } from "./org-scope";
 import { resolveMcpOrgScope } from "./org-scope-mcp";
 import {
   fetchIssuesPage,
@@ -115,6 +116,13 @@ export async function handleToolCall(
   }
 
   try {
+    if (toolName === "orgs_list") {
+      // Org-agnostic discovery call (same as `pgai orgs --json`): deliberately takes
+      // no org_id so agents using a global token can discover valid org_id values first.
+      const orgs = await listOrgs({ apiKey, apiBaseUrl, debug });
+      return { content: [{ type: "text", text: JSON.stringify(orgs, null, 2) }] };
+    }
+
     if (toolName === "mon_sql") {
       // Agents may serialize an omitted optional argument as null.
       for (const key of ["project", "instance_id", "limit", "timeout_seconds"]) {
@@ -617,6 +625,23 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
       tools: [
+        {
+          name: "orgs_list",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
+          description: "List organizations the current PostgresAI API token can reach (same as `pgai orgs --json`). Returns a JSON array with org_id, alias, name, and is_active. Call this first with a global token to discover valid org_id values for organization-scoped tools.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              debug: { type: "boolean", description: "Enable verbose debug logs" },
+            },
+            additionalProperties: false,
+          },
+        },
         {
           name: "mon_sql",
           annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

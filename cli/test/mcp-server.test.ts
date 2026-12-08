@@ -3067,3 +3067,126 @@ describe("mon_sql", () => {
     expect(res.isError).toBe(true);expect(getResponseText(res)).toContain("slow-job");expect(getResponseText(res)).toContain("instance-jobs");expect(enqueued).toBe(1);
   });
 });
+
+describe("orgs_list MCP tool", () => {
+  beforeEach(() => {
+    delete process.env.PGAI_API_KEY;
+    delete process.env.PGAI_API_BASE_URL;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    process.env = { ...originalEnv };
+  });
+
+  test("returns organizations as JSON under a global token without org_id or org headers", async () => {
+    const globalToken = `${config.GLOBAL_TOKEN_PREFIX}${"a".repeat(43)}`;
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: globalToken,
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: 9999,
+      defaultProject: null,
+      projectName: null,
+    });
+    const mockOrgs = [
+      { org_id: 1, alias: "acme", name: "Acme", is_active: true },
+      { org_id: 5225, alias: "globex", name: "Globex", is_active: true },
+    ];
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedHeaders: Record<string, string> = {};
+    globalThis.fetch = mock((url: string, options?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedMethod = String(options?.method ?? "");
+      capturedHeaders = (options?.headers as Record<string, string>) ?? {};
+      return Promise.resolve(
+        new Response(JSON.stringify(mockOrgs), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list", {}));
+      expect(response.isError).toBeUndefined();
+      expect(capturedUrl).toBe("https://api.example.com/rpc/orgs_list");
+      expect(capturedMethod).toBe("POST");
+      expect(capturedHeaders["access-token"]).toBe(globalToken);
+      expect(capturedHeaders["x-pgai-org"]).toBeUndefined();
+      expect(capturedHeaders["x-pgai-org-id"]).toBeUndefined();
+      expect(JSON.parse(getResponseText(response))).toEqual(mockOrgs);
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns empty JSON array when credential reaches no organizations", async () => {
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "test-key",
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }))
+    ) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBeUndefined();
+      expect(JSON.parse(getResponseText(response))).toEqual([]);
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns clear error when unauthenticated", async () => {
+    delete process.env.PGAI_API_KEY;
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: null,
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("API key is required");
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+
+  test("returns isError on HTTP failure", async () => {
+    const readConfigSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "bad-key",
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(() =>
+      Promise.resolve(
+        new Response('{"message":"Unauthorized"}', {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+    ) as unknown as typeof fetch;
+
+    try {
+      const response = await handleToolCall(createRequest("orgs_list"));
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("401");
+    } finally {
+      readConfigSpy.mockRestore();
+    }
+  });
+});
