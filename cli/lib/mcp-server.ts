@@ -40,7 +40,6 @@ import { vcpusArg } from "./deploy-surface";
 import {
   collectMonitoringCliffsReport,
   detectMonitoringDialect,
-  resolveMonitoringInstanceId,
   runMonitoringQuery,
   simulateUpgrade,
   type CloudPlatform,
