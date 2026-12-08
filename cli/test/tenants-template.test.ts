@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as yaml from "js-yaml";
-import { composeFile, instancesYaml, pgaiMonConfig, pgwatchConfig, type HostSettings } from "../lib/tenants/template";
+import { composeFile, DB_TOKEN_URL, instancesYaml, pgaiMonConfig, pgwatchConfig, type HostSettings } from "../lib/tenants/template";
 
 const h: HostSettings = {
   registry: "postgresai",
@@ -113,5 +113,25 @@ describe("tenant network (REV ansible !81)", () => {
   test("the tenant's own network has IPv6 (Supabase direct hosts are IPv6-only)", () => {
     const d = yaml.load(composeFile(h, spec)) as any;
     expect(d.networks.default.enable_ipv6).toBe(true);
+  });
+});
+
+describe("Supabase Database Token Access (#1421)", () => {
+  test("Supabase Database Token Access (#1421): the relay is on and pgai-mon fetches its password from it", () => {
+    const off = yaml.load(composeFile(h, spec)) as any;
+    expect(off.services["instance-jobs"].environment.PGAI_SUPABASE_DB_TOKEN).toBeUndefined();
+    expect(off.services["pgai-mon"].environment.PGAI_SUPABASE_DB_TOKEN_SECRET).toBeUndefined();
+    const d = yaml.load(composeFile(h, { ...spec, dbTokenSecret: "relay-secret" })) as any;
+    expect(d.services["instance-jobs"].environment.PGAI_SUPABASE_DB_TOKEN).toBe("true");
+    expect(d.services["instance-jobs"].environment.PGAI_SUPABASE_DB_TOKEN_SECRET).toBe("relay-secret");
+    expect(d.services["pgai-mon"].environment.PGAI_SUPABASE_DB_TOKEN_SECRET).toBe("relay-secret");
+    // the reporter reads the database through the same relay (REV !668)
+    expect(d.services["postgres-reports"].environment.PGAI_SUPABASE_DB_TOKEN_SECRET).toBe("relay-secret");
+    expect(off.services["postgres-reports"].environment.PGAI_SUPABASE_DB_TOKEN_SECRET).toBeUndefined();
+    const src = yaml.load(instancesYaml(spec.tenantId, ["postgresql://r.ref@p:5432/postgres"], null, DB_TOKEN_URL)) as any[];
+    expect(src[0].password_url).toBe("http://instance-jobs:9188/supabase/db-token");
+    expect((yaml.load(instancesYaml(spec.tenantId, ["postgresql://a/b"])) as any[])[0].password_url).toBeUndefined();
+    expect(pgwatchConfig(h, spec.tenantId, "tok", "42", "a".repeat(64))).toBe(
+      `api_key=tok\ninstance_id=${spec.tenantId}\napi_base_url=${h.apiBaseUrl}\nproject_name=42\ninstance_secret=${"a".repeat(64)}\n`);
   });
 });

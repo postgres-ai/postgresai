@@ -17,7 +17,7 @@ import { type Action, type DesiredSet, type DesiredTenant, plan, rolloutBatches,
 import { HostChannel } from "./platform";
 import { reportDue } from "./reports";
 import { assumeRole, type AwsCreds, baseCreds, s3DeletePrefix, secretString, tenantS3Policy } from "./sts";
-import { composeFile, configDir, dataDir, type HostSettings, instancesYaml, pgaiMonConfig, pgaiMonReaderConfig, pgwatchConfig, projectName, UID_BASE } from "./template";
+import { composeFile, configDir, dataDir, DB_TOKEN_URL, type HostSettings, instancesYaml, pgaiMonConfig, pgaiMonReaderConfig, pgwatchConfig, projectName, UID_BASE } from "./template";
 
 export interface ManagerConfig {
   api_base_url: string;
@@ -625,18 +625,24 @@ export class TenantManager {
     // old containers running with the old file, and they must keep refreshing their sessions (REV !626)
     const credsPath = `${cdir}/creds.token`;
     const credsToken = fs.existsSync(credsPath) ? fs.readFileSync(credsPath, "utf8").trim() || token() : token();
-    const spec = { tenantId: t.tenant_id, uid, version, retentionDays: t.retention_days, takeover, rds: t.rds, cluster: secrets.cluster };
+    // Supabase Database Token Access (#1421): the tenant's relay secret survives restarts like the
+    // credentials token (pgai-mon and instance-jobs must agree on it).
+    const dbToken = secrets.supabase_db_token === true && !!secrets.instance_secret;
+    const relayPath = `${cdir}/dbtoken-relay.secret`;
+    const relaySecret = !dbToken ? null : fs.existsSync(relayPath) ? fs.readFileSync(relayPath, "utf8").trim() || token() : token();
+    const spec = { tenantId: t.tenant_id, uid, version, retentionDays: t.retention_days, takeover, rds: t.rds, cluster: secrets.cluster, dbTokenSecret: relaySecret };
     this.host.writeFile(`${cdir}/pgai-mon.yml`, pgaiMonConfig(h, spec), uid, 0o400);
     // used only while the tenant is frozen (its Console queries)
     this.host.writeFile(`${cdir}/reader.yml`, pgaiMonReaderConfig(h, spec), uid, 0o400);
-    this.host.writeFile(`${cdir}/instances.yml`, instancesYaml(t.tenant_id, secrets.db_urls, secrets.cluster), uid, 0o400);
+    this.host.writeFile(`${cdir}/instances.yml`, instancesYaml(t.tenant_id, secrets.db_urls, secrets.cluster, dbToken ? DB_TOKEN_URL : null), uid, 0o400);
+    if (relaySecret && (!fs.existsSync(relayPath) || fs.readFileSync(relayPath, "utf8").trim() !== relaySecret)) this.host.writeFile(relayPath, relaySecret, 0, 0o600);
     this.host.writeFile(`${cdir}/mon.token`, token(), uid, 0o400);
     if (!fs.existsSync(`${cdir}/mon-read.token`)) this.host.writeFile(`${cdir}/mon-read.token`, token(), uid, 0o400);
     if (!fs.existsSync(credsPath) || fs.readFileSync(credsPath, "utf8").trim() !== credsToken) this.host.writeFile(credsPath, credsToken, uid, 0o400);
     // in place when it exists: instance-jobs exits when its config file is replaced, and a failed
     // `up` (an image not published yet) would leave it down on the old containers (REV !626 r2)
     const pgwatchPath = `${cdir}/pgwatch-config`;
-    const pgwatch = pgwatchConfig(h, t.tenant_id, secrets.box_token, secrets.project);
+    const pgwatch = pgwatchConfig(h, t.tenant_id, secrets.box_token, secrets.project, dbToken ? secrets.instance_secret : null);
     if (!fs.existsSync(pgwatchPath)) this.host.writeFile(pgwatchPath, pgwatch, uid, 0o400);
     else if (fs.readFileSync(pgwatchPath, "utf8") !== pgwatch) this.host.rewriteInPlace(pgwatchPath, pgwatch);
     this.host.writeFile(this.composePath(uid), composeFile(h, spec), 0, 0o600);
@@ -668,7 +674,7 @@ export class TenantManager {
     const secrets = await this.channel.secrets(t.tenant_id);
     if (!secrets.box_token) return;
     // in place: the running instance-jobs re-reads it on its next poll, no restart
-    this.host.rewriteInPlace(`${configDir(this.cfg.host, uid)}/pgwatch-config`, pgwatchConfig(this.cfg.host, t.tenant_id, secrets.box_token, secrets.project));
+    this.host.rewriteInPlace(`${configDir(this.cfg.host, uid)}/pgwatch-config`, pgwatchConfig(this.cfg.host, t.tenant_id, secrets.box_token, secrets.project, secrets.supabase_db_token === true ? secrets.instance_secret : null));
     this.journal.entries.get(t.tenant_id)!.box_token_version = secrets.box_token_version;
     log(`box token of ${t.tenant_id} refreshed to v${secrets.box_token_version}`);
   }
