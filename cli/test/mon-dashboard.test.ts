@@ -41,17 +41,21 @@ describe("parseDashboardUrl", () => {
 });
 
 describe("resolveDashboardTime", () => {
-  test("resolves relative times pinned to minute, epoch ms, and ISO strings", () => {
+  test("resolves relative times pinned to minute, epoch ms/s, ISO Z, and zone-less UTC strings", () => {
     const anchor = Date.parse("2026-12-07T20:20:45.123Z");
     const anchorMin = Date.parse("2026-12-07T20:20:00.000Z");
     expect(resolveDashboardTime("now", "now", anchor)).toBe(anchorMin);
     expect(resolveDashboardTime("now-6h", "now-6h", anchor)).toBe(anchorMin - 6 * 3_600_000);
     expect(resolveDashboardTime("1733610000000", "now", anchor)).toBe(1733610000000);
+    expect(resolveDashboardTime("1733610000", "now", anchor)).toBe(1733610000000);
     expect(resolveDashboardTime("2026-12-07T14:20:00Z", "now", anchor)).toBe(Date.parse("2026-12-07T14:20:00Z"));
+    expect(resolveDashboardTime("2026-12-07 10:00", "now", anchor)).toBe(Date.UTC(2026, 11, 7, 10, 0, 0));
+    expect(resolveDashboardTime("2026-12-07T10:00:30", "now", anchor)).toBe(Date.UTC(2026, 11, 7, 10, 0, 30));
   });
 
-  test("throws on invalid timestamp strings", () => {
+  test("throws on invalid timestamp strings and invalid calendar dates", () => {
     expect(() => resolveDashboardTime("yesterday", "now", Date.now())).toThrow("Invalid timestamp");
+    expect(() => resolveDashboardTime("2026-02-30 10:00", "now", Date.now())).toThrow("Invalid timestamp");
   });
 });
 
@@ -233,10 +237,12 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     expect(res.panels[0]!.sql).toBeUndefined();
   });
 
-  test("skips null metric points (never coerces to 0) and stops immediately on failed job", async () => {
+  test("skips null metric points (never coerces to 0) and continues remaining pending keys after a failed job", async () => {
     let enqueueCalls = 0;
-    globalThis.fetch = (async (input: string | URL | Request) => {
+    const enqueueKeySets: string[][] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (rpc === "monitoring_dashboard_get") {
         return new Response(
           JSON.stringify({
@@ -249,6 +255,7 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
                 panels: [
                   { id: 14, type: "timeseries", title: "Sessions", targets: [{ refId: "A" }] },
                   { id: 18, type: "timeseries", title: "TPS", targets: [{ refId: "A" }] },
+                  { id: 20, type: "timeseries", title: "WAL", targets: [{ refId: "A" }] },
                 ],
               },
             },
@@ -258,16 +265,34 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
       }
       if (rpc === "monitoring_dashboard_enqueue") {
         enqueueCalls++;
+        enqueueKeySets.push(body.p_keys as string[]);
+        if (enqueueCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              job_id: "job-fail",
+              kind: "sql_batch",
+              keys: ["p18.A"],
+              cached: {
+                "p14.A": {
+                  outcome: "ok",
+                  columns: ["state", "__t", "__v"],
+                  rows: [["active", [1733610000000, 1733613600000, 1733617200000], [null, 5, 9]]],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
         return new Response(
           JSON.stringify({
-            job_id: "job-fail",
-            kind: "sql_batch",
-            keys: ["p18.A"],
+            job_id: null,
+            kind: null,
+            keys: [],
             cached: {
-              "p14.A": {
+              "p20.A": {
                 outcome: "ok",
-                columns: ["state", "__t", "__v"],
-                rows: [["active", [1733610000000, 1733613600000, 1733617200000], [null, 5, 9]]],
+                columns: ["__t", "__v"],
+                rows: [[[1733610000000, 1733613600000], [2, 7]]],
               },
             },
           }),
@@ -292,12 +317,535 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
       to: "1733620800000",
     });
 
-    expect(enqueueCalls).toBe(1);
+    expect(enqueueCalls).toBe(2);
+    expect(enqueueKeySets).toEqual([["p14.A", "p18.A", "p20.A"], ["p20.A"]]);
+    expect(res.incomplete).toBe(true);
     const p14 = res.panels.find((p) => p.id === 14)!;
     expect(p14.series[0]!.points).toBe(2);
     expect(p14.series[0]!.min).toBe(5);
     const p18 = res.panels.find((p) => p.id === 18)!;
-    expect(p18.errors?.[0]?.message).toContain("failed");
+    expect(p18.errors?.[0]?.message).toBe("Dashboard job failed");
+    expect(p18.errors?.[0]?.error_class).toBe("failed");
+    const p20 = res.panels.find((p) => p.id === 20)!;
+    expect(p20.series[0]!.peak).toBe(7);
+  });
+
+  test("fills missing includeAll variables with $__all and fails early on missing required variables", async () => {
+    const sentVars: Record<string, unknown>[] = [];
+    let enqueueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (rpc === "monitoring_dashboard_get") {
+        const uid = body.p_uid;
+        if (uid === "d1-all") {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              defaults: { cluster_name: "c1", node_name: "n1" },
+              dashboards: [{ uid: "d1-all", title: "D1" }],
+              dashboard: {
+                uid: "d1-all",
+                title: "D1",
+                variables: [
+                  { name: "cluster_name", type: "query", multi: false, includeAll: false },
+                  { name: "node_name", type: "query", multi: false, includeAll: false },
+                  { name: "db_name", type: "query", multi: true, includeAll: true },
+                  { name: "optional_box", type: "textbox", multi: false, includeAll: false },
+                ],
+                layout: {
+                  panels: [
+                    {
+                      id: 14,
+                      type: "timeseries",
+                      title: "Sessions",
+                      targets: [{ refId: "A", vars: ["cluster_name", "node_name", "db_name"] }],
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            available: true,
+            defaults: { cluster_name: "c1", node_name: "n1" },
+            dashboards: [{ uid: "d3-req", title: "D3" }],
+            dashboard: {
+              uid: "d3-req",
+              title: "D3",
+              variables: [
+                { name: "cluster_name", type: "query", multi: false, includeAll: false },
+                { name: "node_name", type: "query", multi: false, includeAll: false },
+                { name: "query_id", type: "textbox", multi: false, includeAll: false },
+              ],
+              layout: {
+                panels: [
+                  {
+                    id: 1,
+                    type: "timeseries",
+                    title: "Single Query",
+                    targets: [{ refId: "A", vars: ["cluster_name", "node_name", "query_id"] }],
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        enqueueCalls++;
+        sentVars.push(body.p_vars as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            job_id: null,
+            kind: null,
+            keys: [],
+            cached: {
+              "p14.A": { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [1]]] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    // 1. Missing includeAll variable db_name -> sent as "$__all"; unreferenced optional_box does not fail.
+    await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1-all",
+      panelId: 14,
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+    expect(sentVars[0]).toEqual({ cluster_name: "c1", node_name: "n1", db_name: "$__all" });
+
+    // 2. Missing required variable query_id -> throws before enqueueing.
+    const callsBefore = enqueueCalls;
+    await expect(
+      fetchMonitoringDashboard({
+        apiKey: "tok",
+        apiBaseUrl: "https://api.example.invalid",
+        instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+        uid: "d3-req",
+        panelId: 1,
+        from: "1733610000000",
+        to: "1733620800000",
+      }),
+    ).rejects.toThrow("--var query_id=");
+    expect(enqueueCalls).toBe(callsBefore);
+
+    // 3. Explicit cluster_name !== defaults.cluster_name does NOT apply defaults.node_name.
+    await expect(
+      fetchMonitoringDashboard({
+        apiKey: "tok",
+        apiBaseUrl: "https://api.example.invalid",
+        instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+        uid: "d1-all",
+        panelId: 14,
+        vars: { cluster_name: "other-cluster" },
+        from: "1733610000000",
+        to: "1733620800000",
+      }),
+    ).rejects.toThrow("--var node_name=");
+    expect(enqueueCalls).toBe(callsBefore);
+  });
+
+  test("polls running -> done, re-enqueues only deferred keys, and retries HTTP 409 conflicts", async () => {
+    let enqueueCalls = 0;
+    let pollCalls = 0;
+    const enqueueBatches: string[][] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "d1", title: "D1" }],
+            dashboard: {
+              uid: "d1",
+              title: "D1",
+              layout: {
+                panels: [
+                  { id: 14, type: "timeseries", title: "Sessions", targets: [{ refId: "A" }] },
+                  { id: 18, type: "timeseries", title: "TPS", targets: [{ refId: "A" }] },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        enqueueCalls++;
+        if (enqueueCalls === 1) {
+          return new Response(JSON.stringify({ message: "Conflict", details: "still waiting for this instance" }), { status: 409 });
+        }
+        enqueueBatches.push(body.p_keys as string[]);
+        if (enqueueCalls === 2) {
+          return new Response(
+            JSON.stringify({ job_id: "job-1", kind: "sql_batch", keys: ["p14.A", "p18.A"], cached: {} }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ job_id: "job-2", kind: "sql_batch", keys: ["p18.A"], cached: {} }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_result") {
+        pollCalls++;
+        if (body.p_job_id === "job-1" && pollCalls === 1) {
+          return new Response(
+            JSON.stringify({ job_id: "job-1", status: "running", keys: ["p14.A", "p18.A"], results: {} }),
+            { status: 200 },
+          );
+        }
+        if (body.p_job_id === "job-1") {
+          return new Response(
+            JSON.stringify({
+              job_id: "job-1",
+              status: "done",
+              keys: ["p14.A", "p18.A"],
+              results: {
+                "p14.A": { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [11]]] },
+                "p18.A": { outcome: "deferred" },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job-2",
+            status: "done",
+            keys: ["p18.A"],
+            results: {
+              "p18.A": { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [22]]] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const res = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1",
+      from: "1733610000000",
+      to: "1733620800000",
+      timeoutMs: 10_000,
+    });
+
+    expect(enqueueCalls).toBe(3); // 1x 409 conflict + 2x accepted
+    expect(enqueueBatches).toEqual([["p14.A", "p18.A"], ["p18.A"]]);
+    expect(pollCalls).toBe(3); // running -> done (job-1), done (job-2)
+    expect(res.incomplete).toBe(false);
+    expect(res.panels.find((p) => p.id === 14)!.series[0]!.peak).toBe(11);
+    expect(res.panels.find((p) => p.id === 18)!.series[0]!.peak).toBe(22);
+  });
+
+  test("records expired job as error_class 'expired' and unanswered deferred keys as 'incomplete' (never 'No data')", async () => {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "d1", title: "D1" }],
+            dashboard: {
+              uid: "d1",
+              title: "D1",
+              layout: {
+                panels: [
+                  { id: 1, type: "timeseries", title: "Expired Panel", targets: [{ refId: "A" }] },
+                  { id: 2, type: "timeseries", title: "Deferred Panel", targets: [{ refId: "A" }] },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        const keys = body.p_keys as string[];
+        if (keys.includes("p1.A")) {
+          return new Response(
+            JSON.stringify({ job_id: "job-exp", kind: "sql_batch", keys: ["p1.A"], cached: {} }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ job_id: "job-def", kind: "sql_batch", keys: ["p2.A"], cached: {} }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_result") {
+        if (body.p_job_id === "job-exp") {
+          return new Response(
+            JSON.stringify({ job_id: "job-exp", status: "expired", keys: ["p1.A"], results: {} }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job-def",
+            status: "done",
+            keys: ["p2.A"],
+            results: { "p2.A": { outcome: "deferred" } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const res = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1",
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+
+    expect(res.incomplete).toBe(true);
+    const p1 = res.panels.find((p) => p.id === 1)!;
+    expect(p1.errors).toEqual([{ key: "p1.A", error_class: "expired", message: "Dashboard job expired" }]);
+    const p2 = res.panels.find((p) => p.id === 2)!;
+    expect(p2.errors).toEqual([
+      { key: "p2.A", error_class: "incomplete", message: "Query not answered (deferred or timed out)" },
+    ]);
+
+    const md = formatDashboardMarkdown(res);
+    expect(md).toContain("Status: partial");
+    expect(md).toContain("Query not answered (deferred or timed out)");
+    expect(md).not.toContain("_No data in this window._");
+  });
+
+  test("throws Timed out with job id when job never reaches terminal status within timeoutMs", async () => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "d1", title: "D1" }],
+            dashboard: {
+              uid: "d1",
+              title: "D1",
+              layout: { panels: [{ id: 1, type: "timeseries", title: "Slow", targets: [{ refId: "A" }] }] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        return new Response(
+          JSON.stringify({ job_id: "job-stuck-99", kind: "sql_batch", keys: ["p1.A"], cached: {} }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_result") {
+        return new Response(
+          JSON.stringify({ job_id: "job-stuck-99", status: "running", keys: ["p1.A"], results: {} }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    }) as typeof fetch;
+
+    await expect(
+      fetchMonitoringDashboard({
+        apiKey: "tok",
+        apiBaseUrl: "https://api.example.invalid",
+        instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+        uid: "d1",
+        from: "1733610000000",
+        to: "1733620800000",
+        timeoutMs: 50,
+      }),
+    ).rejects.toThrow("Timed out waiting for dashboard job job-stuck-99.");
+  });
+
+  test("splits 17+ keys into 2 enqueue batches and 2 SQL calls with disjoint p_keys", async () => {
+    const enqueueBatches: string[][] = [];
+    const sqlBatches: string[][] = [];
+    const targetsA = Array.from({ length: 10 }, (_, i) => ({ refId: `A${i}` }));
+    const targetsB = Array.from({ length: 7 }, (_, i) => ({ refId: `B${i}` }));
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "d1", title: "D1" }],
+            dashboard: {
+              uid: "d1",
+              title: "D1",
+              layout: {
+                panels: [
+                  { id: 1, type: "timeseries", title: "P1", targets: targetsA },
+                  { id: 2, type: "timeseries", title: "P2", targets: targetsB },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        const keys = body.p_keys as string[];
+        enqueueBatches.push(keys);
+        const cached: Record<string, unknown> = {};
+        for (const k of keys) {
+          cached[k] = { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [1]]] };
+        }
+        return new Response(JSON.stringify({ job_id: null, kind: null, keys: [], cached }), { status: 200 });
+      }
+      if (rpc === "monitoring_dashboard_sql") {
+        const keys = body.p_keys as string[];
+        sqlBatches.push(keys);
+        const sql: Record<string, string> = {};
+        for (const k of keys) sql[k] = `SELECT '${k}'`;
+        return new Response(JSON.stringify({ uid: "d1", version: "4.0.0", sql }), { status: 200 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const res = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1",
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+
+    expect(enqueueBatches.map((b) => b.length)).toEqual([16, 1]);
+    expect(sqlBatches.map((b) => b.length)).toEqual([16, 1]);
+    expect(new Set([...enqueueBatches[0]!, ...enqueueBatches[1]!]).size).toBe(17);
+    expect(new Set([...sqlBatches[0]!, ...sqlBatches[1]!]).size).toBe(17);
+    expect(res.cache_hits).toBe(17);
+    expect(res.incomplete).toBe(false);
+  });
+
+  test("computes exact p50, preserves off-bucket peak in <=13 samples, sorts by peak desc, caps top 8 unless raw, and escapes Markdown", async () => {
+    const startMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const endMs = Date.UTC(2026, 11, 4, 0, 0, 0); // > 24h window -> dates in timeline
+    const ts50 = Array.from({ length: 50 }, (_, i) => startMs + i * 3_600_000);
+    // Peak at index 7 (between bucket indices 4 and 9 for 50 points / 12 buckets).
+    const vals50 = ts50.map((_, i) => (i === 7 ? 999 : i + 1));
+    const expectedP50 = [...vals50].sort((a, b) => a - b)[Math.floor(vals50.length / 2)]!;
+    const peakTsIso = new Date(ts50[7]!).toISOString();
+
+    const tenRows = [
+      ["s_low", ts50, ts50.map(() => 1)],
+      ["s_peak|pipe\nnewline`tick", ts50, vals50],
+      ...Array.from({ length: 8 }, (_, idx) => [`s_${idx + 2}`, ts50, ts50.map(() => (idx + 2) * 10)]),
+    ];
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const rpc = String(input).split("/rpc/")[1]!;
+      if (rpc === "monitoring_dashboard_get") {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            dashboards: [{ uid: "d1", title: "D1" }],
+            dashboard: {
+              uid: "d1",
+              title: "D1",
+              layout: { panels: [{ id: 1, type: "timeseries", title: "Many Series", targets: [{ refId: "A" }] }] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_enqueue") {
+        return new Response(
+          JSON.stringify({
+            job_id: null,
+            kind: null,
+            keys: [],
+            cached: {
+              "p1.A": { outcome: "ok", columns: ["__series", "__t", "__v"], rows: tenRows },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (rpc === "monitoring_dashboard_sql") {
+        return new Response(
+          JSON.stringify({
+            uid: "d1",
+            version: "4.0.0",
+            sql: { "p1.A": "SELECT '```sql' AS tricky" },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    globalThis.fetch = mockFetch;
+
+    const digest = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1",
+      panelId: 1,
+      from: String(startMs),
+      to: String(endMs),
+    });
+
+    const series = digest.panels[0]!.series;
+    expect(series.length).toBe(8);
+    expect(digest.panels[0]!.total_series).toBe(10);
+    expect(series[0]!.name).toBe("s_peak|pipe\nnewline`tick");
+    expect(series[0]!.p50).toBe(expectedP50);
+    expect(series[0]!.peak).toBe(999);
+    expect(series[0]!.peak_ts).toBe(peakTsIso);
+    expect(series[0]!.samples.length).toBeLessThanOrEqual(13);
+    expect(series[0]!.samples.some((pt) => pt.ts === peakTsIso && pt.value === 999)).toBe(true);
+    // Verify descending peak sort order across all 8 shown series.
+    for (let i = 1; i < series.length; i++) {
+      expect(series[i - 1]!.peak!).toBeGreaterThanOrEqual(series[i]!.peak!);
+    }
+
+    const md = formatDashboardMarkdown(digest);
+    expect(md).toContain("Showing 8 of 10 series");
+    expect(md).toContain("s_peak\\|pipe newline\\`tick");
+    expect(md).toContain("2026-12-01 "); // >24h window shows YYYY-MM-DD HH:MM:SS
+    expect(md).toContain("````sql"); // SQL containing ``` gets a 4-backtick fence
+
+    // With raw: true -> uncapped (all 10 series) and raw_points preserved.
+    const rawRes = await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1",
+      panelId: 1,
+      from: String(startMs),
+      to: String(endMs),
+      raw: true,
+    });
+    expect(rawRes.panels[0]!.series.length).toBe(10);
+    expect(rawRes.panels[0]!.series[0]!.raw_points?.length).toBe(50);
   });
 
   test("unwraps __series names (ignoring __sid) and aligns multi-series peak timestamps cleanly", async () => {
