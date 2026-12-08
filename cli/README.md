@@ -663,7 +663,7 @@ npx pgai mon dashboard "https://console.postgres.ai/<org>/monitoring/instances/<
 npx pgai mon dashboard --org acme --project my-db --uid node-overview --panel 14 --var db_name=app --json
 ```
 
-Flags (`--instance`, `--project`, `--uid`, `--panel`, `--from`, `--to`, `--var`, `--no-sql`, `--raw`, `--timeout`, `--json`) override URL values (defaults: 6 h window, first dashboard, up to 12 panels, top 8 series). Without `--org`/`--org-id`/`PGAI_ORG`/`PGAI_ORG_ID`, the org alias comes from the URL. Exits 1 if any panel query fails or is unanswered.
+Flags (`--instance`, `--uid`, `--panel`, `--from`, `--to`, `--var`, `--no-sql`, `--raw`, `--timeout`, `--json`) override URL values (defaults: 6 h window, first dashboard, up to 12 panels, top 8 series). Without `--org`/`--org-id`/`PGAI_ORG`/`PGAI_ORG_ID`, the org alias comes from the URL. Exits 1 if any panel query fails or is unanswered.
 
 ### MCP server (`mcp` group)
 

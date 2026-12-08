@@ -193,8 +193,10 @@ export async function handleToolCall(
       if (args.url !== undefined && !parsedUrl) {
         throw new Error("url must be a valid PostgresAI Console monitoring dashboard URL.");
       }
-      // If a Console URL carries an org alias and org_id was not passed, let orgScope use that alias.
-      const scope = args.org_id === undefined && parsedUrl?.org
+      // Use the URL org alias only when neither org_id nor PGAI_ORG / PGAI_ORG_ID is set,
+      // matching CLI org-selection precedence.
+      const hasEnvOrg = Boolean(process.env.PGAI_ORG?.trim() || process.env.PGAI_ORG_ID?.trim());
+      const scope = args.org_id === undefined && !hasEnvOrg && parsedUrl?.org
         ? { orgScope: { alias: parsedUrl.org, source: "--org" as const }, orgId: undefined }
         : resolveMcpOrgScope(args, apiKey, cfg);
       if ("error" in scope && scope.error) return scope.error;

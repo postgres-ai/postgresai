@@ -330,8 +330,8 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     expect(p20.series[0]!.peak).toBe(7);
   });
 
-  test("fills missing includeAll variables with $__all and fails early on missing required variables", async () => {
-    const sentVars: Record<string, unknown>[] = [];
+  test("resolves All query variables via v.<name> option lists (and keeps [$__all] only with allValue)", async () => {
+    const sentEnqueues: { keys: string[]; vars: Record<string, unknown> }[] = [];
     let enqueueCalls = 0;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -350,8 +350,8 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
                 title: "D1",
                 variables: [
                   { name: "cluster_name", type: "query", multi: false, includeAll: false },
-                  { name: "node_name", type: "query", multi: false, includeAll: false },
-                  { name: "db_name", type: "query", multi: true, includeAll: true },
+                  { name: "node_name", type: "query", multi: false, includeAll: false, depends: ["cluster_name"] },
+                  { name: "db_name", type: "query", multi: true, includeAll: true, depends: ["cluster_name", "node_name"] },
                   { name: "optional_box", type: "textbox", multi: false, includeAll: false },
                 ],
                 layout: {
@@ -360,6 +360,35 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
                       id: 14,
                       type: "timeseries",
                       title: "Sessions",
+                      targets: [{ refId: "A", vars: ["cluster_name", "node_name", "db_name"] }],
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (uid === "d13-allval") {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              defaults: { cluster_name: "c1", node_name: "n1" },
+              dashboards: [{ uid: "d13-allval", title: "D13" }],
+              dashboard: {
+                uid: "d13-allval",
+                title: "D13",
+                variables: [
+                  { name: "cluster_name", type: "query", multi: false, includeAll: false },
+                  { name: "node_name", type: "query", multi: false, includeAll: false },
+                  { name: "db_name", type: "query", multi: true, includeAll: true, allValue: ".*" },
+                ],
+                layout: {
+                  panels: [
+                    {
+                      id: 2,
+                      type: "timeseries",
+                      title: "DB Activity",
                       targets: [{ refId: "A", vars: ["cluster_name", "node_name", "db_name"] }],
                     },
                   ],
@@ -399,23 +428,31 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
       }
       if (rpc === "monitoring_dashboard_enqueue") {
         enqueueCalls++;
-        sentVars.push(body.p_vars as Record<string, unknown>);
+        const keys = (body.p_keys as string[]) ?? [];
+        const vars = (body.p_vars as Record<string, unknown>) ?? {};
+        sentEnqueues.push({ keys, vars });
+        const cached: Record<string, unknown> = {};
+        for (const k of keys) {
+          if (k === "v.db_name") {
+            cached[k] = { outcome: "ok", columns: ["value"], rows: [["app_prod"], ["analytics"]] };
+          } else if (k === "v.node_name") {
+            cached[k] = vars.cluster_name === "other-cluster"
+              ? { outcome: "ok", columns: ["value"], rows: [] }
+              : { outcome: "ok", columns: ["value"], rows: [["n1"]] };
+          } else {
+            cached[k] = { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [1]]] };
+          }
+        }
         return new Response(
-          JSON.stringify({
-            job_id: null,
-            kind: null,
-            keys: [],
-            cached: {
-              "p14.A": { outcome: "ok", columns: ["__t", "__v"], rows: [[[1733610000000], [1]]] },
-            },
-          }),
+          JSON.stringify({ job_id: null, kind: null, keys: [], cached }),
           { status: 200 },
         );
       }
       return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
     }) as typeof fetch;
 
-    // 1. Missing includeAll variable db_name -> sent as "$__all"; unreferenced optional_box does not fail.
+    // 1. Missing includeAll query variable without allValue (D1 db_name) -> queries v.db_name
+    //    and sends explicit option list ["app_prod","analytics"] (never literal "$__all").
     await fetchMonitoringDashboard({
       apiKey: "tok",
       apiBaseUrl: "https://api.example.invalid",
@@ -425,9 +462,45 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
       from: "1733610000000",
       to: "1733620800000",
     });
-    expect(sentVars[0]).toEqual({ cluster_name: "c1", node_name: "n1", db_name: "$__all" });
+    expect(sentEnqueues[0]).toEqual({ keys: ["v.db_name"], vars: { cluster_name: "c1", node_name: "n1" } });
+    expect(sentEnqueues[1]).toEqual({
+      keys: ["p14.A"],
+      vars: { cluster_name: "c1", node_name: "n1", db_name: ["app_prod", "analytics"] },
+    });
 
-    // 2. Missing required variable query_id -> throws before enqueueing.
+    // 2. Explicit "$__all" from Console URL on variable without allValue -> also expands via v.db_name.
+    sentEnqueues.length = 0;
+    await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d1-all",
+      panelId: 14,
+      vars: { db_name: ["$__all"] },
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+    expect(sentEnqueues[0]?.keys).toEqual(["v.db_name"]);
+    expect(sentEnqueues[1]?.vars.db_name).toEqual(["app_prod", "analytics"]);
+
+    // 3. includeAll variable WITH allValue (D13 db_name: ".*") -> sends ["$__all"] directly (no v.db_name RPC).
+    sentEnqueues.length = 0;
+    await fetchMonitoringDashboard({
+      apiKey: "tok",
+      apiBaseUrl: "https://api.example.invalid",
+      instanceId: "01a251ed-1423-7946-a3f0-4eb0e76b44d1",
+      uid: "d13-allval",
+      panelId: 2,
+      from: "1733610000000",
+      to: "1733620800000",
+    });
+    expect(sentEnqueues.length).toBe(1);
+    expect(sentEnqueues[0]).toEqual({
+      keys: ["p2.A"],
+      vars: { cluster_name: "c1", node_name: "n1", db_name: ["$__all"] },
+    });
+
+    // 4. Missing required textbox variable query_id -> throws before any enqueue.
     const callsBefore = enqueueCalls;
     await expect(
       fetchMonitoringDashboard({
@@ -442,7 +515,8 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
     ).rejects.toThrow("--var query_id=");
     expect(enqueueCalls).toBe(callsBefore);
 
-    // 3. Explicit cluster_name !== defaults.cluster_name does NOT apply defaults.node_name.
+    // 5. Explicit cluster_name !== defaults.cluster_name does NOT apply defaults.node_name;
+    //    when v.node_name returns empty options, fails cleanly naming --var node_name=.
     await expect(
       fetchMonitoringDashboard({
         apiKey: "tok",
@@ -455,7 +529,6 @@ describe("fetchMonitoringDashboard & formatDashboardMarkdown", () => {
         to: "1733620800000",
       }),
     ).rejects.toThrow("--var node_name=");
-    expect(enqueueCalls).toBe(callsBefore);
   });
 
   test("polls running -> done, re-enqueues only deferred keys, and retries HTTP 409 conflicts", async () => {

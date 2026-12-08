@@ -174,7 +174,8 @@ interface DashboardVariable {
   type?: string;
   multi?: boolean;
   includeAll?: boolean;
-  allValue?: string;
+  allValue?: string | null;
+  depends?: string[];
   default?: string | string[] | null;
   options?: { value: string; text?: string }[];
 }
@@ -481,6 +482,28 @@ export interface FetchDashboardParams {
   timeoutMs?: number;
 }
 
+const ALL_SENTINEL = "$__all";
+
+function isAllValue(val: string | string[] | undefined): boolean {
+  if (val === undefined) return false;
+  return Array.isArray(val) ? val.includes(ALL_SENTINEL) : val === ALL_SENTINEL;
+}
+
+function extractVariableOptions(r: KeyResult): string[] {
+  const cols = r.columns ?? [];
+  const rows = r.rows ?? [];
+  const valueIdx = cols.indexOf("value");
+  const idx = valueIdx >= 0 ? valueIdx : 0;
+  const out: string[] = [];
+  for (const row of rows) {
+    const raw = row[idx];
+    if (raw === null || raw === undefined) continue;
+    const s = String(raw);
+    if (s !== "" && !out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
 export async function fetchMonitoringDashboard(params: FetchDashboardParams): Promise<DashboardFetchResult> {
   const rpcOpts = { apiBaseUrl: params.apiBaseUrl, orgScope: params.orgScope };
 
@@ -522,59 +545,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
   const fromIso = new Date(fromMs).toISOString();
   const toIso = new Date(toMsVal).toISOString();
 
-  // 3. Merge explicit URL/flag vars with defaults and dashboard variable definitions.
-  const effectiveVars: Record<string, string | string[]> = {};
-  for (const [k, v] of Object.entries(params.vars ?? {})) {
-    if (!isValidDashboardVarName(k)) continue;
-    if (Array.isArray(v)) {
-      const nonEmpty = v.filter((x) => x !== "");
-      if (nonEmpty.length) effectiveVars[k] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
-    } else if (v !== "") {
-      effectiveVars[k] = v;
-    }
-  }
-  const varDefs = dash.variables ?? [];
-  const clusterVar = varDefs.find((v) => v.name === "cluster_name");
-  const nodeVar = varDefs.find((v) => v.name === "node_name");
-  if (effectiveVars.cluster_name === undefined && firstGet.defaults?.cluster_name && !clusterVar?.multi) {
-    effectiveVars.cluster_name = firstGet.defaults.cluster_name;
-  }
-  const clusterMatchesDefault =
-    !firstGet.defaults?.cluster_name || effectiveVars.cluster_name === firstGet.defaults.cluster_name;
-  if (effectiveVars.node_name === undefined && firstGet.defaults?.node_name && !nodeVar?.multi && clusterMatchesDefault) {
-    effectiveVars.node_name = firstGet.defaults.node_name;
-  }
-
-  const missingVars: string[] = [];
-  for (const v of varDefs) {
-    if (!v.name || effectiveVars[v.name] !== undefined) continue;
-    if (v.type === "constant") continue;
-    if (v.type === "custom") {
-      const fallback = Array.isArray(v.default) ? v.default[0] : (v.default ?? v.options?.[0]?.value);
-      if (fallback !== undefined && fallback !== null && String(fallback) !== "") {
-        effectiveVars[v.name] = String(fallback);
-        continue;
-      }
-    } else if (v.default !== undefined && v.default !== null) {
-      if (Array.isArray(v.default)) {
-        const nonEmpty = v.default.map(String).filter((s) => s !== "");
-        if (nonEmpty.length) {
-          effectiveVars[v.name] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
-          continue;
-        }
-      } else if (String(v.default) !== "") {
-        effectiveVars[v.name] = String(v.default);
-        continue;
-      }
-    }
-    if (v.includeAll) {
-      effectiveVars[v.name] = "$__all";
-      continue;
-    }
-    missingVars.push(v.name);
-  }
-
-  // 4. Pick panels & keys.
+  // 3. Pick panels first so we know which variables are actually required.
   const allPanels = flattenPanels(dash.layout?.panels);
   const queryablePanels = allPanels.filter((p) => panelKeys(p).length > 0);
   const siblings = allPanels.map((p) => ({ id: p.id, title: p.title || `Panel ${p.id}` }));
@@ -592,33 +563,126 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
     totalPanels = queryablePanels.length;
   }
 
-  // Fail early when any variable needed by the selected panels has no value.
-  if (missingVars.length > 0) {
-    const selectedTargets = selectedPanels.flatMap((p) => (p.targets ?? []).filter((t) => !t.hide));
-    const hasExplicitTargetVars = selectedTargets.length > 0 && selectedTargets.every((t) => Array.isArray(t.vars));
-    const neededVars = hasExplicitTargetVars
-      ? new Set(selectedTargets.flatMap((t) => t.vars!))
-      : new Set(varDefs.filter((v) => v.type !== "constant").map((v) => v.name));
-    const missingRequired = missingVars.filter((n) => neededVars.has(n));
-    if (missingRequired.length > 0) {
-      const hints = missingRequired.map((n) => `--var ${n}=<value>`).join(" ");
-      throw new Error(
-        `Missing required dashboard variable${missingRequired.length > 1 ? "s" : ""}: ${missingRequired.join(", ")}. Pass ${hints} (or var-${missingRequired[0]}=... in the URL).`,
-      );
+  // 4. Merge explicit URL/flag vars with defaults and resolve "All" / missing query
+  //    variables identically to Console (`variables.ts`):
+  //      - When a variable defines `allValue` (D7 table_name, D13 db_name), send `["$__all"]`
+  //        so the server fills its regex allValue directly.
+  //      - Otherwise expand missing/"$__all" query variables by asking `v.<name>` for the
+  //        explicit option list (sending literal "$__all" to `sqlstring` would match 0 rows).
+  const effectiveVars: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(params.vars ?? {})) {
+    if (!isValidDashboardVarName(k)) continue;
+    if (Array.isArray(v)) {
+      const nonEmpty = v.filter((x) => x !== "");
+      if (nonEmpty.length) effectiveVars[k] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
+    } else if (v !== "") {
+      effectiveVars[k] = v;
+    }
+  }
+  const varDefs = dash.variables ?? [];
+  const varByName = new Map(varDefs.map((v) => [v.name, v]));
+  const clusterVar = varByName.get("cluster_name");
+  const nodeVar = varByName.get("node_name");
+  if (effectiveVars.cluster_name === undefined && firstGet.defaults?.cluster_name && !clusterVar?.multi) {
+    effectiveVars.cluster_name = firstGet.defaults.cluster_name;
+  }
+  const clusterMatchesDefault =
+    !firstGet.defaults?.cluster_name || effectiveVars.cluster_name === firstGet.defaults.cluster_name;
+  if (effectiveVars.node_name === undefined && firstGet.defaults?.node_name && !nodeVar?.multi && clusterMatchesDefault) {
+    effectiveVars.node_name = firstGet.defaults.node_name;
+  }
+
+  // Compute needed variables (selected panel target vars + transitive `depends`).
+  const selectedTargets = selectedPanels.flatMap((p) => (p.targets ?? []).filter((t) => !t.hide));
+  const hasExplicitTargetVars = selectedTargets.length > 0 && selectedTargets.every((t) => Array.isArray(t.vars));
+  const neededVars = new Set<string>(
+    hasExplicitTargetVars
+      ? selectedTargets.flatMap((t) => t.vars!)
+      : varDefs.filter((v) => v.type !== "constant").map((v) => v.name),
+  );
+  // Expand transitive dependencies of needed variables.
+  let addedDep = true;
+  while (addedDep) {
+    addedDep = false;
+    for (const name of [...neededVars]) {
+      for (const dep of varByName.get(name)?.depends ?? []) {
+        if (!neededVars.has(dep)) {
+          neededVars.add(dep);
+          addedDep = true;
+        }
+      }
     }
   }
 
-  const allKeys = [...new Set(selectedPanels.flatMap(panelKeys))];
-  const results = new Map<string, KeyResult>();
-  const sqlMap: Record<string, string> = {};
-  let sqlError: string | undefined;
+  const queryVarsToResolve: { def: DashboardVariable; wantAll: boolean }[] = [];
+  const missingStaticVars: string[] = [];
+  for (const v of varDefs) {
+    if (!v.name || v.type === "constant" || !neededVars.has(v.name)) continue;
+    const cur = effectiveVars[v.name];
+    const hasExplicitAll = isAllValue(cur);
+    if (cur !== undefined && !hasExplicitAll) continue;
+
+    if (v.type === "custom") {
+      if (hasExplicitAll || cur === undefined) {
+        if (v.includeAll && v.allValue) {
+          effectiveVars[v.name] = [ALL_SENTINEL];
+          continue;
+        }
+        const optVals = (v.options ?? []).map((o) => o.value).filter((s) => s !== "");
+        if (hasExplicitAll && optVals.length) {
+          effectiveVars[v.name] = optVals.length === 1 && !v.multi ? optVals[0]! : optVals;
+          continue;
+        }
+        const fallback = Array.isArray(v.default) ? v.default[0] : (v.default ?? optVals[0]);
+        if (fallback !== undefined && fallback !== null && String(fallback) !== "" && String(fallback) !== ALL_SENTINEL) {
+          effectiveVars[v.name] = String(fallback);
+          continue;
+        }
+      }
+      missingStaticVars.push(v.name);
+      continue;
+    }
+
+    if (!hasExplicitAll && v.default !== undefined && v.default !== null) {
+      const rawDefs = Array.isArray(v.default) ? v.default.map(String) : [String(v.default)];
+      const nonEmpty = rawDefs.filter((s) => s !== "");
+      if (nonEmpty.length && !nonEmpty.includes(ALL_SENTINEL)) {
+        effectiveVars[v.name] = nonEmpty.length === 1 ? nonEmpty[0]! : nonEmpty;
+        continue;
+      }
+    }
+
+    if (v.includeAll && v.allValue) {
+      effectiveVars[v.name] = [ALL_SENTINEL];
+      continue;
+    }
+
+    if (v.type === "query") {
+      // Remove literal "$__all" until resolved into an explicit option list.
+      if (hasExplicitAll) delete effectiveVars[v.name];
+      queryVarsToResolve.push({ def: v, wantAll: hasExplicitAll || !!v.includeAll });
+      continue;
+    }
+
+    missingStaticVars.push(v.name);
+  }
+
+  if (missingStaticVars.length > 0) {
+    const hints = missingStaticVars.map((n) => `--var ${n}=<value>`).join(" ");
+    throw new Error(
+      `Missing required dashboard variable${missingStaticVars.length > 1 ? "s" : ""}: ${missingStaticVars.join(", ")}. Pass ${hints} (or var-${missingStaticVars[0]}=... in the URL).`,
+    );
+  }
+
+  const deadline = Date.now() + (params.timeoutMs ?? 90_000);
   let cacheHits = 0;
   let liveQueries = 0;
 
-  // 5. Enqueue keys in batches of 16, hitting the platform result cache first.
-  const deadline = Date.now() + (params.timeoutMs ?? 90_000);
-  for (let i = 0; i < allKeys.length; i += MAX_KEYS_PER_BATCH) {
-    const chunk = allKeys.slice(i, i + MAX_KEYS_PER_BATCH);
+  async function enqueueAndCollect(
+    chunk: string[],
+    varsPayload: Record<string, string | string[]>,
+    targetMap: Map<string, KeyResult>,
+  ): Promise<void> {
     const pending = new Set(chunk);
     let safety = 0;
     let conflictAttempt = 0;
@@ -633,9 +697,9 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
           params.apiKey,
           {
             p_instance_id: params.instanceId,
-            p_uid: dash.uid,
+            p_uid: dash!.uid,
             p_keys: batchKeys,
-            p_vars: effectiveVars,
+            p_vars: varsPayload,
             p_from: fromIso,
             p_to: toIso,
             p_max_points: DEFAULT_MAX_POINTS,
@@ -655,7 +719,7 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
         throw err;
       }
       for (const [k, v] of Object.entries(enq.cached ?? {})) {
-        results.set(k, v);
+        targetMap.set(k, v);
         pending.delete(k);
         cacheHits++;
       }
@@ -683,16 +747,14 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       }
       for (const [k, v] of Object.entries(finalRes.results ?? {})) {
         if (v.outcome !== "deferred") {
-          results.set(k, v);
+          targetMap.set(k, v);
           pending.delete(k);
         }
       }
       if (finalRes.status !== "done") {
-        // Record terminal job failure for enq.keys not already reported, then continue
-        // for any remaining pending keys unless no progress was made.
         for (const k of enq.keys ?? []) {
-          if (!results.has(k)) {
-            results.set(k, { outcome: "error", error_class: finalRes.status, message: `Dashboard job ${finalRes.status}` });
+          if (!targetMap.has(k)) {
+            targetMap.set(k, { outcome: "error", error_class: finalRes.status, message: `Dashboard job ${finalRes.status}` });
           }
           pending.delete(k);
         }
@@ -701,17 +763,71 @@ export async function fetchMonitoringDashboard(params: FetchDashboardParams): Pr
       }
       if (!enq.keys?.length || pending.size === beforeSize) break;
     }
-
-    // Record unanswered pending keys explicitly so panels never render "No data" silently.
     for (const k of pending) {
-      if (!results.has(k)) {
-        results.set(k, {
+      if (!targetMap.has(k)) {
+        targetMap.set(k, {
           outcome: "error",
           error_class: "incomplete",
           message: "Query not answered (deferred or timed out)",
         });
       }
     }
+  }
+
+  // Resolve needed query variables (`v.<name>`) in dependency order so "All" expands to
+  // the real option list rather than literal "$__all" (which matches 0 rows in sqlstring).
+  let unresolvedVars = [...queryVarsToResolve];
+  let varRounds = 0;
+  while (unresolvedVars.length > 0 && varRounds < varDefs.length + 1) {
+    varRounds++;
+    const ready = unresolvedVars.filter(({ def }) =>
+      (def.depends ?? []).every((d) => effectiveVars[d] !== undefined),
+    );
+    if (ready.length === 0) break;
+    const varResults = new Map<string, KeyResult>();
+    const varKeys = ready.map(({ def }) => `v.${def.name}`);
+    for (let i = 0; i < varKeys.length; i += MAX_KEYS_PER_BATCH) {
+      await enqueueAndCollect(varKeys.slice(i, i + MAX_KEYS_PER_BATCH), effectiveVars, varResults);
+    }
+    const nextUnresolved: typeof unresolvedVars = [];
+    for (const item of unresolvedVars) {
+      if (!ready.includes(item)) {
+        nextUnresolved.push(item);
+        continue;
+      }
+      const r = varResults.get(`v.${item.def.name}`);
+      const opts = r && r.outcome === "ok" ? extractVariableOptions(r) : [];
+      if (opts.length === 0) {
+        const reason = r?.outcome === "error" && r.message ? ` (${r.message})` : "";
+        throw new Error(
+          `Could not resolve options for dashboard variable "${item.def.name}"${reason}. Pass --var ${item.def.name}=<value>.`,
+        );
+      }
+      if (item.wantAll && (item.def.multi || item.def.includeAll)) {
+        effectiveVars[item.def.name] = opts;
+      } else {
+        effectiveVars[item.def.name] = opts[0]!;
+      }
+    }
+    unresolvedVars = nextUnresolved;
+  }
+  if (unresolvedVars.length > 0) {
+    const names = unresolvedVars.map((u) => u.def.name);
+    const hints = names.map((n) => `--var ${n}=<value>`).join(" ");
+    throw new Error(
+      `Missing required dashboard variable${names.length > 1 ? "s" : ""}: ${names.join(", ")}. Pass ${hints} (or var-${names[0]}=... in the URL).`,
+    );
+  }
+
+  const allKeys = [...new Set(selectedPanels.flatMap(panelKeys))];
+  const results = new Map<string, KeyResult>();
+  const sqlMap: Record<string, string> = {};
+  let sqlError: string | undefined;
+
+  // 5. Enqueue panel keys in batches of 16, hitting the platform result cache first.
+  for (let i = 0; i < allKeys.length; i += MAX_KEYS_PER_BATCH) {
+    const chunk = allKeys.slice(i, i + MAX_KEYS_PER_BATCH);
+    await enqueueAndCollect(chunk, effectiveVars, results);
 
     // 6. Fetch unwrapped filled DuckDB SQL (ignore 404 on older platforms lacking the RPC).
     if (params.includeSql !== false && chunk.length > 0 && Date.now() < deadline) {
@@ -908,7 +1024,7 @@ export function formatDashboardMarkdown(res: DashboardFetchResult): string {
     lines.push(`- SQL unavailable: ${escapeMdInline(res.sql_error)}`);
   }
   if (res.total_panels !== undefined && res.total_panels > res.panels.length) {
-    lines.push(`- Panels: showing ${res.panels.length} of ${res.total_panels} (use --panel <id> to inspect a specific panel)`);
+    lines.push(`- Panels: showing ${res.panels.length} of ${res.total_panels} (pass panel=<id> to inspect a specific panel)`);
   }
 
   const windowMs = Date.parse(res.to) - Date.parse(res.from);
