@@ -14,6 +14,7 @@ import {
   positiveSeconds,
   asyncPollDelayMs,
   asyncRetryDelayMs,
+  errorCodeOf,
   sqlstateOf,
 } from "./util";
 import { buildAuthHeaders, type OrgScope } from "./org-scope";
@@ -244,7 +245,8 @@ async function callRpcRaw<T>(params: RpcCallParams): Promise<{ data: T; status: 
     throw new HttpStatusError(
       formatHttpError(operation, response.status, text, response.statusText),
       response.status,
-      sqlstateOf(text)
+      sqlstateOf(text),
+      errorCodeOf(text)
     );
   }
 

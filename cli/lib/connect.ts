@@ -94,7 +94,7 @@ export interface ConnectResult {
    * database to allow it: ip (cidr) on host:port, held until reserved_until; last_error is
    * why the database refused the box the last time, if it did.
    */
-  step?: "allow_ip" | "allow_shared" | "privatelink_stack" | "prepare_db";
+  step?: "allow_ip" | "allow_shared" | "privatelink_stack" | "prepare_db" | "confirm_ssl_enforcement" | "full_access_required";
   ip?: string;
   cidr?: string;
   host?: string;
@@ -276,11 +276,14 @@ export interface ConnectDeps {
    * Supabase (v1.cloud_monitoring_supabase_*): the org's connection, or the consent page that makes one;
    * whether that consent came back; the box for a project of the connected org.
    */
-  supabaseStart(dbUrl: string): Promise<{ connected: true; project_ref: string } | { auth_url: string; session_id: string; expires_at?: string }>;
+  supabaseStart(dbUrl: string, opts?: { fullAccess?: boolean }): Promise<{ connected: true; project_ref: string } | { auth_url: string; session_id: string; expires_at?: string }>;
   supabaseStatus(sessionId: string): Promise<{ status: "pending" | "connected" | "error"; error?: string }>;
-  supabaseConnect(body: Record<string, string | boolean | number>): Promise<{ id: string; name: string; status: string; error?: string }>;
+  supabaseConnect(body: Record<string, string | boolean | number>): Promise<{
+    id: string; name: string; status: string; error?: string;
+    shared?: boolean; queued?: boolean; trial?: boolean; console_url?: string; allowlist?: SharedAllowlist;
+  }>;
   /** --provider supabase without a URL: the org's projects (synced first), or the consent page (postgresai#438). */
-  supabaseProjects?(): Promise<SupabaseProjects>;
+  supabaseProjects?(opts?: { fullAccess?: boolean }): Promise<SupabaseProjects>;
   /** Asks a person at a terminal to pick a project (its ref); undefined when skipped or nobody can be asked. */
   chooseSupabaseProject?(projects: SupabaseProject[], org: string): Promise<string | undefined>;
   /** Opens a page in this machine's browser (a person at a terminal only). */
@@ -393,6 +396,10 @@ export interface ConnectOptions {
   vcpus?: number;
   /** --supabase-project: the Supabase project (ref or name) to monitor, instead of its URL (postgresai#438). */
   supabaseProject?: string;
+  /** --pg-monitor: opt out of Supabase Database Token Access and use the postgres_ai_mon role (requires full access). */
+  pgMonitor?: boolean;
+  /** --confirm-ssl-enforcement: confirm enabling Supabase project-wide SSL enforcement for Database Token Access. */
+  confirmSslEnforcement?: boolean;
   /** --ip-first: reserve the box's IP and stop before the box, even when PostgresAI can reach the database (platform-all#987). */
   ipFirst?: boolean;
   /** --ip-allowed: the reserved IP is allowed on the database; create the box with it. */
@@ -422,6 +429,20 @@ export interface ConnectOptions {
 export function httpStatus(err: unknown): number | undefined {
   const status = err instanceof Error ? (err as { status?: unknown }).status : undefined;
   return typeof status === "number" ? status : undefined;
+}
+
+/** An error's machine code from a PostgREST JSON reply, read by shape across bundles. */
+function httpErrorCode(err: unknown): string | undefined {
+  if (httpStatus(err) === undefined) return undefined;
+  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+  return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+/** An error's SQLSTATE from a PostgREST JSON reply, read by shape across bundles. */
+function httpSqlstate(err: unknown): string | undefined {
+  if (httpStatus(err) === undefined) return undefined;
+  const sqlstate = err instanceof Error ? (err as { sqlstate?: unknown }).sqlstate : undefined;
+  return typeof sqlstate === "string" && sqlstate.length > 0 ? sqlstate : undefined;
 }
 
 /** Asked at a terminal when --vcpus is missing: AAS (database load) is collected only with it. */
@@ -764,8 +785,8 @@ export function stepProgress(o: { json: boolean; tty: boolean; makeView: (shared
       view.start();
     }
     view.advance(e.event);
-    // PrivateLink (postgresai#454): the link and the stack used stay on screen; the wait is a note under the step.
-    const kept = e.event === "privatelink" && (!!e.cfn_url || e.message.startsWith("Using stack "));
+    // PrivateLink (postgresai#454) & Supabase full-access re-auth (#593): links stay visible above the steps.
+    const kept = (e.event === "privatelink" && (!!e.cfn_url || e.message.startsWith("Using stack "))) || !!e.auth_url;
     if (/^(Note|Warning):/.test(e.message) || kept) view.log(e.message);
     if (e.event === "privatelink" && !kept && !/^(Note|Warning):/.test(e.message)) view.setNote(e.message);
     if (e.event === "box" && e.state) {
@@ -1779,18 +1800,20 @@ async function deploySupabase(url: string, opts: ConnectOptions, deps: ConnectDe
   }
   let started: Awaited<ReturnType<ConnectDeps["supabaseStart"]>>;
   try {
-    started = await deps.supabaseStart(supabaseProjectUrl(ref));
+    started = await deps.supabaseStart(supabaseProjectUrl(ref), opts.pgMonitor ? { fullAccess: true } : undefined);
   } catch (err) {
     if (err instanceof HttpStatusError && err.status === 403) return stop(notAdminNext);
     // Another Supabase organization is connected to this org: the platform says which.
     if (err instanceof HttpStatusError && err.status === 409) return stop(errorText(err));
     throw err;
   }
+  let justAuthorized = false;
   if ("auth_url" in started) {
     const waited = await supabaseConsent(started, opts, deps, progress, stop);
     if (waited) return waited;
+    justAuthorized = true;
   }
-  return supabaseBox(ref, name, opts, deps, progress, stop);
+  return supabaseBox(ref, name, opts, deps, progress, stop, undefined, justAuthorized);
 }
 
 /**
@@ -1900,9 +1923,9 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
   if (refused) return stop(refused);
   const urlHint = "pass the project's URL instead (pgai mon deploy 'postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres')";
   if (!deps.supabaseProjects) return stop(`Picking a Supabase project needs a newer pgai: ${urlHint}`);
-  const listed = async (): Promise<SupabaseProjects | ConnectResult> => {
+  const listed = async (fullAccess?: boolean): Promise<SupabaseProjects | ConnectResult> => {
     try {
-      return await deps.supabaseProjects!();
+      return await deps.supabaseProjects!(fullAccess ? { fullAccess: true } : undefined);
     } catch (err) {
       if (err instanceof HttpStatusError && err.status === 403) return stop(notAdminNext);
       // An API from before postgresai#438 has no such rpc.
@@ -1910,12 +1933,14 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
       throw err;
     }
   };
-  let list = await listed();
+  let list = await listed(opts.pgMonitor);
   if ("status" in list) return list;
+  let justAuthorized = false;
   if (!list.connected) {
     const waited = await supabaseConsent(list, opts, deps, progress, stop);
     if (waited) return waited;
-    list = await listed();
+    justAuthorized = true;
+    list = await listed(opts.pgMonitor);
     if ("status" in list) return list;
     // Approved, yet not connected: the grant went missing between the two calls.
     if (!list.connected) return stop("Supabase did not stay connected after the approval: re-run pgai mon deploy --provider supabase");
@@ -1973,17 +1998,13 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
     const note = opts.name && existing.name !== opts.name ? `; --name ignored: this database is already monitored as ${existing.name}` : "";
     return follow(existing, { provider, name, fresh: false, billing: {}, note }, opts, deps, progress);
   }
-  return supabaseBox(picked.ref, name, opts, deps, progress, stop, `${picked.name} (Supabase)`);
+  return supabaseBox(picked.ref, name, opts, deps, progress, stop, `${picked.name} (Supabase)`, justAuthorized);
 }
 
 /** The price, then the box for a project of the connected Supabase organization, then following it. */
 async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps: ConnectDeps, progress: Progress,
-  stop: (next: string, more?: Partial<ConnectResult>) => ConnectResult, label?: string): Promise<ConnectResult> {
+  stop: (next: string, more?: Partial<ConnectResult>) => ConnectResult, label?: string, justAuthorized = false): Promise<ConnectResult> {
   const provider = "supabase";
-  // Where the box runs: by default the project's own region on AWS (platform-all#972).
-  const where = { supabase_project_ids: [ref] };
-  const placed = await placeBox(deps, opts, where, progress);
-  let place = placed?.place;
   // --plan: the platform bills and launches it; without it, the org's default plan.
   const plan = planArg(opts.plan, opts.agent);
   let quote: Quote;
@@ -1994,41 +2015,174 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
     if (err instanceof HttpStatusError && err.status === 403) return stop(notAdminNext);
     throw err;
   }
-  const b = await billingFor(quote, label ?? name, opts, deps, (line) => progress("billing", line, label ? { project: label } : {}),
-    placed && ((price) => decide(placed, label ?? name, price, opts, deps, where, progress)));
-  if (b.stop) return { status: "action_required", provider, name, ...place, ...b.stop };
+  const sharedPlacement = quote.placement === "shared" || quote.placement === "queued";
+  const isTerminal = !!(deps.ask || deps.choosePlace || deps.openUrl);
+  // When a human at an interactive terminal just approved Supabase in the browser and this deploy
+  // is not billed (14-day no-card trial or free slot), continue immediately without a hidden
+  // post-browser terminal confirmation prompt (postgresai#593). Non-interactive CLI runs (--json /
+  // piped scripts/agents) and billed deploys still require explicit confirmation (--yes / prompt).
+  const autoConfirmUnbilled = justAuthorized && isTerminal && !opts.agent && !quote.billed && !quote.requires_payment_method;
+  const effectiveOpts = autoConfirmUnbilled ? { ...opts, yes: true } : opts;
+  const where = { supabase_project_ids: [ref] };
+  let placed: Placed | undefined;
+  let place: Place | undefined;
+  if (sharedPlacement) {
+    progress("preparing", quote.placement === "queued"
+      ? "Queued for PostgresAI's shared monitoring machine (all current slots are in use)"
+      : "Runs on PostgresAI's shared monitoring machine (no box of its own)", { shared: true });
+    if (opts.cloud?.trim() || opts.location?.trim()) {
+      const flag = (n: string) => (opts.agent ? n : `--${n}`);
+      progress("preparing", `${[opts.cloud?.trim() && flag("cloud"), opts.location?.trim() && flag("location")].filter(Boolean).join(" and ")} ignored: Starter and trial databases run on the shared monitoring machine`);
+    }
+  } else {
+    // Where a dedicated box runs: by default the project's own region on AWS (platform-all#972).
+    placed = await placeBox(deps, effectiveOpts, where, progress);
+    place = placed?.place;
+  }
+  const b = await billingFor(quote, label ?? name, effectiveOpts, deps, (line) => progress("billing", line, label ? { project: label } : {}),
+    placed && ((price) => decide(placed!, label ?? name, price, effectiveOpts, deps, where, progress)));
+  if (b.stop) return { status: "action_required", provider, name, ...(sharedPlacement ? { shared: true } : place), ...b.stop };
   if (b.placed) place = b.placed.place;
   if (deps.aborted?.()) throw new CancelledError();
   progress("provisioning", `Provisioning monitoring for ${label ?? name}`, label ? { project: label } : {});
-  // vCPUs: the platform reads the project's compute size; --vcpus overrides it.
-  const created = await deps.supabaseConnect({
-    project_ref: ref,
-    ...(opts.name ? { name: opts.name } : {}),
-    ...(b.accepted ? { accept_price: true } : {}),
-    ...(opts.coupon ? { promo_code: opts.coupon } : {}),
-    ...(opts.vcpus ? { vcpus: opts.vcpus } : {}),
-    ...(place ? { cloud: place.cloud, location: place.location } : {}),
-    ...(plan ? { software_plan: plan } : {}),
-  }).catch((err) => {
-    if (err instanceof HttpStatusError && err.status === 402) return /declined/i.test(err.message) ? "declined" as const : "payment" as const;
-    if (err instanceof HttpStatusError && err.status === 412) return "price" as const;
-    // An org billed by a partner (or a box that exists already): the platform says what to do.
-    if (err instanceof HttpStatusError && err.status === 409) return { refused: errorText(err) };
-    // A platform from before --plan on Supabase: PostgREST finds no such function (no PT404 of the platform's own).
-    if (plan && err instanceof HttpStatusError && err.status === 404 && !err.sqlstate?.startsWith("PT")) {
-      return { refused: `This PostgresAI platform does not take ${opts.agent ? "plan" : "--plan"} for Supabase yet: re-run without it. Nothing was created.` };
+
+  let confirmSsl = !!opts.confirmSslEnforcement;
+  let usePgMonitor = !!opts.pgMonitor;
+  let askedSsl = false;
+  let upgradedFullAccess = false;
+  type ConnectReply = Awaited<ReturnType<ConnectDeps["supabaseConnect"]>>;
+  let created!: ConnectReply;
+  for (;;) {
+    const attempt = await deps.supabaseConnect({
+      project_ref: ref,
+      ...(opts.name ? { name: opts.name } : {}),
+      ...(b.accepted ? { accept_price: true } : {}),
+      ...(opts.coupon ? { promo_code: opts.coupon } : {}),
+      ...(opts.vcpus ? { vcpus: opts.vcpus } : {}),
+      ...(place ? { cloud: place.cloud, location: place.location } : {}),
+      ...(plan ? { software_plan: plan } : {}),
+      ...(confirmSsl ? { confirm_ssl_enforcement: true } : {}),
+      ...(usePgMonitor ? { use_pg_monitor: true } : {}),
+    }).catch((err) => {
+      const status = httpStatus(err);
+      const code = httpErrorCode(err);
+      const sqlstate = httpSqlstate(err);
+      if (code === "ssl_confirmation_required") return { sslConfirm: errorText(err) } as const;
+      if (code === "full_access_required") return { fullAccessRequired: errorText(err) } as const;
+      if (status === 402) return /declined/i.test(err.message) ? "declined" as const : "payment" as const;
+      if (status === 412) return "price" as const;
+      // An org billed by a partner (or a box that exists already): the platform says what to do.
+      if (status === 409) return { refused: errorText(err) } as const;
+      // A platform from before newer Supabase flags: PostgREST finds no such function (no PT404 of the platform's own).
+      if (status === 404 && !sqlstate?.startsWith("PT")) {
+        if (confirmSsl || usePgMonitor) {
+          const usedFlag = confirmSsl
+            ? (opts.agent ? "confirm_ssl_enforcement" : "--confirm-ssl-enforcement")
+            : (opts.agent ? "pg_monitor" : "--pg-monitor");
+          return { refused: `This PostgresAI platform does not support ${usedFlag} for Supabase yet: re-run without it. Nothing was created.` } as const;
+        }
+        if (plan) {
+          return { refused: `This PostgresAI platform does not take ${opts.agent ? "plan" : "--plan"} for Supabase yet: re-run without it. Nothing was created.` } as const;
+        }
+      }
+      throw err;
+    });
+    if (typeof attempt === "object" && "sslConfirm" in attempt) {
+      if (!opts.agent && opts.waitMs > 0 && deps.ask && !confirmSsl && !usePgMonitor && !askedSsl) {
+        askedSsl = true;
+        const answer = (await deps.ask(
+          "Enable SSL enforcement and continue? [y]es / [p]g_monitor role instead / [N]o: ",
+          [
+            "",
+            "Supabase Database Token Access turns on project-wide SSL enforcement.",
+            "Existing non-SSL and dedicated pooler connections to this project will be closed.",
+            "To keep SSL enforcement off (and restrict PostgresAI to metadata only with zero table-data access), choose [p] to use the pg_monitor role instead.",
+          ],
+        )).trim().toLowerCase();
+        if (deps.aborted?.()) throw new CancelledError();
+        if (answer === "y" || answer === "yes") {
+          confirmSsl = true;
+          continue;
+        }
+        if (answer === "p" || answer === "pg_monitor" || answer === "pg-monitor") {
+          usePgMonitor = true;
+          continue;
+        }
+        return stop("Nothing was created.", { ...b.billing, ...(sharedPlacement ? { shared: true } : place), step: "confirm_ssl_enforcement" });
+      }
+      const next = opts.agent
+        ? `${attempt.sslConfirm} Ask the user to confirm enabling SSL enforcement, then call deploy_monitoring again with confirm_ssl_enforcement: true (or pg_monitor: true to keep SSL enforcement unchanged). Nothing was created`
+        : `${attempt.sslConfirm} Re-run with --confirm-ssl-enforcement to enable SSL enforcement and continue, or --pg-monitor to keep SSL enforcement unchanged. Nothing was created`;
+      return stop(next, { ...b.billing, ...(sharedPlacement ? { shared: true } : place), step: "confirm_ssl_enforcement" });
     }
-    throw err;
-  });
-  if (typeof created === "object" && "refused" in created) return stop(created.refused);
-  if (created === "payment") return { status: "action_required", provider, name, ...b.billingPage };
-  if (created === "declined") return { status: "action_required", provider, name, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
-  if (created === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", b.billing);
+    if (typeof attempt === "object" && "fullAccessRequired" in attempt) {
+      if (!opts.agent && opts.waitMs > 0 && isTerminal && !upgradedFullAccess) {
+        upgradedFullAccess = true;
+        progress("preparing", `Note: ${attempt.fullAccessRequired} Opening full Supabase authorization in the browser...`);
+        let fullStarted: Awaited<ReturnType<ConnectDeps["supabaseStart"]>>;
+        try {
+          fullStarted = await deps.supabaseStart(supabaseProjectUrl(ref), { fullAccess: true });
+        } catch (err) {
+          if (httpStatus(err) === 403) return stop(notAdminNext);
+          if (httpStatus(err) === 409) return stop(errorText(err));
+          throw err;
+        }
+        if ("auth_url" in fullStarted) {
+          const waited = await supabaseConsent(fullStarted, opts, deps, progress, stop);
+          if (waited) return waited;
+        }
+        continue;
+      }
+      const next = opts.agent
+        ? `${attempt.fullAccessRequired} Call deploy_monitoring again with pg_monitor: true (after the user approves full Supabase access). Nothing was created`
+        : `${attempt.fullAccessRequired} Re-run with --pg-monitor to authorize full Supabase access. Nothing was created`;
+      return stop(next, { ...b.billing, ...(sharedPlacement ? { shared: true } : place), step: "full_access_required" });
+    }
+    if (typeof attempt === "object" && "refused" in attempt) return stop(attempt.refused);
+    if (attempt === "payment") return { status: "action_required", provider, name, ...b.billingPage };
+    if (attempt === "declined") return { status: "action_required", provider, name, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
+    if (attempt === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", b.billing);
+    created = attempt;
+    break;
+  }
   if (created.status === "failed") return { status: "failed", provider, name, id: created.id, ...b.billing, next: `${created.error} Re-run pgai mon deploy later.` };
-  const box: Database = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: false };
+  if (created.shared && created.queued) {
+    return {
+      status: "in_progress",
+      provider,
+      name: created.name,
+      id: created.id,
+      dashboard_url: null,
+      host_metrics: false,
+      shared: true,
+      queued: true,
+      ...(created.console_url ? { console_url: created.console_url } : {}),
+      ...(created.allowlist ? { allowlist: created.allowlist } : {}),
+      ...b.billing,
+      next: `Queued for the shared monitoring machine: watch with pgai mon instances watch ${created.id}`,
+    };
+  }
+  const box: Database = {
+    id: created.id,
+    name: created.name,
+    provider,
+    status: created.status,
+    dashboard_url: null,
+    host_metrics: false,
+    ...(created.shared ? { shared: true } : {}),
+    ...(created.console_url ? { console_url: created.console_url } : {}),
+    ...(created.allowlist ? { allowlist: created.allowlist } : {}),
+  };
   // Ctrl-C while the box was requested: it exists now, so the run detaches (it keeps going on PostgresAI).
-  if (deps.aborted?.()) return { ...connectStatus(box, provider, true), ...b.billing };
-  return follow(box, { provider, name, fresh: true, billing: b.billing, billingUrl: b.billingUrl, note: "", place }, opts, deps, progress);
+  if (deps.aborted?.()) return { ...connectStatus(box, provider, true), ...(created.shared ? { shared: true } : {}), ...(created.queued ? { queued: true } : {}), ...b.billing };
+  const result = await follow(box, { provider, name, fresh: true, billing: b.billing, billingUrl: b.billingUrl, note: "", place }, opts, deps, progress);
+  return {
+    ...result,
+    ...(created.shared ? { shared: true } : {}),
+    ...(created.queued ? { queued: true } : {}),
+    ...(created.console_url && !result.console_url ? { console_url: created.console_url } : {}),
+    ...(created.allowlist && !result.allowlist ? { allowlist: created.allowlist } : {}),
+  };
 }
 
 const PL = "AWS PrivateLink";
@@ -3163,10 +3317,29 @@ export function platformDeps(p: { apiKey: string; apiBaseUrl: string; uiBaseUrl:
       ...(plan ? { software_plan: plan } : {}),
     }),
     billingUrl: (orgAlias: string) => `${p.uiBaseUrl}/${orgAlias}/billing`,
-    supabaseStart: (dbUrl: string) => rpc<{ connected: true; project_ref: string } | { auth_url: string; session_id: string; expires_at?: string }>("cloud_monitoring_supabase_start", { db_url: dbUrl }),
+    supabaseStart: (dbUrl: string, opts?: { fullAccess?: boolean }) =>
+      rpc<{ connected: true; project_ref: string } | { auth_url: string; session_id: string; expires_at?: string }>(
+        "cloud_monitoring_supabase_start",
+        opts?.fullAccess ? { db_url: dbUrl, full_access: true } : { db_url: dbUrl },
+        undefined,
+        opts?.fullAccess ? { db_url: dbUrl } : undefined,
+      ),
     supabaseStatus: (sessionId: string) => rpc<{ status: "pending" | "connected" | "error"; error?: string }>("cloud_monitoring_supabase_status", { session_id: sessionId }),
-    supabaseConnect: (body: Record<string, string | boolean | number>) => rpc<{ id: string; name: string; status: string; error?: string }>("cloud_monitoring_supabase_connect", body),
-    supabaseProjects: () => rpc<SupabaseProjects>("cloud_monitoring_supabase_projects", {}),
+    supabaseConnect: (body: Record<string, string | boolean | number>) => {
+      // Older platforms predate use_pg_monitor and exclusively use pg_monitor; drop only use_pg_monitor on fallback.
+      const { use_pg_monitor, ...withoutPgMonitor } = body;
+      return rpc<{
+        id: string; name: string; status: string; error?: string;
+        shared?: boolean; queued?: boolean; trial?: boolean; console_url?: string; allowlist?: SharedAllowlist;
+      }>("cloud_monitoring_supabase_connect", body, undefined, use_pg_monitor && !body.confirm_ssl_enforcement ? withoutPgMonitor : undefined);
+    },
+    supabaseProjects: (opts?: { fullAccess?: boolean }) =>
+      rpc<SupabaseProjects>(
+        "cloud_monitoring_supabase_projects",
+        opts?.fullAccess ? { full_access: true } : {},
+        undefined,
+        opts?.fullAccess ? {} : undefined,
+      ),
     deployOptions: (args: Parameters<NonNullable<ConnectDeps["deployOptions"]>>[0]) => rpc<DeployOptions>("monitoring_deploy_options", args),
     rdsExternalId: async () => (await rpc<{ external_id: string }>("cloud_monitoring_rds_external_id")).external_id,
     rdsPrepareSql: (dbName: string) => rpc<RdsPrepareSql>("cloud_monitoring_rds_prepare_sql", { db_name: dbName }),

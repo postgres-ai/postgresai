@@ -172,22 +172,32 @@ export class HttpStatusError extends Error {
   readonly status: number;
   /** The SQLSTATE of a function that raised (PostgREST's JSON `code`, e.g. PT503): the platform answered. */
   readonly sqlstate?: string;
-  constructor(message: string, status: number, sqlstate?: string) {
+  /** The raw JSON `code` field from the error body (e.g. "ssl_confirmation_required", "full_access_required", or "PT409"). */
+  readonly code?: string;
+  constructor(message: string, status: number, sqlstate?: string, code?: string) {
     super(message);
     this.name = "HttpStatusError";
     this.status = status;
     this.sqlstate = sqlstate;
+    this.code = code ?? sqlstate;
+  }
+}
+
+/** The raw JSON `code` in a PostgREST error body, if any. */
+export function errorCodeOf(body: string): string | undefined {
+  try {
+    const raw = (JSON.parse(body) as { code?: unknown })?.code;
+    const code = typeof raw === "string" ? raw.trim() : "";
+    return code.length > 0 ? code : undefined;
+  } catch {
+    return undefined;
   }
 }
 
 /** The SQLSTATE in a PostgREST error body, if any: absent for a proxy's page or a lost connection. */
 export function sqlstateOf(body: string): string | undefined {
-  try {
-    const code = (JSON.parse(body) as { code?: unknown })?.code;
-    return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
-  } catch {
-    return undefined;
-  }
+  const code = errorCodeOf(body);
+  return code && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
 }
 
 /** Transient statuses worth retrying/resuming on: server errors and rate limits. */

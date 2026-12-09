@@ -4898,7 +4898,7 @@ function signedIn(opts: { yes?: boolean; json?: boolean }): boolean {
 type ConnectOpts = {
   provider?: string; clickhouseKey?: string; selfHosted?: boolean; resetPassword?: boolean; wait?: string | boolean; coupon?: string;
   monitoringUser?: string; yes?: boolean; json?: boolean; debug?: boolean; dbUrl?: string; name?: string; cloud?: string; location?: string; vcpus?: string;
-  plan?: string; supabaseProject?: string; ipFirst?: boolean; ipAllowed?: boolean;
+  plan?: string; supabaseProject?: string; pgMonitor?: boolean; confirmSslEnforcement?: boolean; ipFirst?: boolean; ipAllowed?: boolean;
   privatelink?: boolean; vpceService?: string; hostStats?: boolean; hostStatsRole?: string; awsProfile?: string; aws?: boolean; terraform?: boolean;
 };
 
@@ -5028,17 +5028,23 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
         // A billed box: asked only of a person at a terminal (else --yes).
         confirm: async (q) => {
           if (!interactive(opts.json)) return false;
+          steps.view()?.stop();
           // Ctrl-C / Ctrl-D at the prompt ends the process: cancelled, as at init's prompts.
           process.exitCode = 130;
-          const answer = await question(q);
-          process.exitCode = undefined;
-          // An open prompt would take the first Ctrl-C while deploy waits for the box.
-          closeReadline();
-          return /^(y|yes)$/i.test(answer.trim());
+          try {
+            const answer = await question(q);
+            return /^(y|yes)$/i.test(answer.trim());
+          } finally {
+            process.exitCode = undefined;
+            // An open prompt would take the first Ctrl-C while deploy waits for the box.
+            closeReadline();
+            steps.reset();
+          }
         },
         // The database server's vCPUs, when --vcpus was not given: Enter skips (no AAS).
         askVcpus: async (q) => {
           if (!interactive(opts.json)) return undefined;
+          steps.view()?.stop();
           process.exitCode = 130;
           try {
             for (let tries = 0; tries < 3; tries++) {
@@ -5054,6 +5060,7 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
           } finally {
             process.exitCode = undefined;
             closeReadline();
+            steps.reset();
           }
         },
         // A line from a person at a terminal (RDS over PrivateLink: a profile, the stack's output, Enter
@@ -5093,11 +5100,15 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
         // --provider supabase without --supabase-project: a person at a terminal picks the project
         // (elsewhere the result carries the list).
         ...(interactive(opts.json) ? { chooseSupabaseProject: async (projects: SupabaseProject[], org: string) => {
+          steps.view()?.stop();
           const selectable = projects.filter((x) => x.selectable);
           // Names come from Supabase: shown without escape sequences, like every platform text.
           console.error(terminalText(`\nProjects in the Supabase organization "${org}":`));
           for (const line of supabaseProjectRows(projects, true)) console.error(terminalText(line));
-          if (!selectable.length) return undefined;
+          if (!selectable.length) {
+            steps.reset();
+            return undefined;
+          }
           process.exitCode = 130;
           try {
             for (let tries = 0; tries < 3; tries++) {
@@ -5111,17 +5122,20 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
           } finally {
             process.exitCode = undefined;
             closeReadline();
+            steps.reset();
           }
         } } : {}),
         // Where the box runs, for a person at a terminal without --yes (A17, platform-all#972):
         // deploy where shown, or pick another cloud and location (elsewhere the result carries the choices).
         ...(interactive(opts.json) ? { choosePlace: async (options: DeployOptions, name: string) => {
+          steps.view()?.stop();
           process.exitCode = 130;
           try {
             return await pickPlace(options, name, question, (line) => console.error(line));
           } finally {
             process.exitCode = undefined;
             closeReadline();
+            steps.reset();
           }
         } } : {}),
         // Supabase's consent page, for a person at a terminal (the link is printed too).
@@ -5193,6 +5207,8 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
   .option("--coupon <code>", "promotion code for the organization's monitoring subscription (applies when it is first created)")
   .option("--vcpus <n>", "vCPUs of the database server; without it there is no AAS (database load) data (asked at a terminal; Supabase: from the project's compute size)")
   .option("--supabase-project <name|project-id>", "the Supabase project to monitor (its exact name, or its project ID), instead of a URL; implies --provider supabase")
+  .option("--pg-monitor", "Supabase: opt out of Database Token Access and create a least-privilege postgres_ai_mon role (requires full Supabase OAuth access)")
+  .option("--confirm-ssl-enforcement", "Supabase: confirm enabling project-wide SSL enforcement for Database Token Access")
   .option("--ip-first", "reserve the monitoring box's IP and stop before the box: the IP is kept for a week, so you can allow it on the database and continue the deploy afterwards with --ip-allowed (PostgresAI Cloud only); on the shared monitoring machine, prints the fixed IPv4/IPv6 allowlist without requiring a URL")
   .option("--ip-allowed", "the database now allows the reserved IP: create the box with it")
   .option("--privatelink", "RDS: monitor over AWS PrivateLink (the instance is not publicly accessible; default: decided from AWS or public DNS)")
@@ -5264,11 +5280,13 @@ sharedDeployOptions(withOrgOptions(mon.command("deploy")), 20, "instance name (d
     "box is provisioned only when accepted: at the prompt above, or with --yes. With no payment method",
     "it stops (exit 3) and names the console page to add one. --coupon applies a promotion code.",
     "",
-    "Supabase: PostgresAI creates postgres_ai_mon through the Supabase Management API (the",
-    "database password is not needed and not sent). The first time, the organization connects",
-    "Supabase: deploy opens the consent page in the browser (the link is printed too, to open",
-    "it elsewhere; \"auth_url\" in the JSON event) and waits for the approval, up to 10 minutes.",
-    "With --wait 0, and for agents, it stops there (exit 3) with the link in \"next\".",
+    "Supabase: defaults to Supabase Database Token Access (minimal read-only OAuth app; no database",
+    "role created and no Secrets:read scope). Requires Postgres 17.6.1.081+ and project-wide SSL",
+    "enforcement (pass --confirm-ssl-enforcement for non-interactive runs, or --pg-monitor to use the",
+    "least-privilege postgres_ai_mon role instead with zero table-data access and SSL unchanged).",
+    "The first time, the organization connects Supabase: deploy opens the consent page in the browser",
+    "(the link is printed too, to open it elsewhere; \"auth_url\" in the JSON event) and waits for the",
+    "approval, up to 10 minutes. With --wait 0, and for agents, it stops there (exit 3) with the link in \"next\".",
     "No URL needed: pgai mon deploy --provider supabase lists the projects of the connected",
     "Supabase organization to pick one at a terminal; --supabase-project <name|project-id> picks it",
     "for agents and scripts. Without either, and not at a terminal, it stops (exit 3) with the list",
