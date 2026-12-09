@@ -74,6 +74,12 @@ export interface ForecastResult {
   history_days: number;
   regime_days: number;
   sample_count: number;
+  /** Minimum history days required by this check's timescale profile before emitting an ETA */
+  min_days_required?: number;
+  /** Sampling granularity actually used by the forecaster */
+  granularity?: "hourly" | "daily";
+  /** Statistical model used for point forecast and 80% prediction interval */
+  model_name?: "drift_rw" | "ar1_trend" | "hourly_burn";
   changepoint_detected: boolean;
   changepoint_date: string | null;
   seasonal_adjusted: boolean;

@@ -209,7 +209,10 @@ function statusFromRunwayAndPct(
   critPct = 85,
 ): ItemStatus {
   if (utilPct === null) return "unknown";
-  const p10 = forecast?.days_to_limit_p10 ?? null;
+  // On provisional ("early") windows, only median p50 escalates status so wide
+  // early prediction intervals do not cause false CRITICAL/WARNING alarms.
+  const trustP10 = forecast?.data_quality === "medium" || forecast?.data_quality === "high";
+  const p10 = trustP10 ? (forecast?.days_to_limit_p10 ?? null) : null;
   const p50 = forecast?.days_to_limit_p50 ?? null;
   if (utilPct >= 98 || (p50 !== null && p50 <= 7)) return "firing";
   if (utilPct >= critPct || (p10 !== null && p10 <= 30) || (p50 !== null && p50 <= 45)) return "critical";
@@ -274,6 +277,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             softLimit: softLimitBytes,
             sinceTs,
             aggregation: "last",
+            minDaysForForecast: 14,
             includeConePoints: includeCone,
           })
         : null;
@@ -386,6 +390,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit,
           sinceTs,
           aggregation: "last",
+          minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
       : null;
@@ -432,6 +437,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit: 75,
           sinceTs,
           aggregation: "last",
+          minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
       : null;
@@ -484,6 +490,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit: failsafe,
           sinceTs,
           aggregation: "last",
+          granularity: "auto",
+          minHoursForForecast: 24,
+          minDaysForForecast: 7,
           includeConePoints: includeCone,
         })
       : null;
@@ -572,6 +581,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             softLimit: 1 * GIB,
             sinceTs,
             aggregation: "last",
+            granularity: "auto",
+            minHoursForForecast: 24,
+            minDaysForForecast: 7,
             includeConePoints: includeCone,
           })
         : null;
@@ -647,6 +659,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             softLimit: Math.round(ceiling * 0.8),
             sinceTs,
             aggregation: "max",
+            minDaysForForecast: 21,
             includeConePoints: includeCone,
           })
         : null;
@@ -795,6 +808,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             limit: effectiveLimit,
             sinceTs,
             aggregation: "max",
+            granularity: "auto",
+            minHoursForForecast: 6,
+            minDaysForForecast: 3,
             includeConePoints: includeCone,
           })
         : null;
@@ -908,6 +924,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit,
           sinceTs,
           aggregation: "last",
+          minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
       : null;
@@ -1067,14 +1084,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const rate = s.temp_bytes_per_sec ?? null;
     const warnThreshold = 50 * 1024 ** 2; // 50 MiB/s sustained spill
     const util = pct(rate, warnThreshold);
-    const forecast = ts.temp_bytes_per_sec_daily_max?.length
-      ? forecastTimeToLimit(ts.temp_bytes_per_sec_daily_max, {
-          limit: warnThreshold,
-          sinceTs,
-          aggregation: "max",
-          includeConePoints: includeCone,
-        })
-      : null;
+    // Bursty spill rate is a queueing/workload cliff, not a multi-year linear trend.
+    const forecast: ForecastResult | null = null;
 
     let status: ItemStatus = "unknown";
     if (rate !== null) {
@@ -1229,6 +1240,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
               softLimit: sharedBuf ?? Math.round(ramLimit * 0.75),
               sinceTs,
               aggregation: "last",
+              minDaysForForecast: 14,
               includeConePoints: includeCone,
             })
           : null;
@@ -1443,6 +1455,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           limit: 85,
           sinceTs,
           aggregation: "max",
+          minDaysForForecast: 21,
           includeConePoints: includeCone,
         })
       : null;
@@ -1520,14 +1533,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         lagBytes !== null || bigTables > 0
           ? `Max standby replay lag: ${lagBytes !== null ? formatGiB(lagBytes) : "n/a"} (${lagSec !== null ? `${lagSec.toFixed(1)}s` : "n/a"}); ${bigTables} table(s) >= 500 GiB.`
           : "No active streaming standbys or replay lag metrics available.",
-      forecast: ts.max_replay_lag_bytes_daily_max?.length
-        ? forecastTimeToLimit(ts.max_replay_lag_bytes_daily_max, {
-            limit: 5 * GIB,
-            sinceTs,
-            aggregation: "max",
-            includeConePoints: includeCone,
-          })
-        : null,
+      // Replay lag is a queueing/incident cliff (single-threaded apply stall), not linear multi-year drift.
+      forecast: null,
       precursors,
       evidence: { max_replay_lag_bytes: lagBytes, max_replay_lag_seconds: lagSec, tables_gte_500gib: bigTables },
       reclaim_simulation: null,
@@ -1569,14 +1576,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         active !== null && maxW !== null
           ? `${active}/${maxW} autovacuum workers active (${util}%), ${blocked} blocked, max overdue factor=${overdue?.toFixed(1) ?? "n/a"}.`
           : "Autovacuum worker metrics not available.",
-      forecast: ts.autovacuum_workers_pct_daily_max?.length
-        ? forecastTimeToLimit(ts.autovacuum_workers_pct_daily_max, {
-            limit: 100,
-            sinceTs,
-            aggregation: "max",
-            includeConePoints: includeCone,
-          })
-        : null,
+      // Autovacuum saturation is a worker-pool queueing cliff, not linear multi-year drift.
+      forecast: null,
       precursors: [
         ...(blocked > 0
           ? [{ name: "Blocked autovacuum workers", current: blocked, threshold: 1, triggered: true }]

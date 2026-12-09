@@ -397,7 +397,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
   "early-history-4d": {
     name: "early-history-4d",
     description:
-      "Newly onboarded cluster with only 4 days of v4 history: proves honest <7d forecast gating (no fake calendar dates) while still surfacing instant Class C/D risks.",
+      "Newly onboarded cluster with only 4 days of v4 history: proves honest minimum-window forecast gating (no fake calendar dates) while still surfacing instant Class C/D risks.",
     input: {
       source: "monitoring_v4",
       project: "staging-new",

@@ -1,14 +1,24 @@
 /**
- * Regime-aware, zero-dependency time-series forecasting engine for Cliffs & Walls v2.
+ * Regime-aware, zero-dependency, calibrated time-series forecasting engine
+ * for PostgresAI Cliffs & Walls (v1).
  *
- * Design goals:
- *   1. Deterministic and fast (<1 ms per series) in Node/Bun/Browser.
- *   2. Honest uncertainty: 80% prediction intervals (p10 / p50 / p90), never fake dates
- *      when history is too short (<7 days) or trend is flat/declining.
- *   3. Regime-aware: automatically detects step-downs (vacuum freeze resets, DROP TABLE,
- *      pg_repack) and fits only the active post-changepoint regime.
- *   4. Outlier-resistant: uses Theil-Sen median slope + weekly day-of-week seasonal
- *      adjustment when >=28 days of history exist.
+ * Statistical foundations (no hand-tuned visual constants):
+ *   1. Multi-timescale windows: supports hourly fast-burn forecasting (e.g. 6h WAL
+ *      or 24h XID surge) and per-check daily minimums (14d monotonic walls, 21d
+ *      weekly-cyclic peaks, 28d+ seasonal peak envelope).
+ *   2. Two-sided changepoint detection: downward step-resets (VACUUM FREEZE,
+ *      DROP TABLE, pg_repack) AND BIC-gated piecewise-linear slope shifts
+ *      (sudden traffic/growth accelerations or decelerations).
+ *   3. Robust weekly seasonality: Theil-Sen preliminary detrending (outlier-safe)
+ *      with 4+ full weekly cycles (>=28d); restores the weekly peak lift when
+ *      forecasting Class B peak envelopes so weekday spikes are never under-predicted.
+ *   4. Calibrated autocorrelation-aware 80% prediction intervals:
+ *      - Monotonic / cumulative series ("last"): Random-Walk-with-Drift analytical
+ *        variance σ_Δ² · h · (1 + h / m) (Hyndman & Athanasopoulos §5.5).
+ *      - Trend-stationary peak series ("max"): linear trend prediction variance
+ *        with Bartlett AR(1) effective-sample-size inflation (1 + ρ₁) / (1 - ρ₁).
+ *   5. Exact cone ↔ ETA identity: p10 / p50 / p90 breach dates are solved by
+ *      inverting the exact same trajectory functions emitted in projected_points.
  */
 
 import type {
@@ -19,7 +29,9 @@ import type {
   TimeSeriesPoint,
 } from "./types";
 
+const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
+const MAX_FORECAST_DAYS = 365 * 10;
 
 /** One-sided 90% (80% two-sided) Student-t critical values by df */
 function tCritical80(df: number): number {
@@ -44,15 +56,21 @@ function median(values: number[]): number {
 }
 
 function addDaysIso(baseMs: number, days: number): string {
-  const clampedDays = Math.min(Math.max(0, Math.round(days)), 365 * 20);
-  return new Date(baseMs + clampedDays * MS_PER_DAY).toISOString().slice(0, 10);
+  const clampedDays = Math.min(Math.max(0, days), 365 * 20);
+  return new Date(baseMs + Math.round(clampedDays * MS_PER_DAY)).toISOString().slice(0, 10);
+}
+
+function roundDays(days: number): number {
+  if (days < 2) return Number(Math.max(0, days).toFixed(1));
+  return Math.round(days);
 }
 
 /**
- * Downsample raw points to at most one point per UTC day (using max or last).
+ * Downsample raw points to at most one point per bucket (UTC day or hour).
  */
-export function aggregateDaily(
+function aggregateByBucket(
   points: TimeSeriesPoint[],
+  bucketMs: number,
   mode: "max" | "last" = "max",
 ): TimeSeriesPoint[] {
   const sorted = points
@@ -62,14 +80,14 @@ export function aggregateDaily(
 
   const buckets = new Map<number, TimeSeriesPoint>();
   for (const p of sorted) {
-    const dayKey = Math.floor(p.ts / MS_PER_DAY) * MS_PER_DAY;
-    const prev = buckets.get(dayKey);
+    const key = Math.floor(p.ts / bucketMs) * bucketMs;
+    const prev = buckets.get(key);
     if (!prev) {
-      buckets.set(dayKey, { ts: p.ts, value: p.value });
+      buckets.set(key, { ts: p.ts, value: p.value });
     } else if (mode === "last") {
-      buckets.set(dayKey, { ts: p.ts, value: p.value });
+      buckets.set(key, { ts: p.ts, value: p.value });
     } else if (p.value > prev.value) {
-      buckets.set(dayKey, { ts: p.ts, value: p.value });
+      buckets.set(key, { ts: p.ts, value: p.value });
     }
   }
   return [...buckets.entries()]
@@ -78,87 +96,55 @@ export function aggregateDaily(
 }
 
 /**
- * Detect the latest major downward step-change (e.g., vacuum freeze reset,
- * DROP TABLE, pg_repack) and return only the active post-changepoint regime.
+ * Downsample raw points to at most one point per UTC day (using max or last).
  */
-export function sliceLatestRegime(
+export function aggregateDaily(
   points: TimeSeriesPoint[],
-  dropRatioThreshold = 0.15,
-): { regime: TimeSeriesPoint[]; changepointDetected: boolean; changepointDate: string | null } {
-  if (points.length < 3) {
-    return { regime: points, changepointDetected: false, changepointDate: null };
-  }
-
-  let cutIndex = 0;
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1].value;
-    const curr = points[i].value;
-    if (prev > 0 && curr < prev * (1 - dropRatioThreshold)) {
-      // Ignore single-point downward glitches that immediately rebound on the next day
-      const next = i + 1 < points.length ? points[i + 1].value : null;
-      if (next !== null && next >= prev * (1 - dropRatioThreshold)) {
-        continue;
-      }
-      cutIndex = i;
-    }
-  }
-
-  if (cutIndex > 0 && points.length - cutIndex >= 3) {
-    const regime = points.slice(cutIndex);
-    return {
-      regime,
-      changepointDetected: true,
-      changepointDate: new Date(regime[0].ts).toISOString().slice(0, 10),
-    };
-  }
-  return { regime: points, changepointDetected: false, changepointDate: null };
+  mode: "max" | "last" = "max",
+): TimeSeriesPoint[] {
+  return aggregateByBucket(points, MS_PER_DAY, mode);
 }
 
 /**
- * Remove additive day-of-week seasonality when >= 28 daily points exist.
+ * Downsample raw points to at most one point per UTC hour (using max or last).
  */
-function deseasonalizeWeekly(points: TimeSeriesPoint[]): {
-  adjusted: TimeSeriesPoint[];
-  applied: boolean;
-} {
-  if (points.length < 28) {
-    return { adjusted: points, applied: false };
+export function aggregateHourly(
+  points: TimeSeriesPoint[],
+  mode: "max" | "last" = "max",
+): TimeSeriesPoint[] {
+  return aggregateByBucket(points, MS_PER_HOUR, mode);
+}
+
+/**
+ * Robust scale estimator: max of 1.4826 * MAD and Winsorized RMS (clipped at 3 * MAD
+ * when MAD > 0) so a single outlier cannot blow up intervals, while quantized/stepped
+ * series with MAD = 0 still report real dispersion.
+ */
+function robustScale(residuals: number[], df: number): number {
+  const n = residuals.length;
+  if (n === 0) return 0;
+  const med = median(residuals);
+  const absDevs = residuals.map((r) => Math.abs(r - med));
+  const madSigma = 1.4826 * median(absDevs);
+
+  const clip = madSigma > 1e-12 ? 3 * madSigma : Number.POSITIVE_INFINITY;
+  let ss = 0;
+  for (const r of residuals) {
+    const dev = r - med;
+    const w = Math.max(-clip, Math.min(clip, dev));
+    ss += w * w;
   }
-
-  // First estimate rough linear trend via endpoints to center residuals
-  const first = points[0];
-  const last = points[points.length - 1];
-  const spanDays = Math.max(1, (last.ts - first.ts) / MS_PER_DAY);
-  const roughSlope = (last.value - first.value) / spanDays;
-
-  const dowResiduals: number[][] = Array.from({ length: 7 }, () => []);
-  for (const p of points) {
-    const d = (p.ts - first.ts) / MS_PER_DAY;
-    const resid = p.value - (first.value + roughSlope * d);
-    const dow = new Date(p.ts).getUTCDay();
-    dowResiduals[dow].push(resid);
-  }
-
-  const dowMedians = dowResiduals.map((arr) => (arr.length >= 2 ? median(arr) : 0));
-  const meanEffect = dowMedians.reduce((a, b) => a + b, 0) / 7;
-  const seasonal = dowMedians.map((m) => m - meanEffect);
-
-  const adjusted = points.map((p) => {
-    const dow = new Date(p.ts).getUTCDay();
-    return { ts: p.ts, value: p.value - seasonal[dow] };
-  });
-
-  return { adjusted, applied: true };
+  const winSigma = Math.sqrt(ss / Math.max(1, df));
+  return Math.max(madSigma, winSigma);
 }
 
 /**
  * Compute Theil-Sen median slope (units per day) and median intercept.
  * Uses pairwise slopes; caps O(N^2) work cleanly for series > 120 points by striding.
  */
-function theilSenSlope(points: TimeSeriesPoint[], t0Ms: number): {
+function theilSenCore(points: TimeSeriesPoint[], t0Ms: number): {
   slopePerDay: number;
   intercept: number;
-  slopeSe: number;
 } {
   const n = points.length;
   const xs = points.map((p) => (p.ts - t0Ms) / MS_PER_DAY);
@@ -178,23 +164,258 @@ function theilSenSlope(points: TimeSeriesPoint[], t0Ms: number): {
   const slopePerDay = slopes.length > 0 ? median(slopes) : 0;
   const intercepts = xs.map((x, idx) => ys[idx] - slopePerDay * x);
   const intercept = median(intercepts);
+  return { slopePerDay, intercept };
+}
 
-  // Estimate slope standard error from residual variance around the robust line
+/**
+ * Solve 3x3 linear system A * x = b via Gaussian elimination with partial pivoting.
+ */
+function solve3x3(A: number[][], b: number[]): number[] | null {
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    for (let row = col + 1; row < 3; row++) {
+      if (Math.abs(M[row][col]) > Math.abs(M[pivot][col])) pivot = row;
+    }
+    if (Math.abs(M[pivot][col]) < 1e-12) return null;
+    if (pivot !== col) [M[col], M[pivot]] = [M[pivot], M[col]];
+    const div = M[col][col];
+    for (let j = col; j < 4; j++) M[col][j] /= div;
+    for (let row = 0; row < 3; row++) {
+      if (row === col) continue;
+      const factor = M[row][col];
+      for (let j = col; j < 4; j++) M[row][j] -= factor * M[col][j];
+    }
+  }
+  return [M[0][3], M[1][3], M[2][3]];
+}
+
+/**
+ * BIC-gated continuous piecewise-linear (hinge) slope-shift detector.
+ * Detects BOTH upward accelerations (e.g. new backfill / traffic jump) and
+ * downward decelerations without breaking on noise or single outliers.
+ */
+function detectSlopeShiftBic(
+  points: TimeSeriesPoint[],
+  minSegmentLen = 5,
+): { cutIndex: number; direction: "acceleration" | "deceleration" } | null {
+  const n = points.length;
+  if (n < minSegmentLen * 2 + 1) return null;
+
+  const t0 = points[0].ts;
+  const xs = points.map((p) => (p.ts - t0) / MS_PER_DAY);
+  const ys = points.map((p) => p.value);
+
+  // Single-line OLS RSS
   const xMean = xs.reduce((a, b) => a + b, 0) / n;
+  const yMean = ys.reduce((a, b) => a + b, 0) / n;
   let sxx = 0;
-  let rss = 0;
+  let sxy = 0;
   for (let i = 0; i < n; i++) {
     const dx = xs[i] - xMean;
     sxx += dx * dx;
-    const err = ys[i] - (intercept + slopePerDay * xs[i]);
-    rss += err * err;
+    sxy += dx * (ys[i] - yMean);
+  }
+  if (sxx <= 1e-9) return null;
+  const b0 = sxy / sxx;
+  const a0 = yMean - b0 * xMean;
+  let rss1 = 0;
+  for (let i = 0; i < n; i++) {
+    const err = ys[i] - (a0 + b0 * xs[i]);
+    rss1 += err * err;
+  }
+  const yScale = Math.max(1e-9, Math.abs(yMean), Math.sqrt(rss1 / n));
+  const rssFloor = (yScale * 1e-6) ** 2 * n;
+  if (rss1 <= rssFloor * 4) return null;
+
+  // Penalty for adding 1 knot + 1 slope change (2 extra parameters): 2 * ln(n)
+  const bicPenalty = 2 * Math.log(n);
+  // Strong Bayesian evidence threshold (Kass & Raftery: >6 strong, >10 very strong)
+  const MIN_DELTA_BIC = 8;
+
+  let bestDeltaBic = MIN_DELTA_BIC;
+  let bestCut = -1;
+  let bestDir: "acceleration" | "deceleration" = "acceleration";
+
+  for (let k = minSegmentLen; k <= n - minSegmentLen; k++) {
+    const xk = xs[k];
+    // Design columns: [1, x - xk, max(0, x - xk)]
+    let s00 = 0, s01 = 0, s02 = 0, s11 = 0, s12 = 0, s22 = 0;
+    let t0y = 0, t1y = 0, t2y = 0;
+    for (let i = 0; i < n; i++) {
+      const u = xs[i] - xk;
+      const v = u > 0 ? u : 0;
+      const y = ys[i];
+      s00 += 1;
+      s01 += u;
+      s02 += v;
+      s11 += u * u;
+      s12 += u * v;
+      s22 += v * v;
+      t0y += y;
+      t1y += u * y;
+      t2y += v * y;
+    }
+    const beta = solve3x3(
+      [
+        [s00, s01, s02],
+        [s01, s11, s12],
+        [s02, s12, s22],
+      ],
+      [t0y, t1y, t2y],
+    );
+    if (!beta) continue;
+    const [a, bBefore, bDelta] = beta;
+    const bAfter = bBefore + bDelta;
+
+    let rss2 = 0;
+    for (let i = 0; i < n; i++) {
+      const u = xs[i] - xk;
+      const pred = a + bBefore * u + (u > 0 ? bDelta * u : 0);
+      const err = ys[i] - pred;
+      rss2 += err * err;
+    }
+    const deltaBic = n * Math.log(Math.max(rss1, rssFloor) / Math.max(rss2, rssFloor)) - bicPenalty;
+    if (deltaBic <= bestDeltaBic) continue;
+
+    // Require a material slope shift (at least 50% change or sign flip into growth)
+    const refSlope = Math.max(Math.abs(bBefore), (yScale * 0.001) / Math.max(1, xs[n - 1] - xs[0]));
+    const materialChange =
+      Math.abs(bDelta) >= 0.5 * refSlope || (bBefore <= 0 && bAfter > refSlope);
+    if (!materialChange) continue;
+
+    bestDeltaBic = deltaBic;
+    bestCut = k;
+    bestDir = bDelta > 0 ? "acceleration" : "deceleration";
   }
 
-  const df = Math.max(1, n - 2);
-  const sigma2 = rss / df;
-  const slopeSe = sxx > 1e-9 ? Math.sqrt(sigma2 / sxx) : 0;
+  return bestCut > 0 ? { cutIndex: bestCut, direction: bestDir } : null;
+}
 
-  return { slopePerDay, intercept, slopeSe };
+/**
+ * Detect the latest major regime change:
+ *   1. Downward step-reset (e.g., VACUUM FREEZE, DROP TABLE, pg_repack) for monotonic series.
+ *   2. Two-sided BIC piecewise-linear slope shift (upward acceleration or deceleration).
+ */
+export function sliceLatestRegime(
+  points: TimeSeriesPoint[],
+  dropRatioThreshold = 0.15,
+  opts?: { detectStepDrops?: boolean; detectSlopeShifts?: boolean },
+): {
+  regime: TimeSeriesPoint[];
+  changepointDetected: boolean;
+  changepointDate: string | null;
+  changepointKind?: "reset" | "acceleration" | "deceleration";
+} {
+  if (points.length < 3) {
+    return { regime: points, changepointDetected: false, changepointDate: null };
+  }
+
+  const detectStepDrops = opts?.detectStepDrops ?? true;
+  const detectSlopeShifts = opts?.detectSlopeShifts ?? true;
+
+  let regime = points;
+  let changepointDetected = false;
+  let changepointDate: string | null = null;
+  let changepointKind: "reset" | "acceleration" | "deceleration" | undefined;
+
+  if (detectStepDrops) {
+    let cutIndex = 0;
+    for (let i = 1; i < points.length; i++) {
+      const prev = points[i - 1].value;
+      const curr = points[i].value;
+      if (prev > 0 && curr < prev * (1 - dropRatioThreshold)) {
+        // Ignore single-point downward glitches that immediately rebound on the next sample
+        const next = i + 1 < points.length ? points[i + 1].value : null;
+        if (next !== null && next >= prev * (1 - dropRatioThreshold)) {
+          continue;
+        }
+        cutIndex = i;
+      }
+    }
+    if (cutIndex > 0 && points.length - cutIndex >= 3) {
+      regime = points.slice(cutIndex);
+      changepointDetected = true;
+      changepointDate = new Date(regime[0].ts).toISOString().slice(0, 10);
+      changepointKind = "reset";
+    }
+  }
+
+  if (detectSlopeShifts && regime.length >= 11) {
+    const shift = detectSlopeShiftBic(regime, 5);
+    if (shift && regime.length - shift.cutIndex >= 5) {
+      regime = regime.slice(shift.cutIndex);
+      changepointDetected = true;
+      changepointDate = new Date(regime[0].ts).toISOString().slice(0, 10);
+      changepointKind = shift.direction;
+    }
+  }
+
+  return {
+    regime,
+    changepointDetected,
+    changepointDate,
+    ...(changepointKind ? { changepointKind } : {}),
+  };
+}
+
+/**
+ * Remove additive day-of-week seasonality when >= 28 daily points (4 full weeks) exist.
+ * Uses Theil-Sen median slope for outlier-resistant preliminary detrending, and
+ * returns `peakSeasonalLift` so Class B peak forecasts never under-predict weekday peaks.
+ */
+function deseasonalizeWeekly(points: TimeSeriesPoint[]): {
+  adjusted: TimeSeriesPoint[];
+  applied: boolean;
+  peakSeasonalLift: number;
+} {
+  if (points.length < 28) {
+    return { adjusted: points, applied: false, peakSeasonalLift: 0 };
+  }
+
+  const t0 = points[0].ts;
+  const { slopePerDay, intercept } = theilSenCore(points, t0);
+
+  const dowResiduals: number[][] = Array.from({ length: 7 }, () => []);
+  for (const p of points) {
+    const d = (p.ts - t0) / MS_PER_DAY;
+    const resid = p.value - (intercept + slopePerDay * d);
+    const dow = new Date(p.ts).getUTCDay();
+    dowResiduals[dow].push(resid);
+  }
+
+  const dowMedians = dowResiduals.map((arr) => (arr.length >= 2 ? median(arr) : 0));
+  const meanEffect = dowMedians.reduce((a, b) => a + b, 0) / 7;
+  const seasonal = dowMedians.map((m) => m - meanEffect);
+  const peakSeasonalLift = Math.max(0, ...seasonal);
+
+  const adjusted = points.map((p) => {
+    const dow = new Date(p.ts).getUTCDay();
+    return { ts: p.ts, value: p.value - seasonal[dow] };
+  });
+
+  return { adjusted, applied: true, peakSeasonalLift };
+}
+
+/**
+ * Solve `fn(d) = target` on `[lo, hi]` using bisection (strictly/weakly increasing fn).
+ */
+function bisectCrossing(
+  fn: (days: number) => number,
+  target: number,
+  lo: number,
+  hi: number,
+): number | null {
+  if (fn(lo) >= target) return lo;
+  if (fn(hi) < target) return null;
+  let a = lo;
+  let b = hi;
+  for (let iter = 0; iter < 48; iter++) {
+    const mid = 0.5 * (a + b);
+    if (fn(mid) >= target) b = mid;
+    else a = mid;
+  }
+  return b;
 }
 
 export interface ForecastOptions {
@@ -204,12 +425,16 @@ export interface ForecastOptions {
   softLimit?: number | null;
   /** Optional manual baseline override (Unix ms) — ignores samples before this timestamp */
   sinceTs?: number | null;
-  /** Daily aggregation mode ("max" for peak/saturation, "last" for monotonic counters) */
+  /** Bucket aggregation mode ("max" for peak/saturation, "last" for monotonic counters) */
   aggregation?: "max" | "last";
+  /** Sampling granularity: "daily" (default), "hourly", or "auto" (uses hourly for sub-day fast-burn) */
+  granularity?: "auto" | "daily" | "hourly";
   /** Whether to detect step-down changepoints (default: true for "last", false for "max" weekly-cyclic peaks) */
   detectChangepoint?: boolean;
-  /** Minimum regime days before emitting a calendar ETA (default: 7) */
+  /** Minimum daily regime span before emitting a calendar ETA (default: 7; overridden per check in evaluator) */
   minDaysForForecast?: number;
+  /** Minimum hourly span when running in hourly fast-burn mode (default: 6h) */
+  minHoursForForecast?: number;
   /** Whether to include projected cone points for charting */
   includeConePoints?: boolean;
   /** Horizon in days for projected cone points (default: 180) */
@@ -223,17 +448,25 @@ export function forecastTimeToLimit(
   rawPoints: TimeSeriesPoint[],
   opts: ForecastOptions,
 ): ForecastResult {
-  const filteredRaw = opts.sinceTs
+  const filteredRaw = (opts.sinceTs
     ? rawPoints.filter((p) => p.ts >= opts.sinceTs!)
-    : rawPoints;
-  const daily = aggregateDaily(filteredRaw, opts.aggregation ?? "max");
-  const minDays = opts.minDaysForForecast ?? 7;
+    : rawPoints
+  )
+    .filter((p) => Number.isFinite(p.ts) && Number.isFinite(p.value))
+    .sort((a, b) => a.ts - b.ts);
 
-  if (daily.length === 0) {
+  const aggMode = opts.aggregation ?? "max";
+  const minDays = opts.minDaysForForecast ?? 7;
+  const minHours = opts.minHoursForForecast ?? 6;
+  const requestedGran = opts.granularity ?? "daily";
+
+  if (filteredRaw.length === 0) {
     return {
       history_days: 0,
       regime_days: 0,
       sample_count: 0,
+      min_days_required: minDays,
+      granularity: requestedGran === "hourly" ? "hourly" : "daily",
       changepoint_detected: false,
       changepoint_date: null,
       seasonal_adjusted: false,
@@ -251,41 +484,84 @@ export function forecastTimeToLimit(
     };
   }
 
+  // Decide hourly vs daily granularity
+  let useHourly = requestedGran === "hourly";
+  if (requestedGran === "auto") {
+    const rawSpanHours = (filteredRaw[filteredRaw.length - 1].ts - filteredRaw[0].ts) / MS_PER_HOUR;
+    const hourlyCandidate = aggregateHourly(filteredRaw, aggMode);
+    if (rawSpanHours < minDays * 24 && hourlyCandidate.length >= 4) {
+      const gaps: number[] = [];
+      for (let i = 1; i < hourlyCandidate.length; i++) {
+        gaps.push((hourlyCandidate[i].ts - hourlyCandidate[i - 1].ts) / MS_PER_HOUR);
+      }
+      if (median(gaps) <= 6) {
+        useHourly = true;
+      }
+    }
+  }
+
+  const series = useHourly
+    ? aggregateHourly(filteredRaw, aggMode)
+    : aggregateDaily(filteredRaw, aggMode);
+  const stepMs = useHourly ? MS_PER_HOUR : MS_PER_DAY;
+  const stepDays = stepMs / MS_PER_DAY;
+
   const historyDays = Math.max(
     0,
-    Math.round((daily[daily.length - 1].ts - daily[0].ts) / MS_PER_DAY),
+    useHourly
+      ? Number(((series[series.length - 1].ts - series[0].ts) / MS_PER_DAY).toFixed(2))
+      : Math.round((series[series.length - 1].ts - series[0].ts) / MS_PER_DAY),
   );
-  const detectCp = opts.detectChangepoint ?? (opts.aggregation ?? "max") === "last";
-  const { regime, changepointDetected, changepointDate } = detectCp
-    ? sliceLatestRegime(daily)
-    : { regime: daily, changepointDetected: false, changepointDate: null };
-  const regimeDays = Math.max(
-    0,
-    Math.round((regime[regime.length - 1].ts - regime[0].ts) / MS_PER_DAY),
-  );
+
+  // Regime / changepoint slicing:
+  // - Monotonic ("last") runs both step-drop resets AND BIC slope-shift detection.
+  // - Weekly-cyclic ("max") skips step-drop resets (to avoid resetting on weekend dips)
+  //   and only checks BIC slope shifts after weekly deseasonalization when >=28d exist.
+  const detectStepDrops = opts.detectChangepoint ?? aggMode === "last";
+  const detectSlopeShifts = aggMode === "last";
+  const { regime, changepointDetected, changepointDate, changepointKind } =
+    sliceLatestRegime(series, 0.15, { detectStepDrops, detectSlopeShifts });
+
+  const regimeSpanMs = Math.max(0, regime[regime.length - 1].ts - regime[0].ts);
+  const regimeHours = regimeSpanMs / MS_PER_HOUR;
+  const regimeDays = useHourly
+    ? Number((regimeSpanMs / MS_PER_DAY).toFixed(2))
+    : Math.round(regimeSpanMs / MS_PER_DAY);
 
   const lastPt = regime[regime.length - 1];
   const currentValue = lastPt.value;
 
+  // Data quality gating aligned to the check's timescale
   let dataQuality: DataQuality = "insufficient";
-  if (regimeDays >= 30 && regime.length >= 20) {
-    dataQuality = "high";
-  } else if (regimeDays >= 14 && regime.length >= 10) {
-    dataQuality = "medium";
-  } else if (regimeDays >= minDays && regime.length >= 4) {
-    dataQuality = "early";
+  if (useHourly) {
+    if (regimeHours >= minHours && regime.length >= 4) {
+      dataQuality = "early";
+    }
+  } else {
+    const medDays = Math.max(14, minDays);
+    const highDays = Math.max(30, minDays);
+    if (regimeDays >= highDays && regime.length >= 20) {
+      dataQuality = "high";
+    } else if (regimeDays >= medDays && regime.length >= Math.min(10, medDays)) {
+      dataQuality = "medium";
+    } else if (regimeDays >= minDays && regime.length >= 4) {
+      dataQuality = "early";
+    }
   }
 
+  // Already breached
   if (currentValue >= opts.limit) {
     let slopeAtLimit: number | null = null;
     if (dataQuality !== "insufficient") {
-      const ts = theilSenSlope(regime, regime[0].ts);
-      if (Number.isFinite(ts.slopePerDay)) slopeAtLimit = ts.slopePerDay;
+      const ts = theilSenCore(regime, regime[0].ts);
+      if (Number.isFinite(ts.slopePerDay)) slopeAtLimit = Number(ts.slopePerDay.toPrecision(4));
     }
     return {
       history_days: historyDays,
       regime_days: regimeDays,
       sample_count: regime.length,
+      min_days_required: useHourly ? Number((minHours / 24).toFixed(2)) : minDays,
+      granularity: useHourly ? "hourly" : "daily",
       changepoint_detected: changepointDetected,
       changepoint_date: changepointDate,
       seasonal_adjusted: false,
@@ -303,15 +579,21 @@ export function forecastTimeToLimit(
     };
   }
 
+  // Insufficient history -> honest refusal, never a fake crossing date
   if (dataQuality === "insufficient") {
     const roughSlope =
-      regimeDays > 0
-        ? (lastPt.value - regime[0].value) / Math.max(1, regimeDays)
+      regimeSpanMs > 0
+        ? (lastPt.value - regime[0].value) / Math.max(stepDays, regimeSpanMs / MS_PER_DAY)
         : null;
+    const reqText = useHourly
+      ? `at least ${minHours} hours of hourly history (have ${Math.round(regimeHours)}h, ${regime.length} samples)`
+      : `at least ${minDays} days of continuous post-reset history (have ${regimeDays}d, ${regime.length} daily samples)`;
     return {
       history_days: historyDays,
       regime_days: regimeDays,
       sample_count: regime.length,
+      min_days_required: useHourly ? Number((minHours / 24).toFixed(2)) : minDays,
+      granularity: useHourly ? "hourly" : "daily",
       changepoint_detected: changepointDetected,
       changepoint_date: changepointDate,
       seasonal_adjusted: false,
@@ -325,38 +607,120 @@ export function forecastTimeToLimit(
       breach_date_p90: null,
       days_to_soft_limit_p50: null,
       soft_breach_date_p50: null,
-      confidence_note: `Need at least ${minDays} days of continuous post-reset history (have ${regimeDays}d, ${regime.length} daily samples).`,
+      confidence_note: `Need ${reqText}.`,
     };
   }
 
-  const { adjusted, applied: seasonalAdjusted } = deseasonalizeWeekly(regime);
+  // Weekly deseasonalization (>=28 daily samples)
+  const { adjusted, applied: seasonalAdjusted, peakSeasonalLift } = useHourly
+    ? { adjusted: regime, applied: false, peakSeasonalLift: 0 }
+    : deseasonalizeWeekly(regime);
+
   const t0 = adjusted[0].ts;
-  const { slopePerDay, slopeSe } = theilSenSlope(adjusted, t0);
+  const { slopePerDay, intercept } = theilSenCore(adjusted, t0);
 
-  const df = Math.max(1, adjusted.length - 2);
+  // Baseline level:
+  // - For Class B weekly-cyclic peaks ("max") with seasonal adjustment, project the
+  //   weekly peak envelope (deseasonalized level + peak weekday lift) so weekday
+  //   breaches are never under-predicted on a quiet weekend day.
+  // - For monotonic ("last") or hourly fast-burn, start at exact currentValue.
+  const baseLevel =
+    aggMode === "max" && seasonalAdjusted
+      ? Math.max(currentValue, adjusted[adjusted.length - 1].value + peakSeasonalLift)
+      : currentValue;
+
+  // Calibrated prediction standard error SE(d) at horizon d days ahead
+  const n = adjusted.length;
+  let seAtDays: (d: number) => number;
+  let df: number;
+  let modelName: "drift_rw" | "ar1_trend" | "hourly_burn";
+
+  if (aggMode === "last" || useHourly) {
+    // Random-Walk-with-Drift analytical prediction interval (Hyndman & Athanasopoulos §5.5):
+    //   Var(Y_{T+h} - Yhat_{T+h}) = sigma_delta^2 * h * (1 + h / m)
+    // where h = d / stepDays is horizon in steps and m = number of observed increments.
+    modelName = useHourly ? "hourly_burn" : "drift_rw";
+    const slopePerStep = slopePerDay * stepDays;
+    const normResids: number[] = [];
+    for (let i = 1; i < n; i++) {
+      const dtSteps = Math.max(1e-3, (adjusted[i].ts - adjusted[i - 1].ts) / stepMs);
+      const dy = adjusted[i].value - adjusted[i - 1].value;
+      // Variance-stabilized increment residual: E[(dy - mu*dt)^2 / dt] = sigma_delta^2
+      normResids.push((dy - slopePerStep * dtSteps) / Math.sqrt(dtSteps));
+    }
+    const m = Math.max(1, normResids.length);
+    df = Math.max(1, m - 1);
+    const sigmaDelta = robustScale(normResids, df);
+    seAtDays = (d: number) => {
+      if (d <= 0 || sigmaDelta <= 0) return 0;
+      const h = d / stepDays;
+      return sigmaDelta * Math.sqrt(h * (1 + h / m));
+    };
+  } else {
+    // Trend-stationary peak series ("max"): linear trend + Bartlett AR(1) effective sample size
+    //   Var(Y_{T+h} - Yhat_{T+h}) = sigma_e^2 * ((1 + rho1) / (1 - rho1)) * (1 + 1/n + (x_h - xbar)^2 / Sxx)
+    modelName = "ar1_trend";
+    const xs = adjusted.map((p) => (p.ts - t0) / MS_PER_DAY);
+    const xMean = xs.reduce((a, b) => a + b, 0) / n;
+    let sxx = 0;
+    const resids: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const dx = xs[i] - xMean;
+      sxx += dx * dx;
+      resids.push(adjusted[i].value - (intercept + slopePerDay * xs[i]));
+    }
+    df = Math.max(1, n - 2);
+    const sigmaE = robustScale(resids, df);
+
+    // Lag-1 residual autocorrelation (clamped to [0, 0.85] to avoid runaway inflation on tiny n)
+    let num = 0;
+    let den = 0;
+    for (let i = 1; i < n; i++) {
+      num += resids[i] * resids[i - 1];
+      den += resids[i] * resids[i];
+    }
+    const rho1 = den > 1e-12 ? Math.max(0, Math.min(0.85, num / den)) : 0;
+    const ar1Inflation = (1 + rho1) / (1 - rho1);
+    const xLast = xs[n - 1];
+
+    seAtDays = (d: number) => {
+      if (d <= 0 || sigmaE <= 0) return 0;
+      const xH = xLast + d;
+      const lev = sxx > 1e-9 ? ((xH - xMean) * (xH - xMean)) / sxx : 0;
+      return sigmaE * Math.sqrt(ar1Inflation * (1 + 1 / n + lev));
+    };
+  }
+
   const t80 = tCritical80(df);
-  // Combine empirical slope SE with Prophet-style future trend-drift uncertainty:
-  // even a smooth historical trend has future growth-rate uncertainty that narrows
-  // as sqrt(regime_days) increases and widens with forecast horizon.
-  const futureDriftSe = Math.abs(slopePerDay) * 0.22 * Math.sqrt(30 / Math.max(7, regimeDays));
-  const totalSlopeSpread = Math.hypot(t80 * slopeSe, futureDriftSe);
-  const slopeHigh = slopePerDay + totalSlopeSpread; // faster burn -> earlier p10 breach
-  const slopeLow = slopePerDay - totalSlopeSpread; // slower burn -> later p90 breach
+  const evalP50 = (d: number) => Math.max(0, baseLevel + slopePerDay * d);
+  const evalUpper90 = (d: number) => Math.max(0, baseLevel + slopePerDay * d + t80 * seAtDays(d));
+  const evalLower10 = (d: number) => Math.max(0, baseLevel + slopePerDay * d - t80 * seAtDays(d));
 
-  const remaining = Math.max(0, opts.limit - currentValue);
-  const MAX_DAYS = 365 * 10;
+  // Solve crossing times from the EXACT SAME trajectory functions drawn in the cone!
+  let daysP50: number | null = null;
+  let daysP10: number | null = null;
+  let daysP90: number | null = null;
 
-  const daysP50 =
-    slopePerDay > 0 ? Math.min(MAX_DAYS, Math.round(remaining / slopePerDay)) : null;
-  const daysP10 =
-    slopeHigh > 0 ? Math.min(MAX_DAYS, Math.round(remaining / slopeHigh)) : null;
-  const daysP90 =
-    slopeLow > 0 ? Math.min(MAX_DAYS, Math.round(remaining / slopeLow)) : null;
+  if (slopePerDay > 0) {
+    const rawP50 = Math.max(0, (opts.limit - baseLevel) / slopePerDay);
+    daysP50 = Math.min(MAX_FORECAST_DAYS, roundDays(rawP50));
+
+    const rawP10 = bisectCrossing(evalUpper90, opts.limit, 0, Math.min(MAX_FORECAST_DAYS, Math.max(rawP50, 1)));
+    daysP10 = rawP10 !== null ? Math.min(daysP50, roundDays(rawP10)) : daysP50;
+
+    // Lower 10th-percentile curve is strictly convex for both Drift-RW and AR(1) trend;
+    // it crosses `limit` at most once on [rawP50, MAX_FORECAST_DAYS].
+    const loStart = Math.min(MAX_FORECAST_DAYS, rawP50);
+    const rawP90 = bisectCrossing(evalLower10, opts.limit, loStart, MAX_FORECAST_DAYS);
+    daysP90 = rawP90 !== null ? Math.max(daysP50, Math.min(MAX_FORECAST_DAYS, roundDays(rawP90))) : null;
+  }
 
   let daysSoftP50: number | null = null;
   if (opts.softLimit && opts.softLimit > 0) {
-    if (currentValue >= opts.softLimit) daysSoftP50 = 0;
-    else if (slopePerDay > 0) daysSoftP50 = Math.min(MAX_DAYS, Math.round((opts.softLimit - currentValue) / slopePerDay));
+    if (baseLevel >= opts.softLimit) daysSoftP50 = 0;
+    else if (slopePerDay > 0) {
+      daysSoftP50 = Math.min(MAX_FORECAST_DAYS, roundDays((opts.softLimit - baseLevel) / slopePerDay));
+    }
   }
 
   let observedPoints: ObservedSeriesPoint[] | undefined;
@@ -367,36 +731,55 @@ export function forecastTimeToLimit(
       ts: p.ts,
       value: p.value,
     }));
-    const horizon = opts.coneHorizonDays ?? 180;
-    const stepDays = Math.max(1, Math.round(horizon / 18));
+    const defaultHorizon = useHourly
+      ? Math.max(3, Math.min(opts.coneHorizonDays ?? 180, Math.ceil((daysP50 ?? 7) * 2)))
+      : (opts.coneHorizonDays ?? 180);
+    const step = Math.max(useHourly ? 0.25 : 1, defaultHorizon / 18);
     projectedPoints = [];
-    for (let d = stepDays; d <= horizon; d += stepDays) {
-      const ts = lastPt.ts + d * MS_PER_DAY;
-      const p50Val = Math.max(0, currentValue + slopePerDay * d);
-      // Prophet-style widening fan: future changepoint uncertainty grows super-linearly with horizon
-      const fanSpread = totalSlopeSpread * d * (1 + 0.35 * Math.sqrt(d / 90));
+    for (let i = 1; i <= 18; i++) {
+      const d = Number((i * step).toFixed(2));
+      const ts = lastPt.ts + Math.round(d * MS_PER_DAY);
       projectedPoints.push({
         date: addDaysIso(lastPt.ts, d),
         ts,
-        p10: Math.max(0, p50Val - fanSpread),
-        p50: p50Val,
-        p90: Math.max(0, p50Val + fanSpread),
+        p10: evalLower10(d),
+        p50: evalP50(d),
+        p90: evalUpper90(d),
       });
     }
   }
 
   const parts: string[] = [];
+  if (modelName === "hourly_burn") parts.push(`hourly fast-burn (${Math.round(regimeHours)}h)`);
+  else if (modelName === "drift_rw") parts.push("drift random-walk 80% interval");
+  else parts.push("AR(1)-adjusted peak trend 80% interval");
+
   if (opts.sinceTs) parts.push(`baseline pinned from ${new Date(opts.sinceTs).toISOString().slice(0, 10)}`);
-  if (changepointDetected) parts.push(`post-reset regime since ${changepointDate} (${regimeDays}d)`);
-  else parts.push(`${regimeDays}d history`);
-  if (seasonalAdjusted) parts.push("weekly seasonality adjusted");
+  if (changepointDetected) {
+    const kindLabel =
+      changepointKind === "acceleration"
+        ? "growth acceleration"
+        : changepointKind === "deceleration"
+          ? "growth slowdown"
+          : "post-reset regime";
+    parts.push(`${kindLabel} since ${changepointDate} (${regimeDays}d)`);
+  } else if (!useHourly) {
+    parts.push(`${regimeDays}d history`);
+  }
+  if (seasonalAdjusted) {
+    parts.push(aggMode === "max" ? "weekly peak envelope adjusted" : "weekly seasonality adjusted");
+  }
   if (slopePerDay <= 0) parts.push("flat or declining trend — no crossing projected");
-  else if (daysP50 !== null && daysP50 >= MAX_DAYS) parts.push(">10 years at current growth rate");
+  else if (daysP50 !== null && daysP50 >= MAX_FORECAST_DAYS) parts.push(">10 years at current growth rate");
+  else if (daysP50 !== null && daysP90 === null) parts.push("80% lower bound does not cross within 10y");
 
   return {
     history_days: historyDays,
     regime_days: regimeDays,
     sample_count: regime.length,
+    min_days_required: useHourly ? Number((minHours / 24).toFixed(2)) : minDays,
+    granularity: useHourly ? "hourly" : "daily",
+    model_name: modelName,
     changepoint_detected: changepointDetected,
     changepoint_date: changepointDate,
     seasonal_adjusted: seasonalAdjusted,

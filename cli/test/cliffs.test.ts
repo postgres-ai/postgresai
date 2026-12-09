@@ -270,4 +270,115 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     const w1 = rep.items.find((i) => i.id === "W1_total_storage")!;
     expect(w1.reclaim_simulation?.options.some((o) => o.id === "drop_invalid_indexes")).toBe(true);
   });
+
+  test("hourly fast-burn mode forecasts rapid WAL fill within 6+ hours without waiting 7 days", () => {
+    const HOUR_MS = 3_600_000;
+    // 12 hourly samples growing 4 GiB/hour from 10 GiB toward 100 GiB -> 46 GiB left (~11.5h = 0.5d)
+    const hourlyPts: TimeSeriesPoint[] = Array.from({ length: 12 }, (_, h) => ({
+      ts: BASE_TS + h * HOUR_MS,
+      value: (10 + h * 4) * GIB + (h % 2 === 0 ? 0.2 * GIB : -0.2 * GIB),
+    }));
+    const res = forecastTimeToLimit(hourlyPts, {
+      limit: 100 * GIB,
+      aggregation: "max",
+      granularity: "auto",
+      minHoursForForecast: 6,
+      minDaysForForecast: 3,
+      includeConePoints: true,
+    });
+    expect(res.granularity).toBe("hourly");
+    expect(res.model_name).toBe("hourly_burn");
+    expect(res.data_quality).toBe("early");
+    expect(res.days_to_limit_p50).not.toBeNull();
+    expect(res.days_to_limit_p50!).toBeGreaterThan(0.3);
+    expect(res.days_to_limit_p50!).toBeLessThan(0.8);
+    expect(res.days_to_limit_p10!).toBeLessThanOrEqual(res.days_to_limit_p50!);
+  });
+
+  test("BIC two-sided changepoint detects sudden upward growth acceleration", () => {
+    // 20 days flat at 10 TiB (+5 GiB/day), then 10 days jumping +200 GiB/day
+    const flat = Array.from({ length: 20 }, (_, i) => 10 * TIB + i * 5 * GIB);
+    const base = flat[flat.length - 1];
+    const surge = Array.from({ length: 10 }, (_, i) => base + (i + 1) * 200 * GIB);
+    const res = forecastTimeToLimit(makeDailySeries([...flat, ...surge]), {
+      limit: 64 * TIB,
+      aggregation: "last",
+      minDaysForForecast: 7,
+    });
+    expect(res.changepoint_detected).toBe(true);
+    expect(res.slope_per_day!).toBeGreaterThan(180 * GIB);
+    expect(res.slope_per_day!).toBeLessThan(220 * GIB);
+    expect(res.confidence_note).toContain("growth acceleration");
+  });
+
+  test("enforces per-check minimum data windows and drops linear multi-year forecasts on queueing cliffs", () => {
+    // 10 days of daily history: enough for W4 (7d) and W9 (3d), NOT enough for W1 (14d) or W6 (21d)
+    const rep = evaluateCliffsAndWalls({
+      ...baseInput,
+      series: {
+        total_db_bytes: makeDailySeries(Array.from({ length: 11 }, (_, i) => 40 * TIB + i * 100 * GIB)),
+        max_xid_age: makeDailySeries(Array.from({ length: 11 }, (_, i) => 200e6 + i * 15e6)),
+        total_connections_daily_max: makeDailySeries(Array.from({ length: 15 }, (_, i) => 200 + i * 5)),
+        pg_wal_bytes: makeDailySeries(Array.from({ length: 5 }, (_, i) => 10 * GIB + i * 5 * GIB)),
+        temp_bytes_per_sec_daily_max: makeDailySeries(Array.from({ length: 30 }, (_, i) => 10e6 + i * 1e6)),
+        max_replay_lag_bytes_daily_max: makeDailySeries(Array.from({ length: 30 }, (_, i) => 100e6 + i * 50e6)),
+        autovacuum_workers_pct_daily_max: makeDailySeries(Array.from({ length: 30 }, (_, i) => 40 + i)),
+      },
+    });
+    const byId = new Map(rep.items.map((i) => [i.id, i]));
+    expect(byId.get("W1_total_storage")!.forecast!.data_quality).toBe("insufficient");
+    expect(byId.get("W1_total_storage")!.forecast!.min_days_required).toBe(14);
+    expect(byId.get("W6_max_connections")!.forecast!.data_quality).toBe("insufficient");
+    expect(byId.get("W6_max_connections")!.forecast!.min_days_required).toBe(21);
+    expect(byId.get("W4_xid_wraparound")!.forecast!.data_quality).toBe("early");
+    expect(byId.get("W9_wal_slot_disk")!.forecast!.data_quality).toBe("early");
+    // Bursty / queueing cliffs never emit fake linear multi-year dates
+    expect(byId.get("C2_temp_file_spilling")!.forecast).toBeNull();
+    expect(byId.get("C9_replica_apply_saturation")!.forecast).toBeNull();
+    expect(byId.get("C10_autovacuum_saturation")!.forecast).toBeNull();
+  });
+
+  test("weekly peak envelope restores weekday peak lift so Sunday samples do not under-predict Monday breaches", () => {
+    // 35 days starting Sunday (2026-11-01 is a Sunday): Mondays +60 above mean, Sundays -40 below mean
+    const values = Array.from({ length: 35 }, (_, i) => {
+      const dow = new Date(BASE_TS + i * DAY_MS).getUTCDay();
+      const bump = dow === 1 ? 60 : dow === 0 ? -40 : 0;
+      return 200 + i * 2 + bump;
+    });
+    // Last sample (idx 34) is Saturday (bump = 0), trend level ~268; Monday peak lift is ~+57 -> peak envelope ~325
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit: 400,
+      aggregation: "max",
+      minDaysForForecast: 21,
+    });
+    expect(res.seasonal_adjusted).toBe(true);
+    expect(res.model_name).toBe("ar1_trend");
+    // Without peak restoration: (400 - 268) / 2 = 66d; with Monday peak lift (~57): ~(400 - 325) / 2 = ~38d
+    expect(res.days_to_limit_p50!).toBeLessThan(48);
+  });
+
+  test("projected cone points match printed p10/p50/p90 crossing dates (exact unified model)", () => {
+    // 30 days growing ~200 GiB/day with realistic volatility toward 64 TiB (~90d runway)
+    const values = Array.from({ length: 30 }, (_, i) =>
+      40 * TIB + i * 200 * GIB + (i % 3 === 0 ? 120 * GIB : -60 * GIB),
+    );
+    const limit = 64 * TIB;
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit,
+      aggregation: "last",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+      coneHorizonDays: 180,
+    });
+    expect(res.model_name).toBe("drift_rw");
+    expect(res.days_to_limit_p50).not.toBeNull();
+    expect(res.days_to_limit_p10).not.toBeNull();
+    // Cone p90 (upper value curve) should cross `limit` right around days_to_limit_p10
+    const pts = res.projected_points!;
+    const lastTs = BASE_TS + 29 * DAY_MS;
+    const firstCrossP90 = pts.find((p) => p.p90 >= limit);
+    expect(firstCrossP90).toBeDefined();
+    const crossDays = Math.round((firstCrossP90!.ts - lastTs) / DAY_MS);
+    expect(Math.abs(crossDays - res.days_to_limit_p10!)).toBeLessThanOrEqual(12);
+  });
 });

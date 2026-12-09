@@ -35,12 +35,22 @@ function formatRunway(item: CliffAssessmentItem): string {
   }
   if (f.days_to_limit_p50 === 0) return "BREACHED";
   if (f.days_to_limit_p50 === null) {
-    return f.data_quality === "insufficient" ? `<7d data (${f.regime_days}d)` : "flat/declining";
+    if (f.data_quality === "insufficient") {
+      const req = f.min_days_required ?? 7;
+      return req < 1 ? `<${Math.round(req * 24)}h data` : `<${req}d data (${f.regime_days}d)`;
+    }
+    return "flat/declining";
+  }
+  if (f.days_to_limit_p50 < 2) {
+    const hrs = Math.max(1, Math.round(f.days_to_limit_p50 * 24));
+    return `~${hrs}h (${f.days_to_limit_p50}d)`;
   }
   const range =
     f.days_to_limit_p10 !== null && f.days_to_limit_p90 !== null
       ? ` (${f.days_to_limit_p10}–${f.days_to_limit_p90}d)`
-      : "";
+      : f.days_to_limit_p10 !== null
+        ? ` (>=${f.days_to_limit_p10}d)`
+        : "";
   return `~${f.days_to_limit_p50}d${range}`;
 }
 
@@ -201,7 +211,8 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
 export function renderUpgradeSimulation(sim: UpgradeSimulationReport): string {
   const lines: string[] = [];
   lines.push(`Upgrade Simulation: PostgreSQL ${sim.from_pg_major} -> PostgreSQL ${sim.to_pg_major}`);
-  lines.push(`Impact: ${sim.eliminated_count} wall(s)/cliff(s) eliminated · ${sim.improved_count} improved`);
+  const itemWord = sim.eliminated_count === 1 ? "wall or cliff" : "walls and cliffs";
+  lines.push(`Impact: ${sim.eliminated_count} ${itemWord} eliminated · ${sim.improved_count} improved`);
   lines.push("");
   if (sim.diffs.length === 0) {
     lines.push("No cataloged walls or cliffs change between these versions.");

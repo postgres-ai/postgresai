@@ -237,6 +237,27 @@ export async function collectMonitoringCliffsReport(
 
     await runChunked(rangeSpecs, true);
     await runChunked(instantSpecs, false);
+
+    // Fast-burn hourly fallback on newly monitored clusters (<3d WAL or <7d XID/MultiXact)
+    // so sudden WAL/slot fill (6h+) or XID/MultiXact surges (24h+) forecast without waiting a week.
+    const MS_1H = 3_600_000;
+    const fastStartMs = nowMs - 48 * MS_1H;
+    const fastSpecs: V4PartSpec[] = [];
+    const walDaily = seriesMap.get("wal_max") ?? [];
+    if (walDaily.length > 0 && walDaily.length < 4) {
+      fastSpecs.push({ id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+    }
+    const xidDaily = seriesMap.get("xid_age") ?? [];
+    if (xidDaily.length > 0 && xidDaily.length < 7) {
+      fastSpecs.push({ id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+    }
+    const mxDaily = seriesMap.get("mx_members") ?? [];
+    if (mxDaily.length > 0 && mxDaily.length < 7) {
+      fastSpecs.push({ id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+    }
+    if (fastSpecs.length > 0) {
+      await runChunked(fastSpecs, true);
+    }
   } else {
     // -------------------------------------------------------------------------
     // Legacy Monitoring v3 (VictoriaMetrics PromQL)
