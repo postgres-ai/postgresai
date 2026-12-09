@@ -374,7 +374,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         pgMajor >= 19
           ? "Reclaim table bloat with native REPACK (CONCURRENTLY) and REINDEX CONCURRENTLY."
           : "Reclaim table bloat with pg_repack / pg_squeeze (ensure >=2x largest-table free disk headroom) or pgcompacttable.",
-        "Partition and archive/detach cold historical data before crossing 75% of the cloud ceiling.",
+        util !== null && util >= 75
+          ? "Partition and archive/detach cold historical data immediately to drop below 75% of the cloud ceiling."
+          : "Partition and archive/detach cold historical data before crossing 75% of the cloud ceiling.",
       ],
     });
   }
@@ -864,7 +866,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       utilization_pct: util,
       summary:
         walBytes !== null
-          ? `pg_wal is ${formatGiB(walBytes)}; ${inactiveSlots} inactive slot(s); max slot lag ${formatGiB(slotLag)}.`
+          ? inactiveSlots > 0 && slotLag > 10 * GIB
+            ? `${inactiveSlots} inactive replication slot(s) pinning ${formatGiB(slotLag)} of WAL (pg_wal is ${formatGiB(walBytes)}).`
+            : `pg_wal is ${formatGiB(walBytes)}; ${inactiveSlots} inactive slot(s); max slot lag ${formatGiB(slotLag)}.`
           : "pg_wal_size metric not available.",
       forecast,
       precursors,
@@ -1198,7 +1202,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       utilization_pct: pct(maxSubx, SUBTRANS_CACHE_LIMIT),
       summary:
         status === "unknown"
-          ? "Subtransaction overflow / SLRU metrics not available (pg_subtrans_overflow requires PG16+)."
+          ? pgMajor < 16
+            ? "Subtransaction overflow / SLRU metrics not available (pg_subtrans_overflow requires PG16+)."
+            : "Subtransaction overflow / SLRU metrics not collected yet (enable pg_subtrans_overflow collector)."
           : `Overflowed backends: ${overflowed ?? "n/a"}, max subxids: ${maxSubx ?? "n/a"}/64, SLRU hit ratio: ${hitRatio !== null ? `${hitRatio.toFixed(1)}%` : "n/a"}, longest TX: ${longTx !== null ? `${Math.round(longTx)}s` : "n/a"}.`,
       forecast: null,
       precursors,

@@ -59,6 +59,8 @@ export interface ObservedSeriesPoint {
   date: string;
   ts: number;
   value: number;
+  /** Model fitted trend (or weekly peak envelope) value at this historical timestamp */
+  fitted?: number;
 }
 
 export interface ForecastConePoint {

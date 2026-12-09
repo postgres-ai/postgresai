@@ -74,7 +74,7 @@ export function getPlatformStorageLimitBytes(
     case "gcp_cloudsql":
       return { limitBytes: 64 * TIB, label: "Google Cloud SQL 64 TiB storage ceiling" };
     case "supabase":
-      return { limitBytes: 60 * TIB, label: "Supabase 60 TB disk ceiling" };
+      return { limitBytes: 60 * TIB, label: "Supabase 60 TiB disk ceiling" };
     case "azure_flex":
       return { limitBytes: 32 * TIB, label: "Azure Flexible Server 32 TiB (64 TiB on SSD v2) ceiling" };
     case "self_hosted":

@@ -731,11 +731,15 @@ export function forecastTimeToLimit(
   let observedPoints: ObservedSeriesPoint[] | undefined;
   let projectedPoints: ForecastConePoint[] | undefined;
   if (opts.includeConePoints) {
-    observedPoints = regime.slice(-45).map((p) => ({
-      date: new Date(p.ts).toISOString().slice(0, 10),
-      ts: p.ts,
-      value: p.value,
-    }));
+    observedPoints = regime.slice(-45).map((p) => {
+      const daysFromLast = (p.ts - lastPt.ts) / MS_PER_DAY;
+      return {
+        date: new Date(p.ts).toISOString().slice(0, 10),
+        ts: p.ts,
+        value: p.value,
+        fitted: Math.max(0, baseLevel + slopePerDay * daysFromLast),
+      };
+    });
     const defaultHorizon = useHourly
       ? Math.max(3, Math.min(opts.coneHorizonDays ?? 180, Math.ceil((daysP50 ?? 7) * 2)))
       : (opts.coneHorizonDays ?? 180);

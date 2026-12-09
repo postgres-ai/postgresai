@@ -13,12 +13,12 @@ import type { CliffsEvaluationInput } from "./evaluator";
 import type { TimeSeriesPoint } from "./types";
 
 const DAY_MS = 86_400_000;
-const ANCHOR_TS = Date.UTC(2026, 11, 3); // 2026-12-03
+const ANCHOR_TS = Math.floor(Date.now() / DAY_MS) * DAY_MS;
 
 function dailySeries(days: number, startVal: number, stepPerDay: number, wobble = 0): TimeSeriesPoint[] {
   return Array.from({ length: days }, (_, i) => {
     const ts = ANCHOR_TS - (days - 1 - i) * DAY_MS;
-    const wave = wobble ? Math.sin(i * 0.9) * wobble : 0;
+    const wave = wobble ? Math.sin((i * 2 * Math.PI) / 7) * wobble + Math.sin(i * 2.3) * wobble * 0.45 : 0;
     return { ts, value: Math.max(0, startVal + i * stepPerDay + wave) };
   });
 }
@@ -277,11 +277,11 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         invalid_indexes_bytes: 12 * GIB,
       },
       series: {
-        total_db_bytes: dailySeries(35, 51.0 * TIB, 0.21 * TIB, 0.05 * TIB),
-        largest_relation_bytes: dailySeries(35, 22.0 * TIB, 0.13 * TIB, 0.03 * TIB),
-        max_xid_age: dailySeries(35, 900_000_000, 24_000_000, 5_000_000),
-        pg_wal_bytes: dailySeries(35, 60 * GIB, 10.5 * GIB, 4 * GIB),
-        disk_iops_utilization_pct_daily_max: dailySeries(35, 68, 0.72, 1.8),
+        total_db_bytes: dailyGrowthSeries(35, 51.0 * TIB, 0.21 * TIB, 0.14 * TIB),
+        largest_relation_bytes: dailyGrowthSeries(35, 22.0 * TIB, 0.13 * TIB, 0.08 * TIB),
+        max_xid_age: dailyGrowthSeries(35, 900_000_000, 24_000_000, 12_000_000),
+        pg_wal_bytes: dailyGrowthSeries(35, 60 * GIB, 10.5 * GIB, 6 * GIB),
+        disk_iops_utilization_pct_daily_max: dailySeries(35, 68, 0.72, 2.8),
         max_replay_lag_bytes_daily_max: dailySeries(35, 1.2 * GIB, 0.15 * GIB, 0.1 * GIB),
         autovacuum_workers_pct_daily_max: dailySeries(35, 60, 1.15, 2),
       },
@@ -403,7 +403,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         invalid_indexes_count: 0,
       },
       series: {
-        total_db_bytes: dailySeries(45, 16.5 * TIB, 0.033 * TIB, 0.02 * TIB),
+        total_db_bytes: dailyGrowthSeries(45, 16.5 * TIB, 0.033 * TIB, 0.03 * TIB),
       },
     },
   },
