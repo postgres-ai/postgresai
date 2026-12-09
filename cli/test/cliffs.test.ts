@@ -93,6 +93,54 @@ describe("Cliffs & Walls v2 forecasting engine", () => {
     expect(simulateReclaimRunwayDays(5 * TIB, 100 * GIB)).toBe(51);
     expect(simulateReclaimRunwayDays(5 * TIB, 0)).toBeNull();
   });
+
+  test("keeps early forecast and full observed history when a 31-day series accelerates in the last 5 days", () => {
+    // 26 days steady (+50/day) through idx 26, then 4 days accelerated (+300/day) -> 5-point (4d) post-shift regime
+    const values = Array.from({ length: 31 }, (_, i) =>
+      i <= 26 ? 10_000 + i * 50 : 10_000 + 26 * 50 + (i - 26) * 300,
+    );
+
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit: 20_000,
+      aggregation: "last",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+
+    expect(res.data_quality).toBe("early");
+    expect(res.days_to_limit_p50).not.toBeNull();
+    expect(res.days_to_limit_p50!).toBeGreaterThan(0);
+    expect(res.changepoint_detected).toBe(true);
+    expect(res.observed_points).toHaveLength(31);
+    expect(res.observed_points!.slice(0, 26).every((p) => p.fitted === undefined)).toBe(true);
+    expect(res.observed_points!.slice(26).every((p) => typeof p.fitted === "number")).toBe(true);
+  });
+
+  test("still returns insufficient for a brand-new 4-day series and for a real downward step-reset 4 days ago", () => {
+    const brandNew = forecastTimeToLimit(
+      makeDailySeries([10_000, 10_300, 10_600, 10_900, 11_200]),
+      {
+        limit: 20_000,
+        aggregation: "last",
+        minDaysForForecast: 14,
+        includeConePoints: true,
+      },
+    );
+    expect(brandNew.data_quality).toBe("insufficient");
+    expect(brandNew.days_to_limit_p50).toBeNull();
+
+    const beforeReset = Array.from({ length: 26 }, (_, i) => 10_000 + i * 50);
+    const afterReset = Array.from({ length: 5 }, (_, i) => 4_000 + i * 50);
+    const stepReset = forecastTimeToLimit(makeDailySeries([...beforeReset, ...afterReset]), {
+      limit: 20_000,
+      aggregation: "last",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+    expect(stepReset.changepoint_detected).toBe(true);
+    expect(stepReset.data_quality).toBe("insufficient");
+    expect(stepReset.days_to_limit_p50).toBeNull();
+  });
 });
 
 describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {

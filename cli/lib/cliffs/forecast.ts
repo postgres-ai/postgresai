@@ -531,6 +531,7 @@ export function forecastTimeToLimit(
   const currentValue = lastPt.value;
 
   // Data quality gating aligned to the check's timescale
+  const isSlopeShift = changepointKind === "acceleration" || changepointKind === "deceleration";
   let dataQuality: DataQuality = "insufficient";
   if (useHourly) {
     if (regimeHours >= minHours && regime.length >= 4) {
@@ -544,6 +545,8 @@ export function forecastTimeToLimit(
     } else if (regimeDays >= medDays && regime.length >= Math.min(10, medDays)) {
       dataQuality = "medium";
     } else if (regimeDays >= minDays && regime.length >= 4) {
+      dataQuality = "early";
+    } else if (isSlopeShift && historyDays >= minDays && regime.length >= 5) {
       dataQuality = "early";
     }
   }
@@ -731,13 +734,17 @@ export function forecastTimeToLimit(
   let observedPoints: ObservedSeriesPoint[] | undefined;
   let projectedPoints: ForecastConePoint[] | undefined;
   if (opts.includeConePoints) {
-    observedPoints = regime.slice(-45).map((p) => {
+    const obsSource = isSlopeShift ? series : regime;
+    const regimeStartTs = regime[0].ts;
+    observedPoints = obsSource.slice(-45).map((p) => {
       const daysFromLast = (p.ts - lastPt.ts) / MS_PER_DAY;
       return {
         date: new Date(p.ts).toISOString().slice(0, 10),
         ts: p.ts,
         value: p.value,
-        fitted: Math.max(0, baseLevel + slopePerDay * daysFromLast),
+        ...(p.ts >= regimeStartTs
+          ? { fitted: Math.max(0, baseLevel + slopePerDay * daysFromLast) }
+          : {}),
       };
     });
     const defaultHorizon = useHourly
