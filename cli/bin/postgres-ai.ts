@@ -5499,6 +5499,11 @@ withOrgOptions(cliffsCmd.command("simulate"))
         }
         const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
         const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        if (!opts.project && !instanceId) {
+          console.error("Pass --project <id|alias>, --instance <uuid>, or --db <postgres://...>.");
+          process.exitCode = 1;
+          return;
+        }
         report = await collectMonitoringCliffsReport({
           apiKey,
           apiBaseUrl,
