@@ -149,9 +149,11 @@ the stack, under any name: it is found by its `RdsInstanceIdentifier` (with seve
 them listed in `stacks`). `[o]` opens the link where a browser can open. Without AWS, the link leaves the VPC, subnets and
 security group to choose in the form (listed above it), and deploy asks for the stack's `VpceServiceName`. Scripts and agents get
 exit 3 with `"step":"privatelink_stack"` and `cfn_url`: create the stack, then re-run (with `--vpce-service <name>`
-when AWS is not read here). When the URL's user can't create the role, the SQL comes back (`"step":"prepare_db"` with
-`sql`, `nonce`, `monitoring_password`): run it as the master user in that database, then re-run with
-`PGAI_MON_PASSWORD` and `PGAI_MON_NONCE` set to those. `--host-stats` adds host CPU, memory, disk and IOPS through a
+when AWS is not read here). When the URL's user can't create the role, or this machine can't reach the database, the SQL and the
+monitoring password are written to 0600 files under `~/.config/postgresai/prepare/` and never printed
+(`"step":"prepare_db"` with `sql_file`, `env_file`, `nonce`): run `sql_file` as the master user in that database,
+then re-run (`env_file` is loaded automatically; both files are deleted once the box is created; delete `env_file`
+for a fresh SQL). `--host-stats` adds host CPU, memory, disk and IOPS through a
 read-only role the stack creates. `--privatelink` / `--no-privatelink` decide public or private instead. Aurora and RDS
 Proxy endpoints are not supported over PrivateLink. A publicly accessible RDS is monitored directly.
 
@@ -214,7 +216,7 @@ and asks you to re-run with `--yes` to accept it.
 | Environment | |
 |---|---|
 | `PGAI_API_KEY` | the API key, instead of signing in (agents, CI) |
-| `PGAI_MON_NONCE` | RDS over PrivateLink: with `PGAI_MON_PASSWORD`, the printed SQL (`"step":"prepare_db"`) ran: deploy goes on with its password and nonce, without a new SQL |
+| `PGAI_MON_NONCE` | RDS over PrivateLink: with `PGAI_MON_PASSWORD`, the password and nonce of a setup SQL that ran (`"step":"prepare_db"`), instead of the saved `env_file` |
 | `PGAI_MON_PASSWORD` | the password of `postgres_ai_mon`. For a new role it is set; for an existing role it is checked by logging in, and never changed. Without it a new role gets a generated password. Not needed for another database on a server PostgresAI already monitors for the organization, with `sslmode=require` or `verify-*` in the URL (see below) |
 | `PGPASSWORD` | the password for a URL without one. With a `postgres_ai_mon` URL it is the password the monitoring box gets, once the server has checked it |
 | `PGSSLMODE` | the `sslmode` for a URL without one (`sslmode` in the URL wins, as in libpq) |

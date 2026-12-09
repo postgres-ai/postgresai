@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- `pgai mon deploy` / MCP `deploy_monitoring`, RDS over PrivateLink, `"step":"prepare_db"`: the setup SQL and the
+  monitoring password are no longer returned (`sql` and `monitoring_password` are gone from the JSON). They are written
+  to 0600 files under `~/.config/postgresai/prepare/` (`sql_file`, `env_file`), loaded automatically on the next run,
+  and deleted once the box is created; `PGAI_MON_PASSWORD` + `PGAI_MON_NONCE` still override them
+  (https://gitlab.com/postgres-ai/postgresai/-/work_items/595).
+
 ### Added
 
 - Read-only `mon_sql` MCP tool with lossless SQL results and explicit organization scoping; interactive `pgai init` now signs in inline and continues to setup ([work item](https://gitlab.com/postgres-ai/postgresai/-/work_items/571)).
@@ -44,12 +52,11 @@
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/454), as the console's wizard does: the price, a CloudFormation
   link that creates the stack in your AWS account (`--terraform` writes the same as Terraform), the `postgres_ai_mon`
   role with the organization's ownership marker, and the box on AWS in the RDS's region. From a machine that can't reach
-  the database, it prints the setup SQL to run where the database is reachable, and the box checks it over PrivateLink
+  the database, it saves the setup SQL to run where the database is reachable, and the box checks it over PrivateLink
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/459). With the aws CLI it reads the instance and the stack (read-only; `--aws-profile`, `--no-aws`), fills the
   link in, and waits for the stack at a terminal; otherwise it asks public DNS whether the RDS is public, and for the
   stack's `VpceServiceName` (`--vpce-service`). Scripts and agents get exit 3 with `"step":"privatelink_stack"`
-  (`cfn_url`) or `"step":"prepare_db"` (`sql`, `nonce`, `monitoring_password`; resume with `PGAI_MON_PASSWORD` and
-  `PGAI_MON_NONCE`). `--host-stats` adds host CPU, memory, disk and IOPS through a read-only role the stack creates.
+  (`cfn_url`) or `"step":"prepare_db"` (`sql_file`, `env_file`, `nonce`; see Changed). `--host-stats` adds host CPU, memory, disk and IOPS through a read-only role the stack creates.
   `--privatelink` / `--no-privatelink` decide instead. The MCP `deploy_monitoring` tool takes the same arguments.
   `pgai mon instances list` shows a PrivateLink box's `privatelink` (region, service, verification), `watch` says why
   a box failed its check of the database, and `delete` names the stack to delete afterwards.

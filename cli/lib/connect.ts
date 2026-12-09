@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Client } from "pg";
 import { parse as parseConnString, parseIntoClientConfig } from "pg-connection-string";
 import { findService } from "./clickhouse";
+import { getConfigDir } from "./config";
 import {
   applyInitPlan, buildInitPlan, connectWithSslFallback, DEFAULT_MONITORING_USER,
   maskConnectionString, quoteIdent, quoteLiteral, renderInitPlanSql, resolveAdminConnection, resolveMonitoringPassword, verifyInitSetup,
@@ -108,8 +110,8 @@ export interface ConnectResult {
   /**
    * AWS PrivateLink (postgresai#454). step privatelink_stack: the CloudFormation link that publishes
    * the RDS (cfn_url), the stack it creates, the RDS's region, the External ID it carries (host
-   * metrics), and where --terraform wrote the module. step prepare_db: the SQL to run as the master
-   * user (`sql`), and the nonce and password it sets, to resume with.
+   * metrics), and where --terraform wrote the module. step prepare_db: paths to the 0600 SQL file
+   * (sql_file) and 0600 credentials file (env_file), plus the non-secret ownership nonce.
    */
   cfn_url?: string;
   stack_name?: string;
@@ -117,7 +119,8 @@ export interface ConnectResult {
   external_id?: string;
   terraform_dir?: string;
   nonce?: string;
-  monitoring_password?: string;
+  sql_file?: string;
+  env_file?: string;
   /** step privatelink_stack: the link's fields to choose in the form (no AWS here); several stacks for the RDS, to pick one. */
   choose_in_form?: string[];
   stacks?: { name: string; status: string; created: string | null; vpce_service_name: string }[];
@@ -344,8 +347,20 @@ export interface ConnectDeps {
   /** The Terraform module (TERRAFORM_URL), and where its files go (a directory here): the path written. */
   writeTerraform?(dirName: string, files: { mainTf: string; tfvars: string }): Promise<string>;
   terraformModule?(): Promise<string>;
+  /** Local 0600 prepare_db handoff files (SQL + env credentials), so secrets never hit stdout. */
+  writePrepareState?(key: string, state: { sql: string; nonce: string; password: string }): Promise<{ sqlFile: string; envFile: string }>;
+  readPrepareState?(key: string): Promise<PrepareState | undefined>;
+  clearPrepareState?(key: string): Promise<void>;
   /** Asks a person at a terminal for a line (Enter: ""); absent when nobody can be asked. */
   ask?(question: string, lines?: string[]): Promise<string>;
+}
+
+/** Local 0600 prepare_db state saved between runs (never printed to stdout). */
+export interface PrepareState {
+  nonce: string;
+  password: string;
+  sqlFile: string;
+  envFile: string;
 }
 
 /** v1.cloud_monitoring_rds_prepare_sql. */
@@ -417,7 +432,7 @@ export interface ConnectOptions {
   aws?: boolean;
   /** --terraform: the Terraform module instead of the CloudFormation link. */
   terraform?: boolean;
-  /** The printed prepare SQL ran: its password and nonce (PGAI_MON_PASSWORD, PGAI_MON_NONCE), to resume without a new SQL. */
+  /** Explicit override of the saved prepare_db env_file: the password and nonce of a prepare SQL that ran (PGAI_MON_PASSWORD, PGAI_MON_NONCE). */
   monitoringPassword?: string;
   nonce?: string;
 }
@@ -2364,7 +2379,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
     return stop(`${flag("--plan", "plan")} is not supported for AWS PrivateLink deploys yet; omit ${flag("--plan", "plan")} to use the organization's default plan.`);
   }
   if ((opts.monitoringPassword === undefined) !== (opts.nonce === undefined)) {
-    return stop(opts.agent ? "Pass monitoring_password and nonce together (both from the prepare_db result)" : "Set PGAI_MON_PASSWORD and PGAI_MON_NONCE together (both from the printed SQL's result), or neither");
+    return stop(opts.agent ? "Pass monitoring_password and nonce together, or neither (the saved env_file of step prepare_db is then used)" : "Set PGAI_MON_PASSWORD and PGAI_MON_NONCE together, or neither (the saved env_file of step prepare_db is then used)");
   }
   // One box per RDS: the prepare SQL sets the cluster-wide role's password anew (the platform keeps
   // none), so a box on this RDS (any database, made here or in the console) is found before anything is changed.
@@ -2438,7 +2453,8 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
   const stack = await privateLinkStack({ ep, aws: route.aws, inst, port, hostStats, opts, deps, progress, stop: (next, m = {}) => stop(next, { ...more, ...m }) });
   if ("status" in stack) return stack;
   if (deps.aborted?.()) throw new CancelledError();
-  const role = await privateLinkRole(url, db, opts, deps, progress, (next, m = {}) => stop(next, { ...more, ...m }));
+  const prepareKey = prepareStateKey(ep.host, db);
+  const role = await privateLinkRole(url, prepareKey, db, opts, deps, progress, (next, m = {}) => stop(next, { ...more, ...m }));
   if ("status" in role) return role;
   if (deps.aborted?.()) throw new CancelledError();
   progress("provisioning", `Provisioning monitoring for ${name} over ${PL}`);
@@ -2477,6 +2493,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
   } else {
     box = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: !!stack.roleArn };
   }
+  await deps.clearPrepareState?.(prepareKey).catch(() => {});
   if (deps.aborted?.()) return { ...connectStatus(box, provider, true), ...more };
   return overPrivateLink(await follow(box, { provider, name, fresh: true, billing: b.billing, billingUrl: b.billingUrl, note: "", place, verify }, opts, deps, progress));
 }
@@ -2700,23 +2717,138 @@ async function privateLinkStack(c: {
   return { vpce, ...(roleArn ? { roleArn } : {}) };
 }
 
+/** Deterministic, path-safe key for local 0600 prepare_db files: the RDS endpoint host (unique across regions and accounts, unlike the identifier) and the database. */
+export function prepareStateKey(rdsHost: string, db: string): string {
+  const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "db";
+  const hash = crypto.createHash("sha256").update(`${rdsHost}\0${db}`).digest("hex").slice(0, 12);
+  return `${safe(rdsHost)}-${safe(db)}-${hash}`;
+}
+
+/** Paths for local 0600 prepare_db handoff files (under ~/.config/postgresai/prepare by default). */
+export function prepareStatePaths(key: string, dir = path.join(getConfigDir(), "prepare")): { dir: string; sqlFile: string; envFile: string } {
+  const safeKey = path.basename(key);
+  if (!safeKey || safeKey === "." || safeKey === ".." || safeKey !== key) {
+    throw new Error("Invalid prepare state key");
+  }
+  return {
+    dir,
+    sqlFile: path.join(dir, `${safeKey}.sql`),
+    envFile: path.join(dir, `${safeKey}.env`),
+  };
+}
+
+function writePrivateFile(filePath: string, content: string): void {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  try {
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, filePath);
+    fs.chmodSync(filePath, 0o600);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function formatEnvValue(value: string): string {
+  if (/[\r\n\0]/.test(value)) throw new Error("Prepare credential contains an invalid control character");
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function parseEnvValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/'\\''/g, "'");
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  return trimmed;
+}
+
+/** Writes the RDS prepare SQL and credentials to 0600 files (never stdout). */
+export async function writePrepareState(
+  key: string,
+  state: { sql: string; nonce: string; password: string },
+  dir?: string,
+): Promise<{ sqlFile: string; envFile: string }> {
+  const paths = prepareStatePaths(key, dir);
+  fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(paths.dir, 0o700);
+  writePrivateFile(paths.sqlFile, `${state.sql.trimEnd()}\n`);
+  const envContent = [
+    "# PostgresAI PrivateLink prepare credentials (mode 0600; auto-loaded on re-run)",
+    `PGAI_MON_NONCE=${formatEnvValue(state.nonce)}`,
+    `PGAI_MON_PASSWORD=${formatEnvValue(state.password)}`,
+    "",
+  ].join("\n");
+  writePrivateFile(paths.envFile, envContent);
+  return { sqlFile: paths.sqlFile, envFile: paths.envFile };
+}
+
+/** Reads saved 0600 prepare credentials for this RDS database, if present. */
+export async function readPrepareState(key: string, dir?: string): Promise<PrepareState | undefined> {
+  const paths = prepareStatePaths(key, dir);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(paths.envFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+  let nonce: string | undefined;
+  let password: string | undefined;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = parseEnvValue(trimmed.slice(eq + 1));
+    if (k === "PGAI_MON_NONCE") nonce = v;
+    else if (k === "PGAI_MON_PASSWORD") password = v;
+  }
+  if (!nonce || !password) return undefined;
+  return { nonce, password, sqlFile: paths.sqlFile, envFile: paths.envFile };
+}
+
+/** Removes the temporary 0600 prepare SQL and credentials files once deploy succeeds. */
+export async function clearPrepareState(key: string, dir?: string): Promise<void> {
+  const paths = prepareStatePaths(key, dir);
+  for (const file of [paths.sqlFile, paths.envFile]) {
+    try { fs.unlinkSync(file); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+}
+
 /**
  * postgres_ai_mon with the org's ownership nonce (v1.cloud_monitoring_rds_prepare_sql): run here
- * with the URL's user, or printed for the master user. Resumed with the password and nonce of SQL
- * that already ran. Either way the database's newest marker must be this nonce before the box is made.
+ * with the URL's user, or written to local 0600 files for the master user (never emitted to stdout).
+ * Resumed automatically from the saved 0600 env file, or with explicit PGAI_MON_PASSWORD + PGAI_MON_NONCE.
+ * Either way the database's newest marker must be this nonce before the box is made.
  */
-async function privateLinkRole(url: string, db: string, opts: ConnectOptions, deps: ConnectDeps, progress: Progress,
+async function privateLinkRole(url: string, prepareKey: string, db: string, opts: ConnectOptions, deps: ConnectDeps, progress: Progress,
   stop: (next: string, more?: Partial<ConnectResult>) => ConnectResult): Promise<ConnectResult | { password: string; nonce: string }> {
   let password = opts.monitoringPassword;
   let nonce = opts.nonce;
+  let saved: PrepareState | undefined;
+  if (password === undefined && nonce === undefined) {
+    saved = await deps.readPrepareState?.(prepareKey);
+    if (saved) {
+      password = saved.password;
+      nonce = saved.nonce;
+    }
+  }
   // --yes: nobody is asked (the step result says what to do).
   const ask = opts.yes ? undefined : deps.ask;
   // A session's TLS warning, once, through the step view (a raw line breaks it).
   const warned = new Set<string>();
   const warn = (m: string) => { if (!warned.has(m)) { warned.add(m); progress("preparing", m); } };
-  const resumeWith = (n: string) => opts.agent
-    ? `call deploy_monitoring again with monitoring_password and nonce from this result`
-    : `re-run with PGAI_MON_NONCE=${n} and PGAI_MON_PASSWORD set to the v_password value near the top of the SQL`;
+  const resumeWithFile = (envFile: string) => opts.agent
+    ? `call deploy_monitoring again (saved credentials in ${envFile} are loaded automatically)`
+    : `re-run pgai mon deploy (saved credentials in ${envFile} are loaded automatically)`;
   // This machine can't reach the database (common for a private RDS): the SQL runs elsewhere, and the box
   // checks it over PrivateLink (as for a box made in the console).
   let away = false;
@@ -2736,7 +2868,7 @@ async function privateLinkRole(url: string, db: string, opts: ConnectOptions, de
     const failed = await deps.runSql!(inDatabase(url, db), p.prepare_db_sql, warn).then(() => undefined, (err: unknown) => err);
     if (failed) {
       // Not logged in (node's errors carry no severity; the server's FATAL ones refuse the login: a password,
-      // pg_hba, a database that is not there): no SQL to print. A refusal of the SQL itself prints it.
+      // pg_hba, a database that is not there): no SQL to write. A refusal of the SQL itself saves it.
       const e = failed as { severity?: unknown; code?: unknown };
       away = unreachable(failed);
       const refusedLogin = !away && (typeof e !== "object" || !e || !("severity" in e) || e.severity === "FATAL" || /^(28|3D|08)/.test(String(e.code ?? "")));
@@ -2744,13 +2876,15 @@ async function privateLinkRole(url: string, db: string, opts: ConnectOptions, de
       const why = away
         ? `This machine can't reach the database (${errorText(failed)}), so the SQL does not run from here`
         : `The user in this URL (${decodeURIComponent(new URL(url).username)}) can't create ${DEFAULT_MONITORING_USER} (${errorText(failed)})`;
-      const printed = { step: "prepare_db" as const, sql: p.prepare_db_sql, nonce, monitoring_password: password };
-      const run = `Run the SQL as the master user, connected to database ${db}${away ? ", from a machine that reaches it (in its VPC)" : ""}`;
+      const files = await (deps.writePrepareState ?? writePrepareState)(prepareKey, { sql: p.prepare_db_sql, nonce, password });
+      const prepared = { step: "prepare_db" as const, sql_file: files.sqlFile, env_file: files.envFile, nonce };
+      const runFile = `Run the SQL in ${files.sqlFile} as the master user, connected to database ${db}${away ? ", from a machine that reaches it (in its VPC)" : ""}`;
       // The platform makes the box with the newest SQL issued for this database (platform-all#1058).
-      const only = `A deploy of this database without ${opts.agent ? "them" : "PGAI_MON_PASSWORD and PGAI_MON_NONCE"} issues a new SQL and replaces this one`;
-      if (!ask) return stop(`${why}. ${run}, then ${resumeWith(nonce)}. ${only}.`, printed);
-      const a = (await ask(`${run}, then press Enter ([s] to stop): `, [`${why}. The SQL:`, "", p.prepare_db_sql, ""])).trim().toLowerCase();
-      if (a === "s" || a === "stop") return stop(`Stopped. ${run}, then ${resumeWith(nonce)}.`, { ...printed, sql: undefined });
+      const only = `Delete ${files.envFile} before ${opts.agent ? "calling deploy_monitoring again" : "re-running"} if you need a fresh SQL`;
+      if (!ask) return stop(`${why}. ${runFile}, then ${resumeWithFile(files.envFile)}. ${only}.`, prepared);
+      const runInteractive = `Run the SQL as the master user, connected to database ${db}${away ? ", from a machine that reaches it (in its VPC)" : ""}`;
+      const a = (await ask(`${runInteractive}, then press Enter ([s] to stop): `, [`${why}. The SQL (also saved to ${files.sqlFile}):`, "", p.prepare_db_sql, ""])).trim().toLowerCase();
+      if (a === "s" || a === "stop") return stop(`Stopped. ${runFile}, then ${resumeWithFile(files.envFile)}.`, prepared);
     }
   }
   // The box logs in as the role and checks this nonce: both checked here, before it exists, where this
@@ -2766,17 +2900,26 @@ async function privateLinkRole(url: string, db: string, opts: ConnectOptions, de
     found = await deps.readNonce!(roleUrl(url, db, password), warn);
   } catch (err) {
     if (unreachable(err)) return boxChecks(`this machine can't reach the database: ${errorText(err)}`);
+    if (saved) {
+      return stop(`${DEFAULT_MONITORING_USER} could not log in to ${db} with the saved credentials in ${saved.envFile} (${errorText(err)}): run ${saved.sqlFile} as the master user in database ${db}, or delete ${saved.envFile} and ${opts.agent ? "call deploy_monitoring again" : "re-run pgai mon deploy"} for a new SQL`);
+    }
     const fresh = opts.agent ? "call again without monitoring_password and nonce for a new SQL" : "re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE for a new SQL";
     return stop(opts.monitoringPassword === undefined
       ? `${DEFAULT_MONITORING_USER} could not log in to ${db} with the password the SQL set (${errorText(err)}): run the SQL again, connected to database ${db}`
       : opts.agent
-        ? `${DEFAULT_MONITORING_USER} could not log in to ${db} with monitoring_password (${errorText(err)}): pass the monitoring_password of the prepare_db result whose SQL ran, or ${fresh}`
-        : `${DEFAULT_MONITORING_USER} could not log in to ${db} with PGAI_MON_PASSWORD (${errorText(err)}): set it to the v_password value near the top of the SQL you ran, or ${fresh}`);
+        ? `${DEFAULT_MONITORING_USER} could not log in to ${db} with monitoring_password (${errorText(err)}): ${fresh}`
+        : `${DEFAULT_MONITORING_USER} could not log in to ${db} with PGAI_MON_PASSWORD (${errorText(err)}): set it to the password of the setup SQL you ran, or ${fresh}`);
   }
-  const again = opts.monitoringPassword !== undefined
-    ? `${opts.agent ? "call again without monitoring_password and nonce" : "re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE"} for a new SQL, and run only that one`
-    : "re-run pgai mon deploy";
-  if (found === undefined) return stop(`The SQL has not run in database ${db} (perhaps in another database): run it connected to database ${db}, then ${resumeWith(nonce)}`);
+  const again = saved
+    ? `delete ${saved.envFile} and ${opts.agent ? "call deploy_monitoring again" : "re-run pgai mon deploy"} for a new SQL, and run only that one`
+    : opts.monitoringPassword !== undefined
+      ? `${opts.agent ? "call again without monitoring_password and nonce" : "re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE"} for a new SQL, and run only that one`
+      : "re-run pgai mon deploy";
+  if (found === undefined) {
+    return stop(saved
+      ? `The SQL in ${saved.sqlFile} has not run in database ${db} (perhaps in another database): run it connected to database ${db}, then ${resumeWithFile(saved.envFile)}`
+      : `The SQL has not run in database ${db} (perhaps in another database): run it connected to database ${db}, then ${opts.agent ? "call deploy_monitoring again" : "re-run pgai mon deploy"}`);
+  }
   if (found !== nonce) return stop(`A newer PostgresAI setup SQL ran in database ${db} after this one (another deploy, or the Console): ${again}`);
   return { password, nonce };
 }
@@ -3389,6 +3532,9 @@ export function platformDeps(p: { apiKey: string; apiBaseUrl: string; uiBaseUrl:
       });
       return dir;
     },
+    writePrepareState,
+    readPrepareState,
+    clearPrepareState,
     sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
     now: () => Date.now(),
   };

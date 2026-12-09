@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { connect, platformDeps, unreachable, stepProgress, type StepViewLike, overPrivateLink, privateLinkFailure, privateLinkOf, stackTeardown, verifiedWords, type ConnectDeps, type Database, type ProgressEvent, type RdsPrepareSql } from "../lib/connect";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { connect, platformDeps, unreachable, stepProgress, type StepViewLike, overPrivateLink, privateLinkFailure, privateLinkOf, stackTeardown, verifiedWords, prepareStateKey, writePrepareState, readPrepareState, clearPrepareState, type ConnectDeps, type Database, type PrepareState, type ProgressEvent, type RdsPrepareSql } from "../lib/connect";
 import { canOpenBrowser, HttpStatusError, redactSecretsForLog } from "../lib/util";
 import { PRIVATELINK_STEPS } from "../lib/deploy";
 import {
@@ -71,6 +74,7 @@ function fake(o: Omit<Partial<ConnectDeps>, "aws"> & { rows?: Database[][]; aws?
   const answers = [...(o.answers ?? [])];
   const awsOpts = o.aws === false ? undefined : { ...(o.aws ?? { stacks: [stack("CREATE_COMPLETE")] }), calls };
   let t = 0;
+  const savedPrepare = new Map<string, PrepareState & { sql: string }>();
   const deps: ConnectDeps = {
     list: async () => { calls.push("list"); return rows[Math.min(listed++, rows.length - 1)]; },
     create: async (body) => { calls.push(`create ${JSON.stringify(body)}`); return { id: "d-1", name: NAME, status: "launch_requested" }; },
@@ -99,9 +103,18 @@ function fake(o: Omit<Partial<ConnectDeps>, "aws"> & { rows?: Database[][]; aws?
     publicAddresses: async () => undefined,
     ...(awsOpts ? { aws: () => fakeAws(awsOpts) } : {}),
     awsProfiles: async () => ["default", "personal"],
+    writePrepareState: async (key, state) => {
+      const sqlFile = `/mem/prepare/${key}.sql`;
+      const envFile = `/mem/prepare/${key}.env`;
+      savedPrepare.set(key, { ...state, sqlFile, envFile });
+      calls.push(`writePrepare ${key}`);
+      return { sqlFile, envFile };
+    },
+    readPrepareState: async (key) => savedPrepare.get(key),
+    clearPrepareState: async (key) => { if (savedPrepare.delete(key)) calls.push(`clearPrepare ${key}`); },
     ...over,
   };
-  return { deps, calls, events, asked, answers };
+  return { deps, calls, events, asked, answers, savedPrepare };
 }
 
 /** A person at a terminal: confirm and ask answer in order. */
@@ -277,24 +290,106 @@ describe("P: a private RDS over PrivateLink", () => {
       next: "Run terraform init && terraform apply in /work/postgresai-privatelink-denis-cpl-rds; once it is done, re-run with --vpce-service <its vpce_service_name output>. Nothing was created on PostgresAI yet." });
   });
 
-  test("P8 a user that can't create the role: the SQL (step prepare_db); resumed with its password and nonce, no new SQL", async () => {
+  test("P8 a user that can't create the role: 0600 files written (step prepare_db, no secret on stdout); auto-resumed and cleaned up", async () => {
     const denied = Object.assign(new Error("permission denied to create role"), { code: "42501", severity: "ERROR" });
-    const f = fake({ runSql: async () => { throw denied; }, rows: [[], [], [box("launch_requested")]] });
+    const secretSql: RdsPrepareSql = {
+      ...PREP,
+      db_password: "SuperSecretPassword_99!",
+      prepare_db_sql: "CREATE ROLE postgres_ai_mon LOGIN PASSWORD 'SuperSecretPassword_99!';",
+    };
+    const f = fake({
+      rdsPrepareSql: async (db) => { f.calls.push(`prepareSql ${db}`); return secretSql; },
+      runSql: async () => { throw denied; },
+      rows: [[], [], [box("launch_requested")]],
+    });
+    const key = prepareStateKey(HOST, "app");
     const r1 = await connect(URL_, { waitMs: 0, yes: true }, f.deps);
-    expect(r1).toMatchObject({ status: "action_required", step: "prepare_db", sql: PREP.prepare_db_sql, nonce: "n1", monitoring_password: "Secr3t",
-      next: "The user in this URL (pgai_admin) can't create postgres_ai_mon (permission denied to create role). Run the SQL as the master user, connected to database app, then re-run with PGAI_MON_NONCE=n1 and PGAI_MON_PASSWORD set to the v_password value near the top of the SQL. A deploy of this database without PGAI_MON_PASSWORD and PGAI_MON_NONCE issues a new SQL and replaces this one." });
+    expect(r1).toMatchObject({
+      status: "action_required",
+      step: "prepare_db",
+      sql_file: `/mem/prepare/${key}.sql`,
+      env_file: `/mem/prepare/${key}.env`,
+      nonce: "n1",
+      next: `The user in this URL (pgai_admin) can't create postgres_ai_mon (permission denied to create role). Run the SQL in /mem/prepare/${key}.sql as the master user, connected to database app, then re-run pgai mon deploy (saved credentials in /mem/prepare/${key}.env are loaded automatically). Delete /mem/prepare/${key}.env before re-running if you need a fresh SQL.`,
+    });
+    // W007: ZERO occurrences of the generated password or raw SQL in JSON result.
+    const serialized = JSON.stringify(r1);
+    expect(serialized).not.toContain("SuperSecretPassword_99!");
+    expect(serialized).not.toContain("CREATE ROLE");
+    expect((r1 as unknown as Record<string, unknown>).monitoring_password).toBeUndefined();
+    expect(r1.sql).toBeUndefined();
+
+    // Auto-resume from saved 0600 env_file (no PGAI_MON_PASSWORD / PGAI_MON_NONCE env vars needed).
     f.calls.length = 0;
+    const r2 = await connect(URL_, { waitMs: 0, yes: true }, f.deps);
+    expect(r2.status).toBe("in_progress");
+    expect(f.calls.filter((c) => /prepareSql|runSql/.test(c))).toEqual([]);
+    expect(provisioned(f.calls)[0].db_password).toBe("SuperSecretPassword_99!");
+    // Saved files are cleaned up once provisioning succeeds.
+    expect(f.savedPrepare.size).toBe(0);
+    expect(f.calls).toContain(`clearPrepare ${key}`);
+  });
+
+  test("P8 backward compatibility: explicit PGAI_MON_PASSWORD and PGAI_MON_NONCE still resume without saved file", async () => {
+    const f = fake({ rows: [[], [], [box("launch_requested")]] });
     const r2 = await connect(URL_, { waitMs: 0, yes: true, monitoringPassword: "Secr3t", nonce: "n1" }, f.deps);
     expect(r2.status).toBe("in_progress");
     expect(f.calls.filter((c) => /prepareSql|runSql/.test(c))).toEqual([]);
     expect(provisioned(f.calls)[0].db_password).toBe("Secr3t");
   });
 
-  test("#459 a database this machine can't reach, a script: the SQL to run where it is reachable (step prepare_db); no box", async () => {
+  test("W007 saved credentials are per RDS endpoint: the same identifier in another region or account gets its own file", () => {
+    const other = HOST.replace("us-east-2", "eu-west-1");
+    expect(prepareStateKey(HOST, "app")).not.toBe(prepareStateKey(other, "app"));
+    expect(prepareStateKey(HOST, "app")).not.toBe(prepareStateKey(HOST.replace("c5q8mmwa08s8", "a1b2c3d4e5f6"), "app"));
+  });
+
+  test("W007 real filesystem: writePrepareState enforces 0700 dir and 0600 files, round-trips special chars, and clearPrepareState removes them", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-w007-test-"));
+    const prevUmask = process.umask(0o000);
+    try {
+      const prepDir = path.join(tmpDir, "prepare");
+      const key = prepareStateKey("denis-cpl-rds", "app/prod");
+      const pw = `S3cr'et $p@ss "1"`;
+      const sql = `CREATE ROLE postgres_ai_mon LOGIN PASSWORD '${pw.replace(/'/g, "''")}';`;
+
+      // Pre-seed loose permissions to verify chmodSync tightens them to 0600.
+      fs.mkdirSync(prepDir, { recursive: true, mode: 0o755 });
+      fs.chmodSync(prepDir, 0o755);
+
+      const { sqlFile, envFile } = await writePrepareState(key, { sql, nonce: "n1_abc", password: pw }, prepDir);
+      expect(fs.statSync(prepDir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(sqlFile).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(envFile).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(sqlFile, "utf8")).toBe(`${sql}\n`);
+
+      const loaded = await readPrepareState(key, prepDir);
+      expect(loaded).toEqual({ nonce: "n1_abc", password: pw, sqlFile, envFile });
+
+      await clearPrepareState(key, prepDir);
+      expect(fs.existsSync(sqlFile)).toBe(false);
+      expect(fs.existsSync(envFile)).toBe(false);
+      expect(await readPrepareState(key, prepDir)).toBeUndefined();
+    } finally {
+      process.umask(prevUmask);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#459 a database this machine can't reach, a script: 0600 SQL file written (step prepare_db, no secret on stdout); no box", async () => {
     const f = fake({ runSql: async () => { throw Object.assign(new Error("connect ETIMEDOUT 172.31.1.2:5432"), { code: "ETIMEDOUT" }); } });
+    const key = prepareStateKey(HOST, "app");
     const r = await connect(URL_, { waitMs: 0, yes: true }, f.deps);
-    expect(r).toMatchObject({ status: "action_required", step: "prepare_db", sql: PREP.prepare_db_sql, nonce: "n1", monitoring_password: "Secr3t",
-      next: "This machine can't reach the database (connect ETIMEDOUT 172.31.1.2:5432), so the SQL does not run from here. Run the SQL as the master user, connected to database app, from a machine that reaches it (in its VPC), then re-run with PGAI_MON_NONCE=n1 and PGAI_MON_PASSWORD set to the v_password value near the top of the SQL. A deploy of this database without PGAI_MON_PASSWORD and PGAI_MON_NONCE issues a new SQL and replaces this one." });
+    expect(r).toMatchObject({
+      status: "action_required",
+      step: "prepare_db",
+      sql_file: `/mem/prepare/${key}.sql`,
+      env_file: `/mem/prepare/${key}.env`,
+      nonce: "n1",
+      next: `This machine can't reach the database (connect ETIMEDOUT 172.31.1.2:5432), so the SQL does not run from here. Run the SQL in /mem/prepare/${key}.sql as the master user, connected to database app, from a machine that reaches it (in its VPC), then re-run pgai mon deploy (saved credentials in /mem/prepare/${key}.env are loaded automatically). Delete /mem/prepare/${key}.env before re-running if you need a fresh SQL.`,
+    });
+    expect(JSON.stringify(r)).not.toContain(PREP.db_password);
+    expect(r.sql).toBeUndefined();
     expect(provisioned(f.calls)).toEqual([]);
   });
 
@@ -336,6 +431,30 @@ describe("P: a private RDS over PrivateLink", () => {
     expect(unreachable(Object.assign(new Error("permission denied"), { code: "42501", severity: "ERROR" }))).toBe(false);
     expect(unreachable(new Error("self-signed certificate"))).toBe(false);
     expect(unreachable("ETIMEDOUT")).toBe(false);
+  });
+
+  test("W007 [s] at the prepare_db prompt: the stopped result carries the files, never the password or the SQL", async () => {
+    const secret: RdsPrepareSql = { ...PREP, db_password: "SuperSecretPassword_99!", prepare_db_sql: "CREATE ROLE postgres_ai_mon LOGIN PASSWORD 'SuperSecretPassword_99!';" };
+    const f = terminal(fake({ answers: ["y", "s"], rdsPrepareSql: async () => secret, runSql: async () => { throw Object.assign(new Error("permission denied"), { code: "42501", severity: "ERROR" }); } }));
+    const key = prepareStateKey(HOST, "app");
+    const r = await connect(URL_, { waitMs: 0 }, f.deps);
+    expect(r).toMatchObject({ status: "action_required", step: "prepare_db", sql_file: `/mem/prepare/${key}.sql`, env_file: `/mem/prepare/${key}.env`, nonce: "n1" });
+    expect(JSON.stringify(r)).not.toContain("SuperSecretPassword_99!");
+    expect(JSON.stringify(r)).not.toContain("CREATE ROLE");
+    expect(provisioned(f.calls)).toEqual([]);
+    expect(f.savedPrepare.size).toBe(1);
+  });
+
+  test("W007 an agent (MCP): prepare_db returns the files and tells it to call again, never the password or the SQL", async () => {
+    const secret: RdsPrepareSql = { ...PREP, db_password: "SuperSecretPassword_99!", prepare_db_sql: "CREATE ROLE postgres_ai_mon LOGIN PASSWORD 'SuperSecretPassword_99!';" };
+    const f = fake({ rdsPrepareSql: async () => secret, runSql: async () => { throw Object.assign(new Error("permission denied"), { code: "42501", severity: "ERROR" }); } });
+    const key = prepareStateKey(HOST, "app");
+    const r = await connect(URL_, { waitMs: 0, yes: true, agent: true }, f.deps);
+    expect(r).toMatchObject({ status: "action_required", step: "prepare_db", sql_file: `/mem/prepare/${key}.sql`, env_file: `/mem/prepare/${key}.env`, nonce: "n1" });
+    expect(r.next).toContain(`call deploy_monitoring again (saved credentials in /mem/prepare/${key}.env are loaded automatically)`);
+    expect(JSON.stringify(r)).not.toContain("SuperSecretPassword_99!");
+    expect(JSON.stringify(r)).not.toContain("CREATE ROLE");
+    expect(provisioned(f.calls)).toEqual([]);
   });
 
   test("P8 at a terminal: the SQL shown, Enter once it ran, then the marker is checked", async () => {
@@ -397,7 +516,7 @@ describe("F: refusals and failures", () => {
   test("F6 F14 the marker: a wrong password, no marker, another setup's nonce, all refused before the box", async () => {
     const wrong = fake({ readNonce: async () => { throw new Error("password authentication failed for user \"postgres_ai_mon\""); } });
     expect((await connect(URL_, { waitMs: 0, yes: true, monitoringPassword: "bad", nonce: "n1" }, wrong.deps)).next)
-      .toBe("postgres_ai_mon could not log in to app with PGAI_MON_PASSWORD (password authentication failed for user \"postgres_ai_mon\"): set it to the v_password value near the top of the SQL you ran, or re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE for a new SQL");
+      .toBe("postgres_ai_mon could not log in to app with PGAI_MON_PASSWORD (password authentication failed for user \"postgres_ai_mon\"): set it to the password of the setup SQL you ran, or re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE for a new SQL");
     const none = fake({ readNonce: async () => undefined });
     expect((await connect(URL_, { waitMs: 0, yes: true }, none.deps)).next).toStartWith("The SQL has not run in database app (perhaps in another database): run it connected to database app");
     const other = fake({ nonce: "n0" });
@@ -406,7 +525,7 @@ describe("F: refusals and failures", () => {
     for (const x of [wrong, none, other]) expect(provisioned(x.calls)).toEqual([]);
     // A resume's check is the database step (the step view fails that step, not the stack's).
     expect(wrong.events.at(-1)).toMatchObject({ event: "preparing", message: "Checking that postgres_ai_mon can log in to app with the password the SQL set" });
-    expect((await connect(URL_, { waitMs: 0, yes: true, nonce: "n1" }, fake().deps)).next).toBe("Set PGAI_MON_PASSWORD and PGAI_MON_NONCE together (both from the printed SQL's result), or neither");
+    expect((await connect(URL_, { waitMs: 0, yes: true, nonce: "n1" }, fake().deps)).next).toBe("Set PGAI_MON_PASSWORD and PGAI_MON_NONCE together, or neither (the saved env_file of step prepare_db is then used)");
   });
 
   test("F9 a box on this RDS already (another database, a direct one, one made in the console): refused before anything", async () => {
