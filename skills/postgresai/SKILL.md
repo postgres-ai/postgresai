@@ -480,12 +480,16 @@ silent about a failure:
     stack's `VpceServiceName` output and re-run with
     `--vpce-service <it>`. Never create, change or delete their AWS
     resources yourself. `"step":"prepare_db"` (the URL's user can't create
-    the role, or this machine can't reach the database): give them `sql` to
-    run as the master user in that database, from wherever they can reach it,
-    then re-run with `PGAI_MON_PASSWORD` and `PGAI_MON_NONCE` set to the
-    result's `monitoring_password` and `nonce` (in `.env`, never in the
-    command). Re-running without them issues a new SQL that replaces the
-    printed one. A result with `stacks` (several stacks publish the RDS): ask
+    the role, or this machine can't reach the database): never echo, copy, or
+    write `monitoring_password` yourself. Ask the user to run the `pgai mon
+    deploy` command directly in their own terminal (or inspect its output
+    locally), run the printed SQL as the master user from where the database is
+    reachable, and add `PGAI_MON_PASSWORD` and `PGAI_MON_NONCE` to `.env`
+    themselves (never in the chat or on the command line). Watch for both keys
+    as in "When the user leaves the terminal", with the check
+    `grep -q '^PGAI_MON_PASSWORD=' .env && grep -q '^PGAI_MON_NONCE=' .env`,
+    then re-run the deploy (re-running without them in `.env` issues new SQL
+    that replaces the previous one). A result with `stacks` (several stacks publish the RDS): ask
     the user which one, then re-run with `--vpce-service <its
     vpce_service_name>`. `choose_in_form`: the fields the user picks in the
     stack's form (no AWS on this machine). Aurora and RDS Proxy are refused: say so, with the result's
