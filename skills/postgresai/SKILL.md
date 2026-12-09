@@ -540,9 +540,21 @@ What you need to know to set up monitoring for a Supabase project:
 
 - **No URL, no password.** Run
   `pgai mon deploy --provider supabase --org <alias> --json --wait 5` (no
-  `--yes`, no URL), as in "Wait for the Supabase approval" below. PostgresAI creates `postgres_ai_mon`, the `postgres_ai` schema and
-  `pg_stat_statements` through the Supabase Management API; the database
+  `--yes`, no URL), as in "Wait for the Supabase approval" below. By default,
+  PostgresAI connects through **Supabase Database Token Access** (minimal
+  read-only OAuth app; no database role created, no `Secrets:read` scope;
+  requires Postgres 17.6.1.081+ and project-wide SSL enforcement); the database
   password is never needed or sent.
+  - If the result is `action_required` with `"step": "confirm_ssl_enforcement"`,
+    warn the user that enabling Database Token Access turns on project-wide SSL
+    enforcement and closes existing non-SSL and dedicated pooler connections,
+    then re-run with `--confirm-ssl-enforcement` once they confirm (or pass
+    `--pg-monitor` to keep SSL enforcement unchanged and restrict access to
+    metadata only via `postgres_ai_mon`, which requires full Supabase OAuth
+    access).
+  - If the result is `action_required` with `"step": "full_access_required"`
+    (e.g., Postgres < 17.6.1.081 or `--pg-monitor`), tell the user why full
+    Supabase access is needed and re-run with `--pg-monitor` once approved.
 - **Connect Supabase once.** The first time, the deploy prints a Supabase
   consent link. The user opens it, picks the Supabase organization that owns
   the project, and approves. The deploy waits for that and then goes on by

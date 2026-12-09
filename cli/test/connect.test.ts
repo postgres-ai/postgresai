@@ -2086,7 +2086,7 @@ describe("mon deploy for Supabase: connect the org through the browser (platform
       f.deps.confirm = async () => true;
       const r = await connect(SB, { waitMs: 0, yes: true, ...(plan ? { plan } : {}) }, f.deps);
       expect(r.status).toBe("in_progress");
-      expect(f.calls.filter((c) => c.startsWith("options") || c.startsWith("quote"))).toEqual([`options ${sent ?? "-"}`, `quote ${sent ?? "-"}`]);
+      expect(f.calls.filter((c) => c.startsWith("options") || c.startsWith("quote"))).toEqual([`quote ${sent ?? "-"}`, `options ${sent ?? "-"}`]);
       expect(f.calls.filter((c) => c.startsWith("connect"))).toEqual([
         `connect ${JSON.stringify({ project_ref: REF, cloud: "aws", location: "us-east-1", ...(sent ? { software_plan: sent } : {}) })}`]);
     }
@@ -2142,9 +2142,9 @@ describe("mon deploy for Supabase: connect the org through the browser (platform
     };
     const result = await connect(SB, { waitMs: 0, cloud: "Hetzner", location: "hel1", yes: true }, f.deps);
     expect(result).toMatchObject({ status: "in_progress", cloud: "hetzner", location: "hel1", location_reason: "explicit" });
-    expect(f.calls).toEqual(["list", `start ${SB_PUBLIC}`,
+    expect(f.calls).toEqual(["list", `start ${SB_PUBLIC}`, "quote",
       `options ${JSON.stringify({ supabase_project_ids: [REF], cloud: "hetzner", location: "hel1", check_stock: true })}`,
-      "quote", `connect ${JSON.stringify({ project_ref: REF, cloud: "hetzner", location: "hel1" })}`]);
+      `connect ${JSON.stringify({ project_ref: REF, cloud: "hetzner", location: "hel1" })}`]);
     expect(lines.indexOf("Monitoring box: Hetzner, hel1 (as chosen)")).toBeLessThan(lines.findIndex((l) => l.startsWith("Estimated cost")));
   });
 
