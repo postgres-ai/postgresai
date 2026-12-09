@@ -45,7 +45,7 @@ const MS_PER_DAY = 86_400_000;
 const MS_15M = 15 * 60_000;
 const MS_3H = 3 * 3_600_000;
 const MAX_V4_PARTS_PER_JOB = 3;
-const LABEL_SEP = "\u001f";
+const LABEL_SEP = "||";
 
 interface V4PartSpec {
   id: string;
@@ -57,7 +57,7 @@ interface V4PartSpec {
   stepMs: number;
   windowMs: number;
   matcherSql?: string;
-  /** Optional label keys to group by inside a single Parquet scan (`id\u001fval1\u001fval2`). */
+  /** Optional label keys to group by inside a single Parquet scan (`id||val1||val2`). */
   groupByLabels?: string[];
 }
 
@@ -72,9 +72,9 @@ function buildV4Leaf(spec: V4PartSpec): string {
   if (spec.groupByLabels && spec.groupByLabels.length > 0) {
     const labelExpr = spec.groupByLabels
       .map((k) => `coalesce(labels[${sqlLit(k)}], '')`)
-      .join(` || chr(31) || `);
+      .join(` || '||' || `);
     return (
-      `SELECT ${sqlLit(spec.id)} || chr(31) || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
+      `SELECT ${sqlLit(spec.id + "||")} || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
       `  SELECT labels, t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
       `  WHERE NOT isnan(value)\n` +
       `) GROUP BY 1, t`
