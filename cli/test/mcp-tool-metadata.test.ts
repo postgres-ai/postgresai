@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpServer } from "../lib/mcp-server";
 
-test("tools/list exposes all 19 tools with explicit safety hints and useful descriptions", async () => {
+test("tools/list exposes all 23 tools with explicit safety hints and useful descriptions", async () => {
   // Exercise the registered tools/list handler without stdio, credentials, or API calls.
   let listTools: (() => unknown) | undefined;
   const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
@@ -27,9 +27,11 @@ test("tools/list exposes all 19 tools with explicit safety hints and useful desc
       create_action_item: [false, false], update_action_item: [false, true],
       deploy_monitoring: [false, false], list_reports: [true, true],
       list_report_files: [true, true], get_report_data: [true, true],
+      list_walls_and_cliffs: [true, true], inspect_wall_or_cliff: [true, true],
+      simulate_upgrade_cliffs: [true, true], query_monitoring: [true, true],
     };
     expect(tools.map(tool => tool.name).sort()).toEqual(Object.keys(expected).sort());
-    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(9);
+    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(13);
     for (const tool of tools) {
       const [readOnlyHint, idempotentHint] = expected[tool.name]!;
       expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint: false, idempotentHint, openWorldHint: true });

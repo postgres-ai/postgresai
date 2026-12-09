@@ -37,6 +37,13 @@ import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendA
 import { resolveBaseUrls, type RootOptsLike as BaseUrlOpts } from "./util";
 import { connect, parseUrl, platformDeps } from "./connect";
 import { vcpusArg } from "./deploy-surface";
+import {
+  collectMonitoringCliffsReport,
+  detectMonitoringDialect,
+  runMonitoringQuery,
+  simulateUpgrade,
+  type CloudPlatform,
+} from "./cliffs";
 
 // MCP SDK imports - Bun handles these directly
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -698,6 +705,193 @@ export async function handleToolCall(
       return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
     }
 
+    // Cliffs & Walls + unified monitoring query tools
+    const VALID_CLOUD_PLATFORMS = new Set<CloudPlatform>([
+      "aws_rds",
+      "aws_aurora",
+      "gcp_cloudsql",
+      "supabase",
+      "azure_flex",
+      "self_hosted",
+    ]);
+    const parsePlatformArg = (raw: unknown): { value?: CloudPlatform; error?: string } => {
+      if (raw === undefined || raw === null) return {};
+      const s = String(raw).trim();
+      if (!s) return {};
+      if (!VALID_CLOUD_PLATFORMS.has(s as CloudPlatform)) {
+        return { error: `Invalid platform '${s}'. Allowed: ${[...VALID_CLOUD_PLATFORMS].join(", ")}` };
+      }
+      return { value: s as CloudPlatform };
+    };
+
+    if (toolName === "list_walls_and_cliffs") {
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      const project = args.project !== undefined ? String(args.project) : undefined;
+      const instanceId = args.instance_id !== undefined ? String(args.instance_id) : undefined;
+      if (!project && !instanceId) {
+        return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
+      }
+      const plat = parsePlatformArg(args.platform);
+      if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
+      const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
+      const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
+      const report = await collectMonitoringCliffsReport({
+        apiKey,
+        apiBaseUrl,
+        project,
+        instanceId,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        historyDays,
+        platform: plat.value,
+        includeConePoints: Boolean(args.include_cone_points),
+      });
+      const includeSafe = args.include_safe === true;
+      const filtered = includeSafe
+        ? report
+        : {
+            ...report,
+            items: report.items.filter((i) => i.status !== "safe" && i.status !== "unknown"),
+          };
+      return { content: [{ type: "text", text: JSON.stringify(filtered, null, 2) }] };
+    }
+
+    if (toolName === "inspect_wall_or_cliff") {
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      const itemId = String(args.item_id ?? "").trim();
+      if (!itemId) {
+        return { content: [{ type: "text", text: "item_id is required" }], isError: true };
+      }
+      const project = args.project !== undefined ? String(args.project) : undefined;
+      const instanceId = args.instance_id !== undefined ? String(args.instance_id) : undefined;
+      if (!project && !instanceId) {
+        return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
+      }
+      const plat = parsePlatformArg(args.platform);
+      if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
+      const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
+      const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
+      const report = await collectMonitoringCliffsReport({
+        apiKey,
+        apiBaseUrl,
+        project,
+        instanceId,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        historyDays,
+        platform: plat.value,
+        includeConePoints: true,
+      });
+      const needle = itemId.toLowerCase();
+      const exact = report.items.find((i) => i.id.toLowerCase() === needle);
+      const prefixMatches = exact
+        ? [exact]
+        : report.items.filter((i) => i.id.toLowerCase().startsWith(needle + "_"));
+      if (prefixMatches.length !== 1) {
+        const hint =
+          prefixMatches.length > 1
+            ? `Ambiguous item_id '${itemId}'. Matches: ${prefixMatches.map((i) => i.id).join(", ")}`
+            : `Unknown item_id '${itemId}'. Available: ${report.items.map((i) => i.id).join(", ")}`;
+        return {
+          content: [{ type: "text", text: hint }],
+          isError: true,
+        };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(prefixMatches[0], null, 2) }] };
+    }
+
+    if (toolName === "simulate_upgrade_cliffs") {
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      const targetPg = Number(String(args.target_pg_version ?? "").replace(/^pg/i, ""));
+      if (!Number.isInteger(targetPg) || targetPg < 14 || targetPg > 25) {
+        return { content: [{ type: "text", text: "target_pg_version must be an integer Postgres major version (e.g., 18 or 19)" }], isError: true };
+      }
+      const project = args.project !== undefined ? String(args.project) : undefined;
+      const instanceId = args.instance_id !== undefined ? String(args.instance_id) : undefined;
+      if (!project && !instanceId) {
+        return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
+      }
+      const report = await collectMonitoringCliffsReport({
+        apiKey,
+        apiBaseUrl,
+        project,
+        instanceId,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        historyDays: 7,
+      });
+      const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
+      return { content: [{ type: "text", text: JSON.stringify(sim, null, 2) }] };
+    }
+
+    if (toolName === "query_monitoring") {
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      const query = String(args.query ?? "").trim();
+      if (!query) {
+        return { content: [{ type: "text", text: "query is required" }], isError: true };
+      }
+      if (query.length > 32768) {
+        return { content: [{ type: "text", text: "query exceeds maximum length (32768 bytes)" }], isError: true };
+      }
+      const project = args.project !== undefined ? String(args.project) : undefined;
+      const instanceId =
+        args.instance_id !== undefined
+          ? String(args.instance_id)
+          : project
+            ? await resolveMonitoringInstanceId({
+                apiKey,
+                apiBaseUrl,
+                project,
+                orgId: scope.orgId,
+                orgScope: scope.orgScope,
+              })
+            : "";
+      if (!instanceId) {
+        return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
+      }
+      const requestedDialect = args.dialect ? String(args.dialect) : "auto";
+      const dialect =
+        requestedDialect === "sql" || requestedDialect === "v4_sql"
+          ? "v4_sql"
+          : requestedDialect === "promql" || requestedDialect === "v3_promql"
+            ? "v3_promql"
+            : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl, orgScope: scope.orgScope });
+      if (dialect === "v4_sql") {
+        // Defense-in-depth client guard (server-side pgai-mon also enforces read-only SELECT-only DuckDB)
+        const stripped = query.replace(/^(\s*--[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*/g, "");
+        if (!/^(select|with)\b/i.test(stripped) || /\b(copy|attach|detach|install|load|pragma|set|call|create|drop|insert|update|delete|alter|read_csv|read_parquet|read_json|read_text|glob|httpfs)\b/i.test(stripped)) {
+          return {
+            content: [{ type: "text", text: "query_monitoring SQL must be a read-only SELECT/WITH query over monitoring tables/macros" }],
+            isError: true,
+          };
+        }
+      }
+      const kind =
+        dialect === "v4_sql"
+          ? "sql"
+          : args.start && args.end
+            ? "promql_range"
+            : "promql_instant";
+      const output = await runMonitoringQuery(
+        apiKey,
+        {
+          instanceId,
+          kind,
+          query,
+          at: args.at ? String(args.at) : undefined,
+          start: args.start ? String(args.start) : undefined,
+          end: args.end ? String(args.end) : undefined,
+          stepS: args.step_s !== undefined ? Number(args.step_s) : undefined,
+        },
+        { apiBaseUrl, orgScope: scope.orgScope },
+      );
+      return { content: [{ type: "text", text: JSON.stringify(output, null, 2) }], isError: Boolean(output.error) };
+    }
+
     throw new Error(`Unknown tool: ${toolName}`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1186,6 +1380,104 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
               check_id: { type: "string", description: "Filter by check ID (e.g., 'H002', 'F004')" },
               debug: { type: "boolean", description: "Enable verbose debug logs" },
             },
+            additionalProperties: false,
+          },
+        },
+        // Cliffs & Walls & Monitoring Query Tools
+        {
+          name: "list_walls_and_cliffs",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
+          description:
+            "Evaluate version-aware Postgres Walls (hard limits: 64 TiB cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, OID/catalog churn, WAL slots, columns, TOAST OID exhaustion) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout tie-break, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              project: { type: "string", description: "Project ID, alias, or name" },
+              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+              history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+              platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"], description: "Cloud platform ceiling override" },
+              include_safe: { type: "boolean", description: "Include SAFE and UNKNOWN items (default: false)" },
+              include_cone_points: { type: "boolean", description: "Include projected p10/p50/p90 forecast cone points" },
+            },
+            additionalProperties: false,
+          },
+        },
+        {
+          name: "inspect_wall_or_cliff",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
+          description:
+            "Deep-dive inspection of one specific Wall or Performance Cliff (e.g., W1_total_storage, W5_multixact_members, C1_lockmanager_fastpath, C3_subtrans_slru). Returns forecast cones, armed precursors, reclaim runway simulation, PG version behavior, and concrete mitigation steps.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              item_id: { type: "string", description: "Wall or cliff ID (e.g., W1_total_storage, C1_lockmanager_fastpath)" },
+              project: { type: "string", description: "Project ID, alias, or name" },
+              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+              history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+              platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"] },
+            },
+            required: ["item_id"],
+            additionalProperties: false,
+          },
+        },
+        {
+          name: "simulate_upgrade_cliffs",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
+          description:
+            "Simulate how upgrading to a newer Postgres major version (e.g., PG18 or PG19) eliminates or mitigates active Walls and Performance Cliffs for a project.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              target_pg_version: { type: "number", description: "Target Postgres major version (e.g., 18 or 19)" },
+              project: { type: "string", description: "Project ID, alias, or name" },
+              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+            },
+            required: ["target_pg_version"],
+            additionalProperties: false,
+          },
+        },
+        {
+          name: "query_monitoring",
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+          },
+          description:
+            "Run a live monitoring query against a project's monitoring box. Automatically supports both v4 monitoring (pgai-mon DuckDB SQL) and v3 monitoring (VictoriaMetrics PromQL instant/range).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              ...ORG_ID_TOOL_PROPERTY,
+              query: { type: "string", description: "PromQL expression (v3) or DuckDB SQL query (v4)" },
+              project: { type: "string", description: "Project ID, alias, or name" },
+              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+              dialect: { type: "string", enum: ["auto", "sql", "promql"], description: "Query dialect (default: auto-detect)" },
+              at: { type: "string", description: "RFC3339 timestamp for PromQL instant query" },
+              start: { type: "string", description: "RFC3339 start timestamp for PromQL range query" },
+              end: { type: "string", description: "RFC3339 end timestamp for PromQL range query" },
+              step_s: { type: "number", description: "Step in seconds for PromQL range query" },
+            },
+            required: ["query"],
             additionalProperties: false,
           },
         },

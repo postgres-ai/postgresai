@@ -5132,9 +5132,8 @@ describe("Version-aware SQL query selection (PG13-PG19)", () => {
           expect(typeof sql).toBe("string");
           expect(sql.length).toBeGreaterThan(0);
           if (trimmedSql.startsWith(";")) {
-            expect(metric).toBe("pg_stat_io");
+            expect(["pg_stat_io", "pg_stat_slru"]).toContain(metric);
             expect(version).toBe(11);
-            expect(trimmedSql).toMatch(/pg_stat_io only available/i);
             continue;
           }
           expect(trimmedSql).toMatch(sqlStartPattern);

@@ -68,6 +68,18 @@ const REQUIRED_METRICS = [
   "xmin_horizon_snapshot",
   // I/O statistics (I001)
   "pg_stat_io",
+  // Cliffs & Walls v2 direct-to-Postgres metrics
+  "table_size_detailed",
+  "pg_stat_slru",
+  "pg_stat_activity",
+  "wait_events",
+  "replication_slots",
+  "pg_wal_size",
+  "pg_int4_headroom",
+  "pg_fastpath_pressure",
+  "pg_subtrans_overflow",
+  "pg_notify_queue",
+  "pg_schema_limits",
 ];
 
 function main() {

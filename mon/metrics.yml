@@ -5483,6 +5483,298 @@ metrics:
       - "*"
     is_instance_level: true
     statement_timeout_seconds: 15
+  pg_int4_headroom:
+    description: >
+      Tracks 4-byte integer (int4 / smallint) column and sequence headroom toward
+      hard overflow walls (2,147,483,647 for int4; 32,767 for int2), including
+      int8 sequences feeding int4 columns. Returns the top 30 highest-utilization
+      sequences/columns per database.
+    sqls:
+      11: |-
+        with seq_owners as (
+          select
+            d.objid as seq_oid,
+            c.oid as table_oid,
+            n.nspname as table_schema,
+            c.relname as table_name,
+            a.attname as col_name,
+            t.typname as col_type,
+            case t.typname
+              when 'int2' then 32767::numeric
+              when 'int4' then 2147483647::numeric
+              when 'int8' then 9223372036854775807::numeric
+              else null
+            end as col_type_max
+          from pg_depend d
+          join pg_class c on c.oid = d.refobjid and c.relkind in ('r', 'p')
+          join pg_namespace n on n.oid = c.relnamespace
+          join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+          join pg_type t on t.oid = a.atttypid
+          where d.classid = 'pg_class'::regclass
+            and d.refclassid = 'pg_class'::regclass
+            and d.deptype in ('a', 'i')
+            and n.nspname not in ('pg_catalog', 'information_schema')
+        ),
+        seq_candidates as materialized (
+          select
+            sc.oid as seq_oid,
+            seq.seqstart as seq_start,
+            sn.nspname as tag_schema,
+            sc.relname as tag_sequence,
+            coalesce(o.table_schema || '.' || o.table_name, '') as tag_table,
+            coalesce(o.col_name, '') as tag_column,
+            coalesce(o.col_type, format_type(seq.seqtypid, null)) as tag_col_type,
+            least(
+              seq.seqmax::numeric,
+              coalesce(o.col_type_max, seq.seqmax::numeric)
+            ) as effective_max
+          from pg_sequence seq
+          join pg_class sc on sc.oid = seq.seqrelid and sc.relkind = 'S' and sc.relpersistence <> 't'
+          join pg_namespace sn on sn.oid = sc.relnamespace
+          left join seq_owners o on o.seq_oid = sc.oid
+          where sn.nspname !~ '^pg_(catalog|toast|temp_)'
+            and sn.nspname <> 'information_schema'
+            and seq.seqincrement > 0
+            and seq.seqmax > 0
+            and not exists (
+              select 1 from pg_locks l
+              where l.relation = sc.oid and l.mode = 'AccessExclusiveLock'
+            )
+          order by (least(seq.seqmax::numeric, coalesce(o.col_type_max, seq.seqmax::numeric)) <= 2147483647) desc, sc.oid
+          limit 500
+        ),
+        seq_stats as (
+          select
+            c.tag_schema,
+            c.tag_sequence,
+            c.tag_table,
+            c.tag_column,
+            c.tag_col_type,
+            case
+              when has_sequence_privilege(c.seq_oid, 'SELECT, USAGE')
+                then coalesce(pg_sequence_last_value(c.seq_oid::regclass), c.seq_start)::numeric
+              else null
+            end as current_val,
+            c.effective_max
+          from seq_candidates c
+        )
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          tag_schema,
+          tag_sequence,
+          tag_table,
+          tag_column,
+          tag_col_type,
+          current_val::float8 as last_value,
+          effective_max::float8 as max_value,
+          greatest(effective_max - current_val, 0)::float8 as remaining,
+          round((100.0 * greatest(current_val, 0) / nullif(effective_max, 0))::numeric, 4)::float8 as used_pct
+        from seq_stats
+        where current_val is not null
+          and (
+            effective_max <= 2147483647
+            or (100.0 * greatest(current_val, 0) / nullif(effective_max, 0)) >= 1.0
+          )
+        order by used_pct desc nulls last
+        limit 30
+    gauges:
+      - "*"
+    statement_timeout_seconds: 15
+  pg_fastpath_pressure:
+    description: >
+      Tracks fast-path lock overflow pressure (LWLock:LockManager cliff):
+      non-fastpath relation locks in pg_locks, maximum indexes per table,
+      tables exceeding 14 or 50 indexes, and maximum partition count.
+    sqls:
+      11: |-
+        with idx_counts as (
+          select indrelid, count(*) as idx_cnt
+          from pg_index
+          join pg_class c on c.oid = pg_index.indrelid
+          join pg_namespace n on n.oid = c.relnamespace
+          where n.nspname not in ('pg_catalog', 'information_schema')
+          group by indrelid
+        ),
+        part_counts as (
+          select inhparent, count(*) as part_cnt
+          from pg_inherits
+          group by inhparent
+        ),
+        lock_snap as (
+          select
+            count(*) filter (where locktype = 'relation') as total_rel_locks,
+            count(*) filter (where locktype = 'relation' and not fastpath) as non_fastpath_rel_locks,
+            count(*) as total_locks
+          from pg_locks
+          where database is null or database = (select oid from pg_database where datname = current_database())
+        )
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          coalesce((select total_rel_locks from lock_snap), 0)::int8 as total_rel_locks,
+          coalesce((select non_fastpath_rel_locks from lock_snap), 0)::int8 as non_fastpath_rel_locks,
+          coalesce((select total_locks from lock_snap), 0)::int8 as total_locks,
+          coalesce((select max(idx_cnt) from idx_counts), 0)::int8 as max_indexes_per_table,
+          coalesce((select count(*) from idx_counts where idx_cnt >= 14), 0)::int8 as tables_gte_14_indexes,
+          coalesce((select count(*) from idx_counts where idx_cnt >= 50), 0)::int8 as tables_gte_50_indexes,
+          coalesce((select max(part_cnt) from part_counts), 0)::int8 as max_partitions_per_table
+    gauges:
+      - "*"
+    statement_timeout_seconds: 15
+  pg_subtrans_overflow:
+    description: >
+      Tracks PG16+ backend subtransaction cache usage and overflows
+      (PGPROC_MAX_CACHED_SUBXIDS = 64) via pg_stat_get_backend_subxact().
+    sqls:
+      11: |-
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          0::int8 as overflowed_backends,
+          0::int8 as active_subxact_backends,
+          0::int8 as max_subxact_count,
+          0::float8 as max_subxact_pct_of_limit
+        where false
+      16: |-
+        with subx as (
+          select (pg_stat_get_backend_subxact(beid)).*
+          from pg_stat_get_backend_idset() as beid
+        )
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          count(*) filter (where subxact_overflowed)::int8 as overflowed_backends,
+          count(*) filter (where subxact_count > 0)::int8 as active_subxact_backends,
+          coalesce(max(subxact_count), 0)::int8 as max_subxact_count,
+          round((100.0 * coalesce(max(subxact_count), 0) / 64.0)::numeric, 2)::float8 as max_subxact_pct_of_limit
+        from subx
+    gauges:
+      - "*"
+    is_instance_level: true
+    statement_timeout_seconds: 15
+  pg_notify_queue:
+    description: >
+      Tracks LISTEN/NOTIFY async queue fullness (pg_notification_queue_usage)
+      and active notify-related wait events.
+    sqls:
+      11: |-
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          coalesce(pg_notification_queue_usage(), 0)::float8 as queue_usage_ratio,
+          (
+            select count(*)::int8
+            from pg_stat_activity
+            where wait_event in ('NotifyQueue', 'NotifySLRU', 'NotifyQueueTail')
+          ) as notify_waiters
+    gauges:
+      - "*"
+    is_instance_level: true
+    statement_timeout_seconds: 15
+  pg_schema_limits:
+    description: >
+      Tracks structural PostgreSQL schema walls: column count approaching 1,600
+      (including dropped columns), system catalog dead-tuple churn (OID/temp-table
+      canary), largest TOAST relation size, and tables > 500 GiB (DROP TABLE standby stall risk).
+    sqls:
+      11: |-
+        with user_tables as (
+          select c.oid, c.reltoastrelid, c.relpages
+          from pg_class c
+          join pg_namespace n on n.oid = c.relnamespace
+          where c.relkind in ('r', 'm')
+            and c.relpersistence <> 't'
+            and n.nspname !~ '^pg_(catalog|toast|temp_)'
+            and n.nspname <> 'information_schema'
+        ),
+        col_counts as (
+          select attrelid, max(attnum) as max_attnum
+          from pg_attribute
+          where attrelid in (select oid from user_tables)
+            and attnum > 0
+          group by attrelid
+        ),
+        top_tables as materialized (
+          select ut.oid, ut.reltoastrelid
+          from user_tables ut
+          where not exists (
+            select 1 from pg_locks l
+            where l.relation = ut.oid and l.mode = 'AccessExclusiveLock'
+          )
+          order by ut.relpages desc
+          limit 200
+        ),
+        table_sizes as (
+          select
+            tt.oid,
+            pg_table_size(tt.oid) as tbl_bytes
+          from top_tables tt
+        ),
+        top_toast_tables as materialized (
+          select t.oid as toast_oid
+          from user_tables ut
+          join pg_class t on t.oid = ut.reltoastrelid
+          where ut.reltoastrelid <> 0
+            and not exists (
+              select 1 from pg_locks l
+              where l.relation = t.oid and l.mode = 'AccessExclusiveLock'
+            )
+          order by t.relpages desc
+          limit 200
+        ),
+        toast_sizes as (
+          select pg_total_relation_size(toast_oid) as toast_bytes
+          from top_toast_tables
+        ),
+        toast_tuples_agg as (
+          select coalesce(max(greatest(t.reltuples, 0)::int8), 0)::int8 as max_toast_reltuples
+          from user_tables ut
+          join pg_class t on t.oid = ut.reltoastrelid
+          where ut.reltoastrelid <> 0
+        ),
+        cat_dead as (
+          select coalesce(sum(n_dead_tup), 0)::int8 as dead_tup
+          from pg_stat_sys_tables
+          where schemaname = 'pg_catalog'
+            and relname in ('pg_class', 'pg_attribute', 'pg_type', 'pg_depend')
+        ),
+        uuid_index_candidates as (
+          select i.indexrelid, ic.relpages
+          from pg_index i
+          join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
+          join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+          join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
+          join pg_namespace tn on tn.oid = tc.relnamespace
+          join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+          where i.indisvalid
+            and i.indkey[0] > 0
+            and tn.nspname !~ '^pg_(catalog|toast|temp_)'
+            and tn.nspname <> 'information_schema'
+            and a.atttypid = 'uuid'::regtype
+        ),
+        top_uuid_index_candidates as materialized (
+          select u.indexrelid
+          from uuid_index_candidates u
+          where not exists (
+            select 1 from pg_locks l
+            where l.relation = u.indexrelid and l.mode = 'AccessExclusiveLock'
+          )
+          order by u.relpages desc
+          limit 200
+        ),
+        top_uuid_indexes as (
+          select pg_relation_size(indexrelid) as idx_bytes
+          from top_uuid_index_candidates
+        )
+        select /* pgwatch_generated */
+          (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
+          coalesce((select max(max_attnum) from col_counts), 0)::int8 as max_table_attnum,
+          coalesce((select count(*) from col_counts where max_attnum >= 800), 0)::int8 as tables_gte_800_cols,
+          coalesce((select dead_tup from cat_dead), 0)::int8 as catalog_dead_tuples,
+          coalesce((select max(toast_bytes) from toast_sizes), 0)::int8 as max_toast_size_bytes,
+          coalesce((select max_toast_reltuples from toast_tuples_agg), 0)::int8 as max_toast_reltuples,
+          coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib,
+          coalesce((select count(*) from uuid_index_candidates), 0)::int8 as uuid_index_count,
+          coalesce((select max(idx_bytes) from top_uuid_indexes), 0)::int8 as largest_uuid_index_bytes
+    gauges:
+      - "*"
+    statement_timeout_seconds: 15
 
   pg_stat_lock:
     description: Native heavyweight lock statistics (PG19+); waits counts waits exceeding deadlock_timeout.
@@ -5683,6 +5975,11 @@ presets:
       multixact_size: 300
       pg_stat_io: 30
       pg_wal_size: 30
+      pg_int4_headroom: 300
+      pg_fastpath_pressure: 60
+      pg_subtrans_overflow: 30
+      pg_notify_queue: 30
+      pg_schema_limits: 3600
   pg_index_pilot:
     metrics:
       pg_index_pilot: 30

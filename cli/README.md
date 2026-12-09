@@ -667,6 +667,18 @@ npx pgai mon dashboard --org acme --project my-db --uid node-overview --panel 14
 
 Flags (`--instance`, `--uid`, `--panel`, `--from`, `--to`, `--var`, `--no-sql`, `--raw`, `--timeout`, `--json`) override URL values (defaults: 6 h window, first dashboard, up to 12 panels, top 8 series). Without `--org`/`--org-id`/`PGAI_ORG`/`PGAI_ORG_ID`, the org alias comes from the URL. Exits 1 if any panel query fails or is unanswered.
 
+### Cliffs & Walls forecasting (`cliffs` group)
+
+Evaluate Postgres 14–19 hard limits (W1–W11) and performance cliffs (C1–C14) via Console monitoring, direct `--db`, or `--fixture`:
+
+```bash
+npx pgai@latest cliffs --project prod-main --org acme
+npx pgai@latest cliffs inspect W1_total_storage --project prod-main --org acme
+npx pgai@latest cliffs simulate --upgrade-to 19 --project prod-main --org acme
+```
+
+See the [Cliffs & Walls CLI guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md) and [docs](https://postgres.ai/docs/monitoring/cliffs-and-walls) for all flags (`--instance`, `--db`, `--days`, `--since`, `--platform`, `--all`, `--json`).
+
 ### MCP server (`mcp` group)
 
 ```bash
@@ -698,6 +710,7 @@ Tools exposed:
 - `orgs_list`: list accessible organizations (args: `{ debug? }`; no `org_id`). Returns `{ org_id, alias, name, is_active }[]`, or `[]` if none. Use first with a global token.
 - `mon_sql`: query the Monitoring v4 telemetry store with one read-only DuckDB SQL statement (args: `{ query, project?, instance_id?, org_id?, limit?, timeout_seconds? }`). Pass exactly one `project` (ID, alias, or name) or `instance_id`; the MCP server does not infer a monitoring box from its working directory. Returns lossless JSON (`columns`, `rows`, `truncated`, and optional row count/timing). `limit` caps returned rows and sets `truncated`; use SQL `LIMIT` or aggregation to reduce remote work within the 1 MB result budget. The default wait matches `npx pgai mon sql` poll pacing, with an 11-minute fallback (explicit `timeout_seconds`: 1–1800); configure the MCP client's request timeout accordingly. A client timeout does not cancel an already queued query; retrying queues another read-only job. An `unknown_kind` error points to a v3 VictoriaMetrics box that needs upgrading to v4.
 - `mon_dashboard`: inspect a Monitoring v4 dashboard or panel by Console URL or flags (args: `{ url?, project?, instance_id?, org_id?, uid?, panel?, from?, to?, vars?, include_sql?, raw?, format?, timeout_seconds? }`). Returns a compact Markdown digest (or JSON with `format: "json"`) with p50, peak, server-filled DuckDB SQL for `mon_sql` follow-ups, plus a downsampled timeline and sibling panel IDs for single-panel views. Exception to the `org_id` rule above: when `url` is given without `org_id`, the organization alias is inferred from the URL; explicit `org_id` overrides it.
+- `list_walls_and_cliffs`, `inspect_wall_or_cliff`, `simulate_upgrade_cliffs`, `query_monitoring`: Cliffs & Walls assessment, single-item inspection, PG 18/19 upgrade simulation, and read-only monitoring queries (see [cliffs.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md)).
 - `list_issues`: returns the same JSON as `npx pgai issues list` (args: `{ org_id, status?, hidden_only?, limit?, offset?, debug? }`; 50 issues by default, at most 500), plus a second text block with the total and how to get the next page (`Showing 1–50 of 120 open issues. Use offset=50 for the next page, or limit=120 for all.`). Unlike the CLI, omitting `status` returns open and closed issues; pass `status: "open"` to match the CLI default.
 - `view_issue`: view a single issue with its comments (args: `{ issue_id, org_id, debug? }`).
 - `create_issue`: create a new issue (args: `{ title, description?, org_id, project_id?, labels?, attachments?, is_hidden?, debug? }`).
