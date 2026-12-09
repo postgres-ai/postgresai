@@ -44,6 +44,7 @@ function formatRunway(item: CliffAssessmentItem): string {
     }
     return "flat/declining";
   }
+  if (f.days_to_limit_p50 >= 3650) return ">10y";
   if (f.days_to_limit_p50 < 2) {
     const hrs = Math.max(1, Math.round(f.days_to_limit_p50 * 24));
     return `~${hrs}h (${f.days_to_limit_p50}d)`;

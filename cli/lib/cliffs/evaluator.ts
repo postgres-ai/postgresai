@@ -1859,7 +1859,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   for (const item of items) {
     counts[item.status]++;
     const d = item.forecast?.days_to_limit_p50 ?? null;
-    if (d !== null && (soonestDays === null || d < soonestDays)) {
+    if (d !== null && d < 3650 && (soonestDays === null || d < soonestDays)) {
       soonestDays = d;
       soonestId = item.id;
     }

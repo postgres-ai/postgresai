@@ -1592,7 +1592,12 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
     return;
   }
 
-  const opts = { ...actionCommand.opts<OrgOptions>() };
+  const parentOrg = actionCommand.parent?.opts<OrgOptions>() ?? {};
+  const childOrg = actionCommand.opts<OrgOptions>();
+  const opts: OrgOptions = {
+    org: childOrg.org ?? parentOrg.org,
+    orgId: childOrg.orgId ?? parentOrg.orgId,
+  };
   // For `pgai mon dashboard "<console-url>"`, infer --org from the URL ONLY when
   // no explicit flag or env org selector (--org/--org-id/PGAI_ORG/PGAI_ORG_ID) was given.
   if (
@@ -5201,6 +5206,7 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
 
 // Monitoring services management
 const cliffsCmd = withOrgOptions(program.command("cliffs"))
+  .enablePositionalOptions()
   .description("evaluate version-aware PostgreSQL Walls & Performance Cliffs (monitoring v4/v3 or direct --db)")
   .option("--project <id|alias>", "project id, alias, or name to query via Console monitoring (v4 DuckDB or v3 VictoriaMetrics)")
   .option("--instance <uuid>", "monitoring instance uuid (instead of --project)")
@@ -5360,7 +5366,8 @@ withOrgOptions(cliffsCmd.command("inspect"))
         "azure_flex",
         "self_hosted",
       ]);
-      const rawPlatform = opts.platform || cliffsCmd.opts().platform;
+      const parentOpts = cliffsCmd.opts();
+      const rawPlatform = opts.platform || parentOpts.platform;
       if (rawPlatform && !VALID_CLIFFS_PLATFORMS.has(rawPlatform as CloudPlatform)) {
         console.error(
           `Invalid --platform '${rawPlatform}'. Expected one of: ${[...VALID_CLIFFS_PLATFORMS].join(", ")}`,
@@ -5369,8 +5376,12 @@ withOrgOptions(cliffsCmd.command("inspect"))
         return;
       }
       const platform = rawPlatform as CloudPlatform | undefined;
-      const dbUrl = opts.db || cliffsCmd.opts().db;
-      const fixtureName = opts.fixture || cliffsCmd.opts().fixture;
+      const dbUrl = opts.db || parentOpts.db;
+      const fixtureName = opts.fixture || parentOpts.fixture;
+      const project = opts.project || parentOpts.project;
+      const explicitInstance = opts.instance || parentOpts.instance;
+      const daysVal = Number(opts.days ?? parentOpts.days ?? 30) || 30;
+      const jsonOut = Boolean(opts.json || parentOpts.json);
       let report;
       if (fixtureName) {
         const fx = getCliffsFixture(fixtureName);
@@ -5395,8 +5406,8 @@ withOrgOptions(cliffsCmd.command("inspect"))
           return;
         }
         const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
-        if (!opts.project && !instanceId) {
+        const instanceId = explicitInstance || (!project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        if (!project && !instanceId) {
           console.error("Pass --project <id|alias>, --instance <uuid>, or --db <postgres://...>.");
           process.exitCode = 1;
           return;
@@ -5404,10 +5415,10 @@ withOrgOptions(cliffsCmd.command("inspect"))
         report = await collectMonitoringCliffsReport({
           apiKey,
           apiBaseUrl,
-          project: opts.project,
+          project,
           instanceId,
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
-          historyDays: Number(opts.days ?? 30) || 30,
+          historyDays: daysVal,
           platform,
           includeConePoints: true,
         });
@@ -5432,7 +5443,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
         process.exitCode = 1;
         return;
       }
-      if (opts.json) {
+      if (jsonOut) {
         console.log(JSON.stringify(item, null, 2));
       } else {
         console.log(renderCliffInspect(item));
@@ -5468,9 +5479,13 @@ withOrgOptions(cliffsCmd.command("simulate"))
         process.exitCode = 1;
         return;
       }
-      const dbUrl = opts.db || cliffsCmd.opts().db;
-      const fixtureName = opts.fixture || cliffsCmd.opts().fixture;
-      const sinceRaw = opts.since || cliffsCmd.opts().since;
+      const parentOpts = cliffsCmd.opts();
+      const dbUrl = opts.db || parentOpts.db;
+      const fixtureName = opts.fixture || parentOpts.fixture;
+      const sinceRaw = opts.since || parentOpts.since;
+      const project = opts.project || parentOpts.project;
+      const explicitInstance = opts.instance || parentOpts.instance;
+      const jsonOut = Boolean(opts.json || parentOpts.json);
       const sinceTs = sinceRaw ? Date.parse(sinceRaw) : null;
       if (sinceRaw && (!sinceTs || !Number.isFinite(sinceTs))) {
         console.error(`Invalid --since date '${sinceRaw}'. Expected ISO date like 2026-11-15.`);
@@ -5498,8 +5513,8 @@ withOrgOptions(cliffsCmd.command("simulate"))
           return;
         }
         const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
-        if (!opts.project && !instanceId) {
+        const instanceId = explicitInstance || (!project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        if (!project && !instanceId) {
           console.error("Pass --project <id|alias>, --instance <uuid>, or --db <postgres://...>.");
           process.exitCode = 1;
           return;
@@ -5507,7 +5522,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
         report = await collectMonitoringCliffsReport({
           apiKey,
           apiBaseUrl,
-          project: opts.project,
+          project,
           instanceId,
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: 7,
@@ -5515,7 +5530,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
         });
       }
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
-      if (opts.json) {
+      if (jsonOut) {
         console.log(JSON.stringify(sim, null, 2));
       } else {
         console.log(renderUpgradeSimulation(sim));
