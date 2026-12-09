@@ -98,6 +98,41 @@ export function parsePgMajor(versionStr: string | number | null | undefined): nu
   return n >= 100_000 ? Math.floor(n / 10_000) : n;
 }
 
+/**
+ * Deterministically infer cloud Postgres platform from monitoring signals:
+ *  1. `host_instance_info{engine=...}` (authoritative from rds-host-stats)
+ *  2. Provider-exclusive GUC prefixes in `pgwatch_settings_configured`
+ *  3. Managed endpoint hostname hints (`node_name` / `cluster_name`)
+ * Falls back safely to `self_hosted` (zero false positives).
+ */
+export function detectCloudPlatformFromSignals(signals: {
+  instanceEngines?: string[];
+  settingNames?: string[];
+  hostHints?: Array<string | null | undefined>;
+}): CloudPlatform {
+  const engines = (signals.instanceEngines ?? []).map((e) => e.trim().toLowerCase());
+  if (engines.some((e) => e.startsWith("aurora"))) return "aws_aurora";
+  if (engines.some((e) => e === "postgres" || e === "postgresql")) return "aws_rds";
+
+  const settings = (signals.settingNames ?? []).map((s) => s.trim().toLowerCase());
+  if (settings.some((s) => s.startsWith("aurora_") || s.startsWith("apg_"))) return "aws_aurora";
+  if (settings.some((s) => s.startsWith("rds."))) return "aws_rds";
+  if (settings.some((s) => s.startsWith("cloudsql."))) return "gcp_cloudsql";
+  if (settings.some((s) => s.startsWith("azure."))) return "azure_flex";
+
+  for (const raw of signals.hostHints ?? []) {
+    if (!raw) continue;
+    const h = raw.toLowerCase();
+    if (/cluster-(?:ro-)?[a-z0-9]+[.-].*[.-]rds[.-]amazonaws[.-]com\b/.test(h)) return "aws_aurora";
+    if (/[.-]rds[.-]amazonaws[.-]com\b/.test(h)) return "aws_rds";
+    if (/\bsupabase[.-](?:co|com)\b/.test(h)) return "supabase";
+    if (/[.-]postgres[.-]database[.-]azure[.-]com\b/.test(h)) return "azure_flex";
+    if (/[.-]sql[.-]goog\b/.test(h)) return "gcp_cloudsql";
+  }
+
+  return "self_hosted";
+}
+
 export const CATALOG: Record<string, CatalogMeta> = {
   W1_total_storage: {
     id: "W1_total_storage",
@@ -272,7 +307,7 @@ export const CATALOG: Record<string, CatalogMeta> = {
     buildVersionInsight: (pgMajor) => ({
       pg_major: pgMajor,
       current_behavior:
-        "Each out-of-line TOAST value consumes one 32-bit chunk_id OID (max ~4.29B per table). Past ~1B–3B entries, GetNewOidWithIndex() causes severe OidGenLock collision storms and 'still searching for an unused OID' stalls. Monitored via TOAST pg_class.reltuples (~2 KiB chunks) as a conservative upper-bound proxy.",
+        "Each out-of-line TOAST value consumes one 32-bit chunk_id OID (max ~4.29B per table). Past ~1B–3B entries, GetNewOidWithIndex() causes severe LWLock:OidGen collision storms and 'still searching for an unused OID' stalls. Monitored via TOAST pg_class.reltuples (~2 KiB chunks) as a conservative upper-bound proxy.",
       resolved_in_pg: null,
       upgrade_diffs: {},
     }),

@@ -5748,8 +5748,8 @@ metrics:
             and tn.nspname <> 'information_schema'
             and a.atttypid = 'uuid'::regtype
         ),
-        top_uuid_indexes as (
-          select pg_relation_size(u.indexrelid) as idx_bytes
+        top_uuid_index_candidates as materialized (
+          select u.indexrelid
           from uuid_index_candidates u
           where not exists (
             select 1 from pg_locks l
@@ -5757,6 +5757,10 @@ metrics:
           )
           order by u.relpages desc
           limit 200
+        ),
+        top_uuid_indexes as (
+          select pg_relation_size(indexrelid) as idx_bytes
+          from top_uuid_index_candidates
         )
         select /* pgwatch_generated */
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,

@@ -4,6 +4,7 @@ import {
   GIB,
   evaluateCliffsAndWalls,
   forecastTimeToLimit,
+  detectCloudPlatformFromSignals,
   getFastPathSlots,
   getPlatformStorageLimitBytes,
   getXidWarnRemaining,
@@ -426,5 +427,37 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(res.days_to_limit_p50).toBe(0);
     expect(res.days_to_limit_p10).toBe(0);
     expect(res.days_to_limit_p90).toBe(0);
+  });
+
+  test("detectCloudPlatformFromSignals infers Aurora, RDS, Cloud SQL, Azure, Supabase, and self_hosted accurately", () => {
+    expect(detectCloudPlatformFromSignals({ instanceEngines: ["aurora-postgresql"] })).toBe("aws_aurora");
+    expect(detectCloudPlatformFromSignals({ instanceEngines: ["postgres"] })).toBe("aws_rds");
+    expect(detectCloudPlatformFromSignals({ settingNames: ["apg_plan_mgmt.capture_plan_baselines"] })).toBe("aws_aurora");
+    expect(detectCloudPlatformFromSignals({ settingNames: ["rds.force_ssl"] })).toBe("aws_rds");
+    expect(detectCloudPlatformFromSignals({ settingNames: ["cloudsql.iam_authentication"] })).toBe("gcp_cloudsql");
+    expect(detectCloudPlatformFromSignals({ settingNames: ["azure.extensions"] })).toBe("azure_flex");
+    expect(detectCloudPlatformFromSignals({ hostHints: ["db.xyz.supabase.co"] })).toBe("supabase");
+    expect(detectCloudPlatformFromSignals({ hostHints: ["195-201-20-247-15432-illdb"] })).toBe("self_hosted");
+  });
+
+  test("W1 reports actual database size when host disk ceiling is unknown and renderers polish BREACHED / future upgrades", () => {
+    const rep = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "19.0",
+      platform: "self_hosted",
+      settings: {},
+      snapshots: {
+        total_db_bytes: 120 * GIB,
+        pg_wal_bytes: 2 * GIB,
+      },
+    });
+    const w1 = rep.items.find((i) => i.id === "W1_total_storage")!;
+    expect(w1.status).toBe("unknown");
+    expect(w1.summary).toContain("122.0 GiB");
+    expect(w1.summary).toContain("host disk ceiling unknown");
+
+    // PG19 inspect should NOT list past PG17/18 upgrades under "Upgrade impact:"
+    const w5 = rep.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(renderCliffInspect(w5)).not.toContain("Upgrade impact:");
   });
 });

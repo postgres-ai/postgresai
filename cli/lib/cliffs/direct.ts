@@ -59,8 +59,13 @@ function parseSettingMs(setting: string | undefined, unit: string | undefined): 
   }
 }
 
-function detectPlatform(connectionString: string, roles: string[]): CloudPlatform {
+function detectPlatform(
+  connectionString: string,
+  roles: string[],
+  hasAuroraProc = false,
+): CloudPlatform {
   const lower = connectionString.toLowerCase();
+  if (hasAuroraProc) return "aws_aurora";
   if (lower.includes(".rds.amazonaws.com") || roles.includes("rdsadmin")) {
     if (lower.includes(".cluster-") || lower.includes(".cluster-ro-")) return "aws_aurora";
     return "aws_rds";
@@ -99,15 +104,19 @@ async function withClientTxLock<T>(client: Client, fn: () => Promise<T>): Promis
 async function safeQuery(
   client: Client,
   sql: string,
-  opts: { lockTimeout?: boolean } = { lockTimeout: true },
+  opts: { lockTimeout?: boolean; statementTimeoutMs?: number } = { lockTimeout: true },
 ): Promise<Record<string, unknown>[] | null> {
   return withClientTxLock(client, async () => {
     try {
+      const rawTimeout = opts.statementTimeoutMs;
+      const stmtMs = Number.isFinite(rawTimeout)
+        ? Math.max(1_000, Math.min(120_000, Math.round(rawTimeout!)))
+        : 15_000;
       await client.query("begin read only");
       await client.query(
         (opts.lockTimeout ?? true)
-          ? "set local search_path = pg_catalog; set local lock_timeout = '500ms'"
-          : "set local search_path = pg_catalog",
+          ? `set local search_path = pg_catalog; set local statement_timeout = '${stmtMs}ms'; set local lock_timeout = '500ms'`
+          : `set local search_path = pg_catalog; set local statement_timeout = '${stmtMs}ms'`,
       );
       const res = await client.query(sql);
       await client.query("commit");
@@ -123,11 +132,12 @@ async function runEmbeddedMetric(
   client: Client,
   metricName: string,
   pgMajor: number,
+  statementTimeoutMs?: number,
 ): Promise<Record<string, unknown>[] | null> {
   try {
     const sql = getMetricSql(metricName, pgMajor);
     if (!sql) return null;
-    return await safeQuery(client, sql);
+    return await safeQuery(client, sql, { lockTimeout: true, statementTimeoutMs });
   } catch {
     return null;
   }
@@ -140,10 +150,12 @@ async function runEmbeddedMetric(
 export async function collectDirectCliffsReport(
   opts: DirectCliffsOptions,
 ): Promise<CliffsReport> {
+  const statementTimeoutMs = opts.statementTimeoutMs ?? 15_000;
+  // Do NOT pass statement_timeout as a startup parameter — PgBouncer, Supabase
+  // pooler, and RDS Proxy reject startup options. Applied via SET LOCAL instead.
   const client = new Client({
     connectionString: opts.connectionString,
     connectionTimeoutMillis: 15_000,
-    statement_timeout: opts.statementTimeoutMs ?? 15_000,
   });
 
   await client.connect();
@@ -152,24 +164,36 @@ export async function collectDirectCliffsReport(
     const verRows = (await safeQuery(
       client,
       "select current_setting('server_version') as server_version, current_setting('server_version_num')::int as server_version_num, current_database() as db",
-      { lockTimeout: false },
+      { lockTimeout: false, statementTimeoutMs },
     )) ?? [];
     const pgVersion = String(verRows[0]?.server_version ?? "16.0");
     const pgMajor = parsePgMajor(verRows[0]?.server_version_num as number | string | undefined ?? pgVersion);
     const database = String(verRows[0]?.db ?? "");
 
-    // Detect platform from roles
-    const roleRows = (await safeQuery(
-      client,
-      "select rolname from pg_roles where rolname in ('rdsadmin', 'cloudsqladmin', 'supabase_admin', 'azure_pg_admin')",
-      { lockTimeout: false },
-    )) ?? [];
-    const roles = roleRows.map((r) => String(r.rolname));
-    const platform = opts.platform ?? detectPlatform(opts.connectionString, roles);
+    // Detect platform from roles + Aurora catalog functions (works behind custom DNS / PgBouncer)
+    const [roleRows, auroraRows] = await Promise.all([
+      safeQuery(
+        client,
+        "select rolname from pg_roles where rolname in ('rdsadmin', 'cloudsqladmin', 'supabase_admin', 'azure_pg_admin')",
+        { lockTimeout: false, statementTimeoutMs },
+      ),
+      safeQuery(
+        client,
+        "select 1 as is_aurora from pg_proc where proname in ('aurora_version', 'aurora_stat_file') limit 1",
+        { lockTimeout: false, statementTimeoutMs },
+      ),
+    ]);
+    const roles = (roleRows ?? []).map((r) => String(r.rolname));
+    const hasAuroraProc = (auroraRows ?? []).length > 0;
+    const platform = opts.platform ?? detectPlatform(opts.connectionString, roles, hasAuroraProc);
+
+    const q = (sql: string, lockTimeout = true) =>
+      safeQuery(client, sql, { lockTimeout, statementTimeoutMs });
+    const runMetric = (metricName: string) =>
+      runEmbeddedMetric(client, metricName, pgMajor, statementTimeoutMs);
 
     // Read server settings without SET LOCAL lock_timeout so C11 sees the real server lock_timeout
-    const settingRows = (await safeQuery(
-      client,
+    const settingRows = (await q(
       `select name, setting, unit from pg_settings where name in (
         'max_connections', 'reserved_connections', 'superuser_reserved_connections',
         'max_locks_per_transaction', 'max_prepared_transactions',
@@ -179,7 +203,7 @@ export async function collectDirectCliffsReport(
         'lock_timeout', 'deadlock_timeout', 'max_slot_wal_keep_size',
         'autovacuum_max_workers'
       )`,
-      { lockTimeout: false },
+      false,
     )) ?? [];
     const settingMap = new Map<string, { setting: string; unit?: string }>();
     for (const r of settingRows) {
@@ -219,26 +243,25 @@ export async function collectDirectCliffsReport(
       relSizeRows,
       topOffendersRows,
     ] = await Promise.all([
-      safeQuery(client, "select sum(pg_database_size(oid))::float8 as total_bytes from pg_database where has_database_privilege(oid, 'CONNECT')"),
-      runEmbeddedMetric(client, "pg_database_wraparound", pgMajor),
-      runEmbeddedMetric(client, "multixact_size", pgMajor),
-      runEmbeddedMetric(client, "pg_int4_headroom", pgMajor),
-      runEmbeddedMetric(client, "pg_fastpath_pressure", pgMajor),
-      pgMajor >= 16 ? runEmbeddedMetric(client, "pg_subtrans_overflow", pgMajor) : Promise.resolve([]),
-      runEmbeddedMetric(client, "pg_notify_queue", pgMajor),
-      runEmbeddedMetric(client, "pg_schema_limits", pgMajor),
-      runEmbeddedMetric(client, "pg_invalid_indexes", pgMajor),
-      runEmbeddedMetric(client, "unused_indexes", pgMajor),
-      runEmbeddedMetric(client, "redundant_indexes", pgMajor),
-      runEmbeddedMetric(client, "pg_table_bloat", pgMajor),
-      runEmbeddedMetric(client, "pg_btree_bloat", pgMajor),
-      runEmbeddedMetric(client, "pg_stat_slru", pgMajor),
-      runEmbeddedMetric(client, "pg_wal_size", pgMajor),
-      runEmbeddedMetric(client, "replication_slots", pgMajor),
-      runEmbeddedMetric(client, "pg_autovacuum_worker_snapshot", pgMajor),
-      runEmbeddedMetric(client, "pg_autovacuum_blocked", pgMajor),
-      safeQuery(
-        client,
+      q("select sum(pg_database_size(oid))::float8 as total_bytes from pg_database where has_database_privilege(oid, 'CONNECT')"),
+      runMetric("pg_database_wraparound"),
+      runMetric("multixact_size"),
+      runMetric("pg_int4_headroom"),
+      runMetric("pg_fastpath_pressure"),
+      pgMajor >= 16 ? runMetric("pg_subtrans_overflow") : Promise.resolve([]),
+      runMetric("pg_notify_queue"),
+      runMetric("pg_schema_limits"),
+      runMetric("pg_invalid_indexes"),
+      runMetric("unused_indexes"),
+      runMetric("redundant_indexes"),
+      runMetric("pg_table_bloat"),
+      runMetric("pg_btree_bloat"),
+      runMetric("pg_stat_slru"),
+      runMetric("pg_wal_size"),
+      runMetric("replication_slots"),
+      runMetric("pg_autovacuum_worker_snapshot"),
+      runMetric("pg_autovacuum_blocked"),
+      q(
         `select
           count(*) filter (where backend_type = 'client backend')::int as total_conn,
           count(*) filter (where backend_type = 'client backend' and state = 'active')::int as active_conn,
@@ -248,13 +271,13 @@ export async function collectDirectCliffsReport(
           count(*) filter (where wait_event in ('SubtransSLRU', 'SubtransControlLock', 'SubtransBuffer'))::int as w_subtrans,
           count(*) filter (where wait_event in ('SInvalRead', 'SInvalWrite'))::int as w_sinval,
           count(*) filter (where wait_event like 'MultiXact%')::int as w_multixact,
-          count(*) filter (where wait_event in ('NotifyQueue', 'NotifySLRU'))::int as w_notify,
+          count(*) filter (where wait_event in ('NotifyQueue', 'NotifyQueueTail', 'NotifySLRU'))::int as w_notify,
           count(*) filter (where wait_event = 'WALInsert')::int as w_wal_insert,
-          count(*) filter (where wait_event_type = 'Lock' and wait_event = 'relation')::int as w_lock_rel
+          count(*) filter (where wait_event_type = 'Lock' and wait_event = 'relation')::int as w_lock_rel,
+          count(*) filter (where wait_event in ('OidGen', 'OidGenLock'))::int as w_oid_gen
         from pg_stat_activity`,
       ),
-      safeQuery(
-        client,
+      q(
         `select
           coalesce(max(pg_wal_lsn_diff(
             case when pg_is_in_recovery() then pg_last_wal_receive_lsn() else pg_current_wal_lsn() end,
@@ -264,35 +287,39 @@ export async function collectDirectCliffsReport(
           count(*)::int as replica_count
         from pg_stat_replication`,
       ),
-      safeQuery(
-        client,
-        `select
-          (select json_build_object('name', n.nspname || '.' || c.relname, 'bytes', pg_relation_size(c.oid)::int8)
-           from pg_class c join pg_namespace n on n.oid = c.relnamespace
-           where c.relkind in ('r','m')
-             and c.relpersistence <> 't'
-             and n.nspname !~ '^pg_(catalog|toast|temp_)'
-             and n.nspname <> 'information_schema'
-             and not exists (select 1 from pg_locks l where l.relation = c.oid and l.mode = 'AccessExclusiveLock')
-           order by c.relpages desc limit 1) as largest_rel,
-          (select json_build_object('name', tn.nspname || '.' || ic.relname, 'bytes', pg_relation_size(i.indexrelid)::int8)
-           from pg_index i
-           join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
-           join pg_am am on am.oid = ic.relam and am.amname = 'btree'
-           join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
-           join pg_namespace tn on tn.oid = tc.relnamespace
-           join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
-           where i.indisvalid
-             and i.indkey[0] > 0
-             and tn.nspname !~ '^pg_(catalog|toast|temp_)'
-             and tn.nspname <> 'information_schema'
-             and a.atttypid = 'uuid'::regtype
-             and not exists (select 1 from pg_locks l where l.relation = i.indexrelid and l.mode = 'AccessExclusiveLock')
-           order by ic.relpages desc limit 1) as largest_uuid_idx`,
+      q(
+        `with top_rel as materialized (
+          select c.oid, n.nspname || '.' || c.relname as name
+          from pg_class c join pg_namespace n on n.oid = c.relnamespace
+          where c.relkind in ('r','m')
+            and c.relpersistence <> 't'
+            and n.nspname !~ '^pg_(catalog|toast|temp_)'
+            and n.nspname <> 'information_schema'
+            and not exists (select 1 from pg_locks l where l.relation = c.oid and l.mode = 'AccessExclusiveLock')
+          order by c.relpages desc limit 1
+        ),
+        top_uuid as materialized (
+          select i.indexrelid, tn.nspname || '.' || ic.relname as name
+          from pg_index i
+          join pg_class ic on ic.oid = i.indexrelid and ic.relpersistence <> 't'
+          join pg_am am on am.oid = ic.relam and am.amname = 'btree'
+          join pg_class tc on tc.oid = i.indrelid and tc.relpersistence <> 't'
+          join pg_namespace tn on tn.oid = tc.relnamespace
+          join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+          where i.indisvalid
+            and i.indkey[0] > 0
+            and tn.nspname !~ '^pg_(catalog|toast|temp_)'
+            and tn.nspname <> 'information_schema'
+            and a.atttypid = 'uuid'::regtype
+            and not exists (select 1 from pg_locks l where l.relation = i.indexrelid and l.mode = 'AccessExclusiveLock')
+          order by ic.relpages desc limit 1
+        )
+        select
+          (select json_build_object('name', name, 'bytes', pg_relation_size(oid)::int8) from top_rel) as largest_rel,
+          (select json_build_object('name', name, 'bytes', pg_relation_size(indexrelid)::int8) from top_uuid) as largest_uuid_idx`,
       ),
       // Top named offenders for surgical inspect/remediation output
-      safeQuery(
-        client,
+      q(
         `select
           (select coalesce(json_agg(t), '[]'::json) from (
             select n.nspname || '.' || c.relname as table, count(*)::int as indexes
@@ -447,6 +474,17 @@ export async function collectDirectCliffsReport(
     const maxSlotLag = slotRows === null ? null : slotRows.reduce((m, r) => Math.max(m, num(r.restart_lsn_lag_b) ?? 0), 0);
     const hasReplicas = (num(repl.replica_count) ?? 0) > 0;
 
+    // Exclude active concurrent builds (build_in_progress=true) and '$other$' tail sentinel
+    const realInvalidIdxRows =
+      invalidIdxRows === null
+        ? null
+        : invalidIdxRows.filter((r) => {
+            const schema = String(r.tag_schema_name ?? r.schemaname ?? "").trim();
+            const idx = String(r.tag_index_name ?? r.indexname ?? "").trim();
+            const building = r.build_in_progress === true || r.build_in_progress === "true" || r.build_in_progress === "t";
+            return !building && schema !== "$other$" && idx !== "$other$";
+          });
+
     const evalInput: CliffsEvaluationInput = {
       source: "direct_postgres",
       database,
@@ -475,8 +513,8 @@ export async function collectDirectCliffsReport(
         index_bloat_bytes: sumBytes(btreeBloatRows, ["extra_size", "bloat_size", "bloat_bytes"]),
         unused_indexes_bytes: sumBytes(unusedIdxRows, ["index_size_bytes", "size_bytes", "pg_relation_size"]),
         redundant_indexes_bytes: sumBytes(redundantIdxRows, ["index_size_bytes", "size_bytes", "redundant_size_bytes"]),
-        invalid_indexes_count: invalidIdxRows === null ? null : invalidIdxRows.length,
-        invalid_indexes_bytes: sumBytes(invalidIdxRows, ["index_size_bytes", "size_bytes"]),
+        invalid_indexes_count: realInvalidIdxRows === null ? null : realInvalidIdxRows.length,
+        invalid_indexes_bytes: sumBytes(realInvalidIdxRows, ["index_size_bytes", "size_bytes"]),
 
         largest_relation_bytes: largestRel.bytes,
         largest_relation_name: largestRel.name,
@@ -522,6 +560,7 @@ export async function collectDirectCliffsReport(
         wait_notify_aas: num(act.w_notify),
         wait_wal_insert_aas: num(act.w_wal_insert),
         wait_lock_relation_aas: num(act.w_lock_rel),
+        wait_oid_gen_aas: num(act.w_oid_gen),
 
         subtrans_overflowed_backends: num(subx.overflowed_backends),
         subtrans_max_count: num(subx.max_subxact_count),
@@ -553,14 +592,14 @@ export async function collectDirectCliffsReport(
         item.evidence.top_wide_tables = off.top_wide_tables;
       } else if ((item.id === "W2_table_size_32tb" || item.id === "C9_replica_apply_saturation") && off.top_largest_tables) {
         item.evidence.top_largest_tables = off.top_largest_tables;
-      } else if (item.id === "C14_invalid_indexes_hot" && invalidIdxRows && invalidIdxRows.length > 0) {
+      } else if (item.id === "C14_invalid_indexes_hot" && realInvalidIdxRows && realInvalidIdxRows.length > 0) {
         const qIdent = (id: string) => `"${id.replace(/"/g, '""')}"`;
-        item.evidence.invalid_indexes = invalidIdxRows
+        item.evidence.invalid_indexes = realInvalidIdxRows
           .slice(0, 10)
           .map((r) => {
             const schema = String(r.tag_schema_name ?? r.schemaname ?? "").trim();
             const index = String(r.tag_index_name ?? r.indexname ?? "").trim();
-            if (!schema || !index) return null;
+            if (!schema || !index || schema === "$other$" || index === "$other$") return null;
             return {
               schema,
               index,

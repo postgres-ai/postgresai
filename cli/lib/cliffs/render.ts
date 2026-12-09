@@ -37,7 +37,10 @@ function formatRunway(item: CliffAssessmentItem): string {
   if (f.days_to_limit_p50 === null) {
     if (f.data_quality === "insufficient") {
       const req = f.min_days_required ?? 7;
-      return req < 1 ? `<${Math.round(req * 24)}h data` : `<${req}d data (${f.regime_days}d)`;
+      if (f.granularity === "hourly" || req < 1) {
+        return `<${Math.max(1, Math.round(req * 24))}h data`;
+      }
+      return `<${req}d data (${f.regime_days}d)`;
     }
     return "flat/declining";
   }
@@ -46,9 +49,9 @@ function formatRunway(item: CliffAssessmentItem): string {
     return `~${hrs}h (${f.days_to_limit_p50}d)`;
   }
   const range =
-    f.days_to_limit_p10 !== null && f.days_to_limit_p90 !== null
+    f.days_to_limit_p10 !== null && f.days_to_limit_p90 !== null && f.days_to_limit_p10 !== f.days_to_limit_p90
       ? ` (${f.days_to_limit_p10}–${f.days_to_limit_p90}d)`
-      : f.days_to_limit_p10 !== null
+      : f.days_to_limit_p10 !== null && f.days_to_limit_p10 !== f.days_to_limit_p50
         ? ` (>=${f.days_to_limit_p10}d)`
         : "";
   return `~${f.days_to_limit_p50}d${range}`;
@@ -69,9 +72,11 @@ export function renderCliffsReport(
     `Summary: ${s.firing} firing · ${s.critical} critical · ${s.armed} armed · ${s.warning} warning · ${s.watch} watch · ${s.safe} safe · ${s.unknown} unknown`,
   );
   if (s.soonest_breach_id && s.soonest_breach_days_p50 !== null) {
-    lines.push(
-      `Soonest projected limit: ${s.soonest_breach_id} in ~${s.soonest_breach_days_p50} days (p50)`,
-    );
+    const eta =
+      s.soonest_breach_days_p50 <= 0
+        ? "BREACHED"
+        : `in ~${s.soonest_breach_days_p50} days (p50)`;
+    lines.push(`Soonest projected limit: ${s.soonest_breach_id} ${eta}`);
   }
   lines.push("");
 
@@ -80,7 +85,11 @@ export function renderCliffsReport(
     : report.items.filter((i) => i.status !== "safe" && i.status !== "unknown");
 
   if (visible.length === 0) {
-    lines.push("All evaluated walls and cliffs are currently SAFE. Pass --all to view every item.");
+    if (s.safe === 0 && s.unknown === report.items.length) {
+      lines.push("No metrics collected yet (all items UNKNOWN). Check monitoring access or pass --all.");
+    } else {
+      lines.push("All measured walls and cliffs are currently SAFE. Pass --all to view every item.");
+    }
     return lines.join("\n");
   }
 
@@ -127,19 +136,24 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
     const f = item.forecast;
     lines.push("");
     lines.push("Forecast:");
-    lines.push(`  Data quality: ${f.data_quality} (${f.regime_days}d regime, ${f.sample_count} daily samples)`);
+    const sampleUnit = f.granularity === "hourly" ? "hourly samples" : "daily samples";
+    lines.push(`  Data quality: ${f.data_quality} (${f.regime_days}d regime, ${f.sample_count} ${sampleUnit})`);
     if (f.days_to_limit_p50 !== null) {
-      lines.push(
-        `  Hard wall crossing: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
-      );
+      if (f.days_to_limit_p50 <= 0) {
+        lines.push(`  Hard wall crossing: BREACHED (${f.breach_date_p50 ?? "now"})`);
+      } else {
+        lines.push(
+          `  Hard wall crossing: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
+        );
+      }
     }
     if (f.days_to_soft_limit_p50 !== null) {
       lines.push(
-        `  Action SLO (start work): ${f.days_to_soft_limit_p50 === 0 ? "ALREADY CROSSED" : `~${f.days_to_soft_limit_p50}d (${f.soft_breach_date_p50})`}`,
+        `  Action threshold (start work): ${f.days_to_soft_limit_p50 === 0 ? "ALREADY CROSSED" : `~${f.days_to_soft_limit_p50}d (${f.soft_breach_date_p50})`}`,
       );
     }
     if (f.changepoint_detected && f.changepoint_date) {
-      lines.push(`  Changepoint detected: ${f.changepoint_date} (fitting post-reset regime only)`);
+      lines.push(`  Changepoint detected: ${f.changepoint_date} (fitting active regime only)`);
     }
     lines.push(`  Note: ${f.confidence_note}`);
   }
@@ -169,7 +183,9 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
   lines.push("");
   lines.push(`PostgreSQL ${item.version_insight.pg_major} behavior:`);
   lines.push(`  ${item.version_insight.current_behavior}`);
-  const upgrades = Object.entries(item.version_insight.upgrade_diffs);
+  const upgrades = Object.entries(item.version_insight.upgrade_diffs).filter(
+    ([v]) => Number(v) > item.version_insight.pg_major,
+  );
   if (upgrades.length > 0) {
     lines.push("  Upgrade impact:");
     for (const [v, text] of upgrades) {

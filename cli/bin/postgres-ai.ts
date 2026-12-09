@@ -5239,10 +5239,34 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
         return;
       }
 
-      const storageLimitOverrideBytes = opts.storageLimitGib
-        ? Number(opts.storageLimitGib) * 1024 ** 3
-        : null;
+      const VALID_CLIFFS_PLATFORMS = new Set<CloudPlatform>([
+        "aws_rds",
+        "aws_aurora",
+        "gcp_cloudsql",
+        "supabase",
+        "azure_flex",
+        "self_hosted",
+      ]);
+      if (opts.platform && !VALID_CLIFFS_PLATFORMS.has(opts.platform as CloudPlatform)) {
+        console.error(
+          `Invalid --platform '${opts.platform}'. Expected one of: ${[...VALID_CLIFFS_PLATFORMS].join(", ")}`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const parsedLimitGib = opts.storageLimitGib ? Number(opts.storageLimitGib) : null;
+      if (opts.storageLimitGib && (!Number.isFinite(parsedLimitGib) || (parsedLimitGib ?? 0) <= 0)) {
+        console.error(`Invalid --storage-limit-gib '${opts.storageLimitGib}'. Expected a positive number.`);
+        process.exitCode = 1;
+        return;
+      }
+      const storageLimitOverrideBytes = parsedLimitGib ? parsedLimitGib * 1024 ** 3 : null;
       const sinceTs = opts.since ? Date.parse(opts.since) : null;
+      if (opts.since && (!sinceTs || !Number.isFinite(sinceTs))) {
+        console.error(`Invalid --since date '${opts.since}'. Expected ISO date like 2026-11-15.`);
+        process.exitCode = 1;
+        return;
+      }
       const platform = opts.platform as CloudPlatform | undefined;
 
       let report;
@@ -5328,7 +5352,23 @@ withOrgOptions(cliffsCmd.command("inspect"))
     json?: boolean;
   }) => {
     try {
-      const platform = (opts.platform || cliffsCmd.opts().platform) as CloudPlatform | undefined;
+      const VALID_CLIFFS_PLATFORMS = new Set<CloudPlatform>([
+        "aws_rds",
+        "aws_aurora",
+        "gcp_cloudsql",
+        "supabase",
+        "azure_flex",
+        "self_hosted",
+      ]);
+      const rawPlatform = opts.platform || cliffsCmd.opts().platform;
+      if (rawPlatform && !VALID_CLIFFS_PLATFORMS.has(rawPlatform as CloudPlatform)) {
+        console.error(
+          `Invalid --platform '${rawPlatform}'. Expected one of: ${[...VALID_CLIFFS_PLATFORMS].join(", ")}`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const platform = rawPlatform as CloudPlatform | undefined;
       const dbUrl = opts.db || cliffsCmd.opts().db;
       const fixtureName = opts.fixture || cliffsCmd.opts().fixture;
       let report;
@@ -5339,7 +5379,10 @@ withOrgOptions(cliffsCmd.command("inspect"))
           process.exitCode = 1;
           return;
         }
-        report = evaluateCliffsAndWalls(fx.input);
+        report = evaluateCliffsAndWalls({
+          ...fx.input,
+          ...(platform ? { platform } : {}),
+        });
       } else if (dbUrl) {
         report = await collectDirectCliffsReport({ connectionString: dbUrl, platform });
       } else {
@@ -5353,6 +5396,11 @@ withOrgOptions(cliffsCmd.command("inspect"))
         }
         const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
         const instanceId = opts.instance || (!opts.project ? (readInstanceIdFromProject() ?? undefined) : undefined);
+        if (!opts.project && !instanceId) {
+          console.error("Pass --project <id|alias>, --instance <uuid>, or --db <postgres://...>.");
+          process.exitCode = 1;
+          return;
+        }
         report = await collectMonitoringCliffsReport({
           apiKey,
           apiBaseUrl,
@@ -5364,12 +5412,23 @@ withOrgOptions(cliffsCmd.command("inspect"))
           includeConePoints: true,
         });
       }
-      const needle = id.toLowerCase();
-      const item = report.items.find(
-        (i) => i.id.toLowerCase() === needle || i.id.toLowerCase().startsWith(needle),
-      );
+      const needle = id.trim().toLowerCase();
+      const exactMatch = report.items.find((i) => i.id.toLowerCase() === needle);
+      const prefixMatches = exactMatch
+        ? [exactMatch]
+        : report.items.filter((i) => i.id.toLowerCase().startsWith(`${needle}_`));
+      const item =
+        exactMatch ??
+        (prefixMatches.length === 1
+          ? prefixMatches[0]
+          : undefined);
       if (!item) {
-        console.error(`Unknown wall/cliff '${id}'. Available: ${report.items.map((i) => i.id).join(", ")}`);
+        const candidates = prefixMatches.length > 1 ? prefixMatches : report.items;
+        console.error(
+          prefixMatches.length > 1
+            ? `Ambiguous wall/cliff '${id}'. Matches: ${candidates.map((i) => i.id).join(", ")}`
+            : `Unknown wall/cliff '${id}'. Available: ${candidates.map((i) => i.id).join(", ")}`,
+        );
         process.exitCode = 1;
         return;
       }
@@ -5404,8 +5463,8 @@ withOrgOptions(cliffsCmd.command("simulate"))
   }) => {
     try {
       const targetPg = Number(opts.upgradeTo.replace(/^pg/i, ""));
-      if (!Number.isFinite(targetPg) || targetPg < 14 || targetPg > 25) {
-        console.error(`Invalid --upgrade-to '${opts.upgradeTo}'. Expected a PG major version like 18 or 19.`);
+      if (!Number.isInteger(targetPg) || targetPg < 14 || targetPg > 25) {
+        console.error(`Invalid --upgrade-to '${opts.upgradeTo}'. Expected an integer PG major version like 18 or 19.`);
         process.exitCode = 1;
         return;
       }

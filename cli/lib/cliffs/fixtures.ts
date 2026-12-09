@@ -418,7 +418,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         invalid_indexes_bytes: 4 * GIB,
       },
       series: {
-        total_db_bytes: dailySeries(4, 27.4 * TIB, 0.2 * TIB),
+        total_db_bytes: dailySeries(5, 27.2 * TIB, 0.2 * TIB),
       },
     },
   },

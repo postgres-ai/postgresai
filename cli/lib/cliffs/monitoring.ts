@@ -21,7 +21,8 @@ import {
   type MonitoringDialect,
   type PromQLPayload,
 } from "./monitoring-query";
-import { evaluateCliffsAndWalls, type CliffsEvaluationInput } from "./evaluator";
+import { detectCloudPlatformFromSignals } from "./catalog";
+import { evaluateCliffsAndWalls, type CliffsEvaluationInput, type Int4HeadroomEntry } from "./evaluator";
 import type { OrgScope } from "../org-scope";
 import type { CliffsReport, CloudPlatform, TimeSeriesPoint } from "./types";
 
@@ -44,6 +45,7 @@ const MS_PER_DAY = 86_400_000;
 const MS_15M = 15 * 60_000;
 const MS_3H = 3 * 3_600_000;
 const MAX_V4_PARTS_PER_JOB = 3;
+const LABEL_SEP = "\u001f";
 
 interface V4PartSpec {
   id: string;
@@ -55,7 +57,7 @@ interface V4PartSpec {
   stepMs: number;
   windowMs: number;
   matcherSql?: string;
-  /** Optional label keys to group by inside a single Parquet scan (`id:val1:val2`). */
+  /** Optional label keys to group by inside a single Parquet scan (`id\u001fval1\u001fval2`). */
   groupByLabels?: string[];
 }
 
@@ -70,9 +72,9 @@ function buildV4Leaf(spec: V4PartSpec): string {
   if (spec.groupByLabels && spec.groupByLabels.length > 0) {
     const labelExpr = spec.groupByLabels
       .map((k) => `coalesce(labels[${sqlLit(k)}], '')`)
-      .join(` || ':' || `);
+      .join(` || chr(31) || `);
     return (
-      `SELECT ${sqlLit(spec.id + ":")} || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
+      `SELECT ${sqlLit(spec.id)} || chr(31) || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
       `  SELECT labels, t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
       `  WHERE NOT isnan(value)\n` +
       `) GROUP BY 1, t`
@@ -144,6 +146,11 @@ export async function collectMonitoringCliffsReport(
 
   const seriesMap = new Map<string, TimeSeriesPoint[]>();
   const scalarMap = new Map<string, number | null>();
+  let detectedPlatform: CloudPlatform = "self_hosted";
+  let largestRelName: string | undefined;
+  let maxXidDb: string | undefined;
+  let topInt4Entries: Int4HeadroomEntry[] | undefined;
+  let invalidIndexNames: string[] | undefined;
 
   if (dialect === "v4_sql") {
     // -------------------------------------------------------------------------
@@ -153,7 +160,7 @@ export async function collectMonitoringCliffsReport(
       // Class A: daily last_over_time
       { id: "db_size", metric: "pgwatch_db_size_size_b", fn: "last_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "max_rel", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['table_name', '!=', '$other$']]` },
-      { id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "xid_age_by_db", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['datname', '!=', 'server_process']]`, groupByLabels: ["datname"] },
       { id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
@@ -165,9 +172,14 @@ export async function collectMonitoringCliffsReport(
     ];
 
     const instantSpecs: V4PartSpec[] = [
-      // Settings consolidated into 2 Parquet scans (grouped by setting_name)
-      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name"] },
+      // Settings + cloud platform detection consolidated into 4 Parquet scans
+      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name", "node_name"] },
       { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout']]`, groupByLabels: ["setting_name"] },
+      { id: "cloud_info", metric: "host_instance_info", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["engine"] },
+      { id: "cloud_gucs", metric: "pgwatch_settings_configured", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', '(aurora_|apg_|rds[.]|cloudsql[.]|azure[.]).*']]`, groupByLabels: ["setting_name"] },
+      // Real object labels for W2 (largest table) & W3 (top int4 sequences)
+      { id: "top_rel_lbl", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['table_name', '!=', '$other$']]`, groupByLabels: ["schema", "table_name"] },
+      { id: "top_int4_lbl", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema", "sequence", "table", "column", "col_type"] },
       // Host resources (disk, IOPS, throughput, memory)
       { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
@@ -179,13 +191,13 @@ export async function collectMonitoringCliffsReport(
       { id: "disk_read_bps", metric: "host_disk_read_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "disk_write_bps", metric: "host_disk_write_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "disk_prov_bps", metric: "host_disk_provisioned_throughput_bytes_per_second", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      // Bloat & indexes (Buy Runway + C14 exact invalid-index count)
+      // Bloat & indexes (Buy Runway + C14 exact invalid-index count & names)
       { id: "table_bloat", metric: "pgwatch_pg_table_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "index_bloat", metric: "pgwatch_pg_btree_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "unused_idx", metric: "pgwatch_unused_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "redundant_idx", metric: "pgwatch_redundant_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "invalid_idx_cnt", metric: "pgwatch_db_stats_invalid_indexes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "invalid_idx_bytes", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "invalid_idx_lbl", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema_name", "table_name", "index_name"] },
       // Cliffs & structural signals (+ W7 locks_mode fallback)
       { id: "max_idx_per_table", metric: "pgwatch_pg_fastpath_pressure_max_indexes_per_table", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "non_fp_locks", metric: "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
@@ -228,7 +240,7 @@ export async function collectMonitoringCliffsReport(
           const parsed = parseV4TaggedResult(res.result);
           for (const spec of chunk) {
             if (spec.groupByLabels && spec.groupByLabels.length > 0) {
-              const prefix = `${spec.id}:`;
+              const prefix = `${spec.id}${LABEL_SEP}`;
               for (const [key, pts] of parsed.entries()) {
                 if (!key.startsWith(prefix)) continue;
                 if (intoSeries) {
@@ -255,44 +267,168 @@ export async function collectMonitoringCliffsReport(
     await runChunked(rangeSpecs, true);
     await runChunked(instantSpecs, false);
 
+    // Aggregate xid_age_by_db into max-per-ts series + identify real max_xid_db
+    {
+      const prefix = `xid_age_by_db${LABEL_SEP}`;
+      const byTs = new Map<number, number>();
+      let bestVal = -1;
+      for (const [k, pts] of seriesMap.entries()) {
+        if (!k.startsWith(prefix)) continue;
+        const db = k.slice(prefix.length);
+        for (const p of pts) {
+          const prev = byTs.get(p.ts);
+          if (prev === undefined || p.value > prev) byTs.set(p.ts, p.value);
+        }
+        const lv = lastVal(pts);
+        if (lv !== null && lv > bestVal && db) {
+          bestVal = lv;
+          maxXidDb = db;
+        }
+      }
+      if (byTs.size > 0) {
+        seriesMap.set(
+          "xid_age",
+          [...byTs.entries()].sort((a, b) => a[0] - b[0]).map(([ts, value]) => ({ ts, value })),
+        );
+      }
+    }
+
     // Unpack consolidated label-grouped scans into canonical scalarMap keys
-    const unpackPrefixSum = (prefix: string, matchFn: (suffix: string) => boolean): number | null => {
+    const unpackPrefixSum = (prefix: string, matchFn: (parts: string[]) => boolean): number | null => {
       let sum = 0;
       let found = false;
       for (const [k, v] of scalarMap.entries()) {
         if (!k.startsWith(prefix) || v === null) continue;
-        const suffix = k.slice(prefix.length);
-        if (matchFn(suffix)) {
+        const parts = k.slice(prefix.length).split(LABEL_SEP);
+        if (matchFn(parts)) {
           sum += v;
           found = true;
         }
       }
       return found ? sum : null;
     };
-    const unpackSetting = (prefix: string, setting: string, target: string) => {
-      const v = scalarMap.get(`${prefix}${setting}`);
-      if (v !== undefined) scalarMap.set(target, v);
+    const unpackPrefixMax = (prefix: string, matchFn: (parts: string[]) => boolean): number | null => {
+      let best: number | null = null;
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null) continue;
+        const parts = k.slice(prefix.length).split(LABEL_SEP);
+        if (matchFn(parts)) {
+          best = best === null ? v : Math.max(best, v);
+        }
+      }
+      return best;
     };
-    unpackSetting("set_num:", "server_version_num", "pg_version_num");
-    unpackSetting("set_num:", "max_connections", "max_connections");
-    unpackSetting("set_num:", "max_locks_per_transaction", "max_locks_per_tx");
-    unpackSetting("set_norm:", "shared_buffers", "shared_buffers");
-    unpackSetting("set_norm:", "work_mem", "work_mem");
-    unpackSetting("set_norm:", "lock_timeout", "lock_timeout_s");
-    unpackSetting("set_norm:", "deadlock_timeout", "deadlock_timeout_s");
 
-    scalarMap.set("subtrans_hit", unpackPrefixSum("slru_hit:", (n) => /subtrans/i.test(n)));
-    scalarMap.set("subtrans_read", unpackPrefixSum("slru_read:", (n) => /subtrans/i.test(n)));
-    scalarMap.set("mx_slru_hit", unpackPrefixSum("slru_hit:", (n) => /multixact/i.test(n)));
-    scalarMap.set("mx_slru_read", unpackPrefixSum("slru_read:", (n) => /multixact/i.test(n)));
+    const setNumPrefix = `set_num${LABEL_SEP}`;
+    const setNormPrefix = `set_norm${LABEL_SEP}`;
+    const nodeHints: string[] = [];
+    for (const [k] of scalarMap.entries()) {
+      if (k.startsWith(setNumPrefix)) {
+        const [, nodeName] = k.slice(setNumPrefix.length).split(LABEL_SEP);
+        if (nodeName) nodeHints.push(nodeName);
+      }
+    }
+    scalarMap.set("pg_version_num", unpackPrefixMax(setNumPrefix, ([s]) => s === "server_version_num"));
+    scalarMap.set("max_connections", unpackPrefixMax(setNumPrefix, ([s]) => s === "max_connections"));
+    scalarMap.set("max_locks_per_tx", unpackPrefixMax(setNumPrefix, ([s]) => s === "max_locks_per_transaction"));
+    scalarMap.set("shared_buffers", unpackPrefixMax(setNormPrefix, ([s]) => s === "shared_buffers"));
+    scalarMap.set("work_mem", unpackPrefixMax(setNormPrefix, ([s]) => s === "work_mem"));
+    scalarMap.set("lock_timeout_s", unpackPrefixMax(setNormPrefix, ([s]) => s === "lock_timeout"));
+    scalarMap.set("deadlock_timeout_s", unpackPrefixMax(setNormPrefix, ([s]) => s === "deadlock_timeout"));
 
-    scalarMap.set("w_lockmanager", unpackPrefixSum("waits:", (s) => s.endsWith(":LockManager")));
-    scalarMap.set("w_oid_gen", unpackPrefixSum("waits:", (s) => /:OidGen(Lock)?$/.test(s)));
-    scalarMap.set("w_subtrans", unpackPrefixSum("waits:", (s) => /:Subtrans/.test(s)));
-    scalarMap.set("w_sinval", unpackPrefixSum("waits:", (s) => /:SInval/.test(s)));
-    scalarMap.set("w_multixact", unpackPrefixSum("waits:", (s) => /:MultiXact/.test(s)));
-    scalarMap.set("w_wal_insert", unpackPrefixSum("waits:", (s) => s.endsWith(":WALInsert")));
-    scalarMap.set("w_lock_rel", unpackPrefixSum("waits:", (s) => s === "Lock:relation"));
+    // Auto-detect cloud platform from host_instance_info + provider GUCs + node_name hints
+    const instanceEngines: string[] = [];
+    const cloudSettingNames: string[] = [];
+    for (const [k] of scalarMap.entries()) {
+      if (k.startsWith(`cloud_info${LABEL_SEP}`)) {
+        const eng = k.slice(`cloud_info${LABEL_SEP}`.length);
+        if (eng) instanceEngines.push(eng);
+      } else if (k.startsWith(`cloud_gucs${LABEL_SEP}`)) {
+        const name = k.slice(`cloud_gucs${LABEL_SEP}`.length);
+        if (name) cloudSettingNames.push(name);
+      }
+    }
+    detectedPlatform = detectCloudPlatformFromSignals({
+      instanceEngines,
+      settingNames: cloudSettingNames,
+      hostHints: [opts.project, ...nodeHints],
+    });
+
+    // Real W2 largest relation name (schema.table_name)
+    {
+      const prefix = `top_rel_lbl${LABEL_SEP}`;
+      let bestBytes = -1;
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null) continue;
+        const [schema, tbl] = k.slice(prefix.length).split(LABEL_SEP);
+        if (!tbl || tbl === "$other$") continue;
+        if (v > bestBytes) {
+          bestBytes = v;
+          largestRelName = schema ? `${schema}.${tbl}` : tbl;
+        }
+      }
+    }
+
+    // Real W3 top int4 sequence/table entries
+    {
+      const prefix = `top_int4_lbl${LABEL_SEP}`;
+      const rows: Int4HeadroomEntry[] = [];
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null) continue;
+        const [schema, sequence, table, column, colType] = k.slice(prefix.length).split(LABEL_SEP);
+        if (!sequence) continue;
+        const maxVal = colType === "int2" || colType === "smallint" ? 32_767 : 2_147_483_647;
+        rows.push({
+          schema: schema || "public",
+          sequence,
+          table: table || "",
+          column: column || "",
+          col_type: colType || "int4",
+          last_value: Math.round((v / 100) * maxVal),
+          max_value: maxVal,
+          used_pct: Number(v.toFixed(2)),
+        });
+      }
+      if (rows.length > 0) {
+        rows.sort((a, b) => b.used_pct - a.used_pct);
+        topInt4Entries = rows.slice(0, 5);
+      }
+    }
+
+    // Real C14 invalid index total bytes & names (excluding '$other$' sentinel)
+    {
+      const prefix = `invalid_idx_lbl${LABEL_SEP}`;
+      let totalInvBytes = 0;
+      let foundInv = false;
+      const named: Array<{ name: string; bytes: number }> = [];
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null) continue;
+        totalInvBytes += v;
+        foundInv = true;
+        const [schema, , idx] = k.slice(prefix.length).split(LABEL_SEP);
+        if (idx && idx !== "$other$" && schema !== "$other$") {
+          named.push({ name: schema ? `${schema}.${idx}` : idx, bytes: v });
+        }
+      }
+      if (foundInv) scalarMap.set("invalid_idx_bytes", totalInvBytes);
+      if (named.length > 0) {
+        named.sort((a, b) => b.bytes - a.bytes);
+        invalidIndexNames = named.slice(0, 10).map((n) => n.name);
+      }
+    }
+
+    scalarMap.set("subtrans_hit", unpackPrefixSum(`slru_hit${LABEL_SEP}`, ([n]) => /subtrans/i.test(n ?? "")));
+    scalarMap.set("subtrans_read", unpackPrefixSum(`slru_read${LABEL_SEP}`, ([n]) => /subtrans/i.test(n ?? "")));
+    scalarMap.set("mx_slru_hit", unpackPrefixSum(`slru_hit${LABEL_SEP}`, ([n]) => /multixact/i.test(n ?? "")));
+    scalarMap.set("mx_slru_read", unpackPrefixSum(`slru_read${LABEL_SEP}`, ([n]) => /multixact/i.test(n ?? "")));
+
+    scalarMap.set("w_lockmanager", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "LockManager"));
+    scalarMap.set("w_oid_gen", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "OidGen" || ev === "OidGenLock"));
+    scalarMap.set("w_subtrans", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^Subtrans/.test(ev ?? "")));
+    scalarMap.set("w_sinval", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^SInval/.test(ev ?? "")));
+    scalarMap.set("w_multixact", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^MultiXact/.test(ev ?? "")));
+    scalarMap.set("w_wal_insert", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "WALInsert"));
+    scalarMap.set("w_lock_rel", unpackPrefixSum(`waits${LABEL_SEP}`, ([tp, ev]) => tp === "Lock" && ev === "relation"));
 
     // Fast-burn hourly fallback on newly monitored clusters (<3d WAL or <7d XID/MultiXact).
     // Uses minReplaceLen = 4 so a sparse/failed hourly query never wipes an existing daily series.
@@ -424,7 +560,7 @@ export async function collectMonitoringCliffsReport(
     project: opts.project,
     instance_id: instanceId,
     pg_version: pgVersion,
-    platform: opts.platform ?? "self_hosted",
+    platform: opts.platform ?? detectedPlatform,
     storage_limit_override_bytes: opts.storageLimitOverrideBytes,
     since_ts: opts.sinceTs ?? null,
     include_cone_points: opts.includeConePoints,
@@ -448,13 +584,16 @@ export async function collectMonitoringCliffsReport(
       redundant_indexes_bytes: g("redundant_idx"),
       invalid_indexes_count: invCount !== null ? Math.round(invCount) : invBytes !== null ? (invBytes > 0 ? 1 : 0) : null,
       invalid_indexes_bytes: invBytes,
+      invalid_index_names: invalidIndexNames,
 
       largest_relation_bytes: lastVal(s("max_rel")),
+      largest_relation_name: largestRelName,
       uuid_index_count: g("uuid_idx_count"),
       largest_uuid_index_bytes: lastVal(s("uuid_idx_bytes")),
 
       top_int4_headroom:
-        topInt4Pct !== null
+        topInt4Entries ??
+        (topInt4Pct !== null
           ? [
               {
                 schema: "monitoring",
@@ -467,9 +606,10 @@ export async function collectMonitoringCliffsReport(
                 used_pct: topInt4Pct,
               },
             ]
-          : undefined,
+          : undefined),
 
       max_xid_age: lastVal(s("xid_age")),
+      max_xid_db: maxXidDb,
       multixact_members_bytes: lastVal(s("mx_members")),
       xmin_horizon_age_tx: g("xmin_horizon_age"),
 

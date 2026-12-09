@@ -89,6 +89,7 @@ export interface CliffsEvaluationInput {
     redundant_indexes_bytes?: number | null;
     invalid_indexes_count?: number | null;
     invalid_indexes_bytes?: number | null;
+    invalid_index_names?: string[] | null;
 
     largest_relation_bytes?: number | null;
     largest_relation_name?: string | null;
@@ -355,7 +356,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       summary:
         currentBytes !== null && limitBytes
           ? `${formatGiB(currentBytes)} of ${formatGiB(limitBytes)} (${util}%) against ${platLimit.label}.`
-          : "Storage ceiling or current database size not available.",
+          : currentBytes !== null
+            ? `Database + WAL uses ${formatGiB(currentBytes)}; host disk ceiling unknown — enable host metrics or pass --storage-limit-gib to forecast breach date.`
+            : "Storage ceiling or current database size not available.",
       forecast,
       precursors: [],
       evidence: {
@@ -953,7 +956,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const precursors: PrecursorSignal[] = [];
     if (oidGenAas !== null) {
       precursors.push({
-        name: "LWLock:OidGenLock AAS (TOAST OID collision search)",
+        name: "LWLock:OidGen AAS (TOAST OID collision search)",
         current: Number(oidGenAas.toFixed(2)),
         threshold: 0.5,
         triggered: oidGenAas >= 0.5,
@@ -988,7 +991,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       remediation: [
         "Vacuum the affected TOAST table to reclaim dead chunk_id OIDs.",
         "Partition TOAST-heavy tables (large jsonb/text/bytea) so each partition gets its own 2^32 TOAST OID namespace.",
-        "Watch logs for 'still searching for an unused OID in relation pg_toast_*' and LWLock:OidGenLock waits.",
+        "Watch logs for 'still searching for an unused OID in relation pg_toast_*' and LWLock:OidGen waits.",
       ],
     });
   }
@@ -1793,12 +1796,18 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       summary:
         count !== null
           ? count > 0
-            ? `${count} invalid index(es) (${formatGiB(bytes)}) actively maintained on every write and blocking HOT updates.`
+            ? `${count} invalid index(es) (${formatGiB(bytes)})${s.invalid_index_names && s.invalid_index_names.length > 0 ? ` — e.g. ${s.invalid_index_names.slice(0, 3).join(", ")}` : ""} actively maintained on every write and blocking HOT updates.`
             : "No invalid indexes found."
           : "pg_invalid_indexes metric not available.",
       forecast: null,
       precursors: [],
-      evidence: { invalid_indexes_count: count, invalid_indexes_bytes: bytes },
+      evidence: {
+        invalid_indexes_count: count,
+        invalid_indexes_bytes: bytes,
+        ...(s.invalid_index_names && s.invalid_index_names.length > 0
+          ? { invalid_index_names: s.invalid_index_names.slice(0, 10) }
+          : {}),
+      },
       reclaim_simulation: null,
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
