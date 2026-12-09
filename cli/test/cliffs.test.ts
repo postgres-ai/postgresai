@@ -151,7 +151,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
       max_xid_age: 450_000_000,
       max_xid_db: "app",
       max_mxid_age: 20_000_000,
-      multixact_members_bytes: 1.5 * GIB,
+      multixact_members_bytes: 4.5 * GIB,
       total_connections: 380,
       max_indexes_per_table: 20,
       tables_gte_14_indexes: 3,
@@ -187,7 +187,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     // W3: int4 PK at 79% -> critical
     expect(byId.get("W3_int4_pk_sequence")!.status).toBe("critical");
 
-    // W5: MultiXact members at 1.5 GiB on PG17 -> warning + failsafe blind spot precursor
+    // W5: MultiXact members at 4.5 GiB on PG17 -> warning + failsafe blind spot precursor
     const w5 = byId.get("W5_multixact_members")!;
     expect(w5.status).toBe("warning");
     expect(w5.precursors.some((p) => p.name.includes("blind spot"))).toBe(true);
@@ -257,7 +257,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(res.days_to_limit_p50).not.toBeNull();
   });
 
-  test("custom soft_limit_value matches forecast softLimit (W5 = 1 GiB) and invalid indexes join Buy Runway", () => {
+  test("custom soft_limit_value matches forecast softLimit (W5 = 2 GiB) and invalid indexes join Buy Runway", () => {
     const rep = evaluateCliffsAndWalls({
       ...baseInput,
       snapshots: {
@@ -266,7 +266,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
       },
     });
     const w5 = rep.items.find((i) => i.id === "W5_multixact_members")!;
-    expect(w5.soft_limit_value).toBe(1024 ** 3);
+    expect(w5.soft_limit_value).toBe(2 * 1024 ** 3);
     const w1 = rep.items.find((i) => i.id === "W1_total_storage")!;
     expect(w1.reclaim_simulation?.options.some((o) => o.id === "drop_invalid_indexes")).toBe(true);
   });
@@ -315,6 +315,10 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     // 10 days of daily history: enough for W4 (7d) and W9 (3d), NOT enough for W1 (14d) or W6 (21d)
     const rep = evaluateCliffsAndWalls({
       ...baseInput,
+      snapshots: {
+        ...baseInput.snapshots,
+        host_disk_free_bytes: 500 * GIB,
+      },
       series: {
         total_db_bytes: makeDailySeries(Array.from({ length: 11 }, (_, i) => 40 * TIB + i * 100 * GIB)),
         max_xid_age: makeDailySeries(Array.from({ length: 11 }, (_, i) => 200e6 + i * 15e6)),
@@ -380,5 +384,47 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(firstCrossP90).toBeDefined();
     const crossDays = Math.round((firstCrossP90!.ts - lastTs) / DAY_MS);
     expect(Math.abs(crossDays - res.days_to_limit_p10!)).toBeLessThanOrEqual(12);
+  });
+
+  test("version accuracy: C10 attributes autovacuum_worker_slots to PG18 and W5 keeps 32-bit MultiXactId caveat on PG19", () => {
+    const pg17 = evaluateCliffsAndWalls({ ...baseInput, pg_version: "17.6" });
+    const c10 = pg17.items.find((i) => i.id === "C10_autovacuum_saturation")!;
+    expect(c10.version_insight.upgrade_diffs[18]).toContain("autovacuum_worker_slots");
+    expect(c10.version_insight.upgrade_diffs[17]).toBeUndefined();
+
+    const pg19 = evaluateCliffsAndWalls({ ...baseInput, pg_version: "19.0" });
+    const w5 = pg19.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5.version_insight.current_behavior).toContain("32-bit MultiXactId");
+  });
+
+  test("C1 falls back to safe when wait_lockmanager_aas is 0 and pg_fastpath_pressure is absent", () => {
+    const rep = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { max_locks_per_transaction: 64 },
+      snapshots: {
+        wait_lockmanager_aas: 0,
+      },
+    });
+    const c1 = rep.items.find((i) => i.id === "C1_lockmanager_fastpath")!;
+    expect(c1.status).toBe("safe");
+  });
+
+  test("weekly peak envelope already at or above limit returns days_to_limit_p50 === 0", () => {
+    // 35 days where Mondays already hit 410 against limit 400 while Saturday is 340
+    const values = Array.from({ length: 35 }, (_, i) => {
+      const dow = new Date(BASE_TS + i * DAY_MS).getUTCDay();
+      const bump = dow === 1 ? 75 : dow === 0 ? -30 : 0;
+      return 300 + i * 1.2 + bump;
+    });
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit: 400,
+      aggregation: "max",
+      minDaysForForecast: 21,
+    });
+    expect(res.days_to_limit_p50).toBe(0);
+    expect(res.days_to_limit_p10).toBe(0);
+    expect(res.days_to_limit_p90).toBe(0);
   });
 });

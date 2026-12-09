@@ -176,13 +176,13 @@ export const CATALOG: Record<string, CatalogMeta> = {
       pg_major: pgMajor,
       current_behavior:
         pgMajor >= 19
-          ? "PG19 widens MultiXactOffset to 64-bit, eliminating the 4B member-space exhaustion wall."
+          ? "PG19 widens MultiXactOffset to 64-bit, eliminating the 4B member-space exhaustion wall. Note: 32-bit MultiXactId counter wraparound (2^31) still applies."
           : "Pre-PG19 caps MultiXact members at ~2^32 (~20 GiB). Critical blind spot: vacuum_multixact_failsafe_age checks offset age only, not member space.",
       resolved_in_pg: 19,
       upgrade_diffs: {
         17: "PG17 adds SLRU bank partitioning (reduces SLRU lock contention, does NOT remove the 4B member wall).",
         18: "PG18 adds configurable multixact_member_buffers/multixact_offset_buffers (does NOT remove the 4B member wall).",
-        19: "PG19 eliminates the 32-bit MultiXact member exhaustion wall via 64-bit MultiXactOffset.",
+        19: "PG19 eliminates the 32-bit MultiXact member exhaustion wall via 64-bit MultiXactOffset (32-bit MultiXactId wraparound still remains).",
       },
     }),
   },
@@ -272,7 +272,7 @@ export const CATALOG: Record<string, CatalogMeta> = {
     buildVersionInsight: (pgMajor) => ({
       pg_major: pgMajor,
       current_behavior:
-        "Each out-of-line TOAST value consumes one 32-bit chunk_id OID (max ~4.29B per table). Past ~1B–3B entries, GetNewOidWithIndex() causes severe OidGenLock collision storms and 'still searching for an unused OID' stalls.",
+        "Each out-of-line TOAST value consumes one 32-bit chunk_id OID (max ~4.29B per table). Past ~1B–3B entries, GetNewOidWithIndex() causes severe OidGenLock collision storms and 'still searching for an unused OID' stalls. Monitored via TOAST pg_class.reltuples (~2 KiB chunks) as a conservative upper-bound proxy.",
       resolved_in_pg: null,
       upgrade_diffs: {},
     }),
@@ -351,8 +351,8 @@ export const CATALOG: Record<string, CatalogMeta> = {
       pg_major: pgMajor,
       current_behavior:
         pgMajor >= 18
-          ? "Once a random-key B-tree exceeds shared_buffers/RAM, client backends do ~0.93 reads+evictions/row and standby replay slows 5.55x. PG18 provides native uuidv7()."
-          : "Once a random-key B-tree exceeds shared_buffers/RAM, insert throughput drops ~30-40%, FPI spikes per checkpoint, and standby replay slows 5.55x.",
+          ? "Once a random-key (UUIDv4) B-tree exceeds shared_buffers/RAM, client backends do ~0.93 reads+evictions/row and standby replay slows 5.55x. PG18 provides native uuidv7(). Note: UUID-typed indexes may already store time-ordered UUIDv7 keys, which avoid random-key fragmentation."
+          : "Once a random-key (UUIDv4) B-tree exceeds shared_buffers/RAM, insert throughput drops ~30-40%, FPI spikes per checkpoint, and standby replay slows 5.55x. Note: UUID-typed indexes storing time-ordered UUIDv7/ULID values avoid this cliff.",
       resolved_in_pg: null,
       upgrade_diffs: {
         18: "PG18 introduces built-in uuidv7() for time-ordered UUID keys with ~90% leaf density and minimal FPI.",
@@ -454,12 +454,12 @@ export const CATALOG: Record<string, CatalogMeta> = {
     buildVersionInsight: (pgMajor) => ({
       pg_major: pgMajor,
       current_behavior:
-        pgMajor >= 17
-          ? "PG17 decouples autovacuum_worker_slots so worker count can be raised without restart."
+        pgMajor >= 18
+          ? "PG18 introduces autovacuum_worker_slots so worker count can be raised without restarting Postgres."
           : "All autovacuum workers saturated or blocked causes runaway dead tuples, bloat, and XID age growth.",
       resolved_in_pg: null,
       upgrade_diffs: {
-        17: "PG17 introduces autovacuum_worker_slots to scale autovacuum workers without restarting Postgres.",
+        18: "PG18 introduces autovacuum_worker_slots to scale autovacuum workers without restarting Postgres.",
       },
     }),
   },

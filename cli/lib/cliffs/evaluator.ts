@@ -554,31 +554,43 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const mxidAge = s.max_mxid_age ?? null;
 
     if (pgMajor >= 19) {
+      const mxidWrapRisk = mxidAge !== null && mxidAge >= 1_000_000_000;
+      const mxidStatus: ItemStatus =
+        mxidAge !== null && mxidAge >= 1_600_000_000
+          ? "critical"
+          : mxidWrapRisk
+            ? "warning"
+            : "safe";
       items.push({
         id: meta.id,
         title: meta.title,
         kind: meta.kind,
         category: meta.category,
         predictability_class: meta.predictability_class,
-        status: "safe",
+        status: mxidStatus,
         unit: meta.unit,
         current_value: membersBytes,
         limit_value: null,
         utilization_pct: null,
-        summary: "PG19 64-bit MultiXactOffset eliminates the legacy 4B member-space exhaustion wall.",
+        summary: mxidWrapRisk
+          ? `PG19 64-bit MultiXactOffset eliminates member-space exhaustion, but 32-bit MultiXactId age is ${(mxidAge! / 1e6).toFixed(0)}M (requires vacuum freezing).`
+          : "PG19 64-bit MultiXactOffset eliminates the 4B member-space exhaustion wall (32-bit MultiXactId wraparound still requires normal vacuum freezing).",
         forecast: null,
         precursors: [],
         evidence: { members_bytes: membersBytes, max_mxid_age: mxidAge },
         reclaim_simulation: null,
         version_insight: meta.buildVersionInsight(pgMajor),
-        remediation: ["Monitor MultiXact SLRU hit ratio (C7) for performance; member-space wraparound wall is eliminated in PG19."],
+        remediation: [
+          "Member-space exhaustion is eliminated in PG19; keep autovacuum freezing healthy for 32-bit MultiXactId age and monitor MultiXact SLRU hit ratio (C7).",
+        ],
       });
     } else {
       const util = pct(membersBytes, MULTIXACT_MEMBERS_MAX_BYTES);
+      const softLimitBytes = 2 * GIB; // 10% (2 GiB) Action threshold
       const forecast = ts.multixact_members_bytes?.length
         ? forecastTimeToLimit(ts.multixact_members_bytes, {
             limit: MULTIXACT_MEMBERS_MAX_BYTES,
-            softLimit: 1 * GIB,
+            softLimit: softLimitBytes,
             sinceTs,
             aggregation: "last",
             granularity: "auto",
@@ -588,14 +600,14 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           })
         : null;
 
-      let status = statusFromRunwayAndPct(util, forecast, 5, 25); // 1 GiB (5%) warn, 5 GiB (25%) crit
-      if (membersBytes !== null && membersBytes >= 100 * 1024 ** 2 && status === "safe") {
+      let status = statusFromRunwayAndPct(util, forecast, 20, 40); // 4 GiB (20%) warn, 8 GiB (40%) crit
+      if (membersBytes !== null && membersBytes >= 1 * GIB && status === "safe") {
         status = "watch";
       }
 
       const failsafeBlindSpot =
         membersBytes !== null &&
-        membersBytes >= 100 * 1024 ** 2 &&
+        membersBytes >= 1 * GIB &&
         (mxidAge ?? 0) < (cfg.autovacuum_multixact_freeze_max_age ?? 400_000_000);
 
       items.push({
@@ -608,11 +620,11 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         unit: meta.unit,
         current_value: membersBytes,
         limit_value: MULTIXACT_MEMBERS_MAX_BYTES,
-      soft_limit_value: 1 * GIB,
+        soft_limit_value: softLimitBytes,
         utilization_pct: util,
         summary:
           membersBytes !== null
-            ? `pg_multixact/members is ${formatGiB(membersBytes)} (${util}% of ~20 GiB 4B-member hard wall).${failsafeBlindSpot ? " Failsafe blind spot: MXID age looks low while member space grows!" : ""}`
+            ? `pg_multixact/members is ${formatGiB(membersBytes)} (${util}% of ~20 GiB 4B-member hard wall).${failsafeBlindSpot ? " Failsafe blind spot: MXID age looks low while member space grows." : ""}`
             : "multixact_size metric not available.",
         forecast,
         precursors: failsafeBlindSpot
@@ -620,7 +632,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
               {
                 name: "MultiXact failsafe blind spot",
                 current: formatGiB(membersBytes!),
-                threshold: "100 MiB with low MXID age",
+                threshold: "1 GiB with low MXID age",
                 triggered: true,
                 detail: "vacuum_multixact_failsafe_age checks offset age only, not member space.",
               },
@@ -962,7 +974,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       utilization_pct: util,
       summary:
         toastTuples !== null
-          ? `Largest TOAST relation has ~${(toastTuples / 1e6).toFixed(1)}M estimated tuples (${util}% of 4.29B chunk_id OID ceiling; size ${s.max_toast_size_bytes ? formatGiB(s.max_toast_size_bytes) : "n/a"}).`
+          ? `Largest TOAST table has ~${(toastTuples / 1e6).toFixed(1)}M estimated ~2 KiB chunks (${util}% upper-bound proxy vs 4.29B distinct chunk_id OIDs; multi-chunk values use fewer OIDs; size ${s.max_toast_size_bytes ? formatGiB(s.max_toast_size_bytes) : "n/a"}).`
           : "pg_schema_limits max_toast_reltuples metric not collected.",
       forecast,
       precursors,
@@ -1036,6 +1048,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       if ((maxLocksOneTable ?? 0) > fastPathSlots) status = "armed";
       else if ((maxPart ?? 0) > fastPathSlots || (nonFp ?? 0) >= 20) status = "watch";
       else status = "safe";
+    } else if (lmAas !== null) {
+      status = "safe";
     }
 
     items.push({
@@ -1052,7 +1066,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       summary:
         maxLocksOneTable !== null
           ? `Widest table needs ${maxLocksOneTable} relation+index locks vs ${fastPathSlots} PG${pgMajor} fast-path slots (${s.tables_gte_14_indexes ?? 0} tables >=14 idx; max partitions=${maxPart ?? 0}).`
-          : "pg_fastpath_pressure metric not collected.",
+          : lmAas !== null
+            ? `LWLock:LockManager contention is ${lmAas.toFixed(2)} AAS (structural table-index fast-path tracking requires updated monitoring metrics).`
+            : "pg_fastpath_pressure metric not collected.",
       forecast: null,
       precursors,
       evidence: {
@@ -1277,7 +1293,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         utilization_pct: util,
         summary:
           idxBytes !== null && ramLimit !== null
-            ? `Largest UUID B-tree index${s.largest_uuid_index_name ? ` (${s.largest_uuid_index_name})` : ""} is ${formatGiB(idxBytes)} vs ${formatGiB(ramLimit)} memory budget (${util}%; ${uuidCount ?? "≥1"} UUID index(es)).`
+            ? `Largest UUID B-tree index${s.largest_uuid_index_name ? ` (${s.largest_uuid_index_name})` : ""} is ${formatGiB(idxBytes)} vs ${formatGiB(ramLimit)} ${s.host_memory_total_bytes ? "RAM" : "shared_buffers"} budget (${util}%; ${uuidCount ?? "≥1"} UUID index(es); sequential UUIDv7 keys are not exposed to random-leaf eviction).`
             : "UUID index size or RAM/shared_buffers budget not available.",
         forecast,
         precursors,
@@ -1588,8 +1604,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
         "Raise autovacuum_vacuum_cost_limit (and/or lower cost_delay) before adding more workers.",
-        pgMajor >= 17
-          ? "Use PG17 autovacuum_worker_slots to scale worker count without restarting."
+        pgMajor >= 18
+          ? "Use PG18 autovacuum_worker_slots to scale worker count without restarting."
           : "Increase autovacuum_max_workers on large multi-table databases.",
       ],
     });

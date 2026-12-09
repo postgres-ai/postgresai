@@ -1,11 +1,11 @@
 /**
- * Deterministic v4 monitoring fixture datasets covering EVERY Wall (W1-W10)
+ * Deterministic v4 monitoring fixture datasets covering EVERY Wall (W1-W11)
  * and EVERY Performance Cliff (C1-C14).
  *
  * Used to test and preview Cliffs & Walls identically across:
  *   - `npx pgai cliffs --fixture <name>` (CLI)
- *   - `cliffs.test.ts` (exhaustive 24/24 unit coverage)
- *   - Console UI v2 in `platform-all` (storybook / preview / screenshots)
+ *   - `cliffs.test.ts` (exhaustive 25/25 unit coverage)
+ *   - Console UI in `platform-all` (preview / verification)
  */
 
 import { GIB, TIB } from "./catalog";
@@ -90,7 +90,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         max_xid_age: 420_000_000,
         max_xid_db: "app",
         max_mxid_age: 20_000_000,
-        multixact_members_bytes: 1.5 * GIB,
+        multixact_members_bytes: 4.5 * GIB,
         multixact_offsets_bytes: 180 * 1024 ** 2,
         xmin_horizon_age_tx: 12_000_000,
         total_connections: 380,
@@ -137,7 +137,7 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         largest_relation_bytes: dailySeries(45, 11.8 * TIB, 0.05 * TIB, 0.02 * TIB),
         top_int4_used_pct: dailySeries(45, 62.0, 0.38, 0.15),
         max_xid_age: dailySeries(45, 180_000_000, 5_400_000, 4_000_000),
-        multixact_members_bytes: dailySeries(45, 0.35 * GIB, 0.026 * GIB, 0.01 * GIB),
+        multixact_members_bytes: dailySeries(45, 1.5 * GIB, 0.068 * GIB, 0.03 * GIB),
         total_connections_daily_max: dailySeries(45, 330, 1.1, 8),
         largest_uuid_index_bytes: dailySeries(45, 72 * GIB, 0.4 * GIB, 0.3 * GIB),
       },

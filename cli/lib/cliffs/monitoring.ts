@@ -1,5 +1,5 @@
 /**
- * Monitoring collector for Cliffs & Walls v2 (`npx pgai cliffs --project <id>`).
+ * Monitoring collector for Cliffs & Walls (`npx pgai cliffs --project <id>`).
  *
  * Speaks BOTH:
  *   - Monitoring v4 (`pgai-mon` DuckDB SQL via `kind: "sql"`, packing up to 3 leaves
@@ -9,7 +9,7 @@
  * Pulls:
  *   - Daily `last_over_time` series for Class A monotonic walls
  *   - Daily `max_over_time` series for Class B peak-driven cliffs (never missing daytime peaks)
- *   - Live snapshots covering all 10 Walls (W1-W10) and all 14 Performance Cliffs (C1-C14)
+ *   - Live snapshots covering all 11 Walls (W1-W11) and all 14 Performance Cliffs (C1-C14)
  */
 
 import {
@@ -48,13 +48,15 @@ const MAX_V4_PARTS_PER_JOB = 3;
 interface V4PartSpec {
   id: string;
   metric: string;
-  fn: "last_over_time" | "max_over_time" | "increase";
+  fn: "last_over_time" | "max_over_time" | "sum_over_time" | "increase";
   agg: "max" | "sum" | "min";
   startMs: number;
   endMs: number;
   stepMs: number;
   windowMs: number;
   matcherSql?: string;
+  /** Optional label keys to group by inside a single Parquet scan (`id:val1:val2`). */
+  groupByLabels?: string[];
 }
 
 function sqlLit(s: string): string {
@@ -65,6 +67,17 @@ function buildV4Leaf(spec: V4PartSpec): string {
   const m = sqlLit(spec.metric);
   const ms = spec.matcherSql ?? "CAST([] AS VARCHAR[][])";
   const macro = `prom_${spec.fn}`;
+  if (spec.groupByLabels && spec.groupByLabels.length > 0) {
+    const labelExpr = spec.groupByLabels
+      .map((k) => `coalesce(labels[${sqlLit(k)}], '')`)
+      .join(` || ':' || `);
+    return (
+      `SELECT ${sqlLit(spec.id + ":")} || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
+      `  SELECT labels, t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
+      `  WHERE NOT isnan(value)\n` +
+      `) GROUP BY 1, t`
+    );
+  }
   return (
     `SELECT ${sqlLit(spec.id)} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
     `  SELECT t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
@@ -152,14 +165,9 @@ export async function collectMonitoringCliffsReport(
     ];
 
     const instantSpecs: V4PartSpec[] = [
-      // Settings (label is setting_name; setting_normalized is bytes for memory, seconds for time)
-      { id: "pg_version_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'server_version_num']]` },
-      { id: "max_connections", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'max_connections']]` },
-      { id: "max_locks_per_tx", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'max_locks_per_transaction']]` },
-      { id: "shared_buffers", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'shared_buffers']]` },
-      { id: "work_mem", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'work_mem']]` },
-      { id: "lock_timeout_s", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'lock_timeout']]` },
-      { id: "deadlock_timeout_s", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=', 'deadlock_timeout']]` },
+      // Settings consolidated into 2 Parquet scans (grouped by setting_name)
+      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name"] },
+      { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout']]`, groupByLabels: ["setting_name"] },
       // Host resources (disk, IOPS, throughput, memory)
       { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
@@ -171,27 +179,27 @@ export async function collectMonitoringCliffsReport(
       { id: "disk_read_bps", metric: "host_disk_read_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "disk_write_bps", metric: "host_disk_write_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "disk_prov_bps", metric: "host_disk_provisioned_throughput_bytes_per_second", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      // Bloat & indexes (Buy Runway)
+      // Bloat & indexes (Buy Runway + C14 exact invalid-index count)
       { id: "table_bloat", metric: "pgwatch_pg_table_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "index_bloat", metric: "pgwatch_pg_btree_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "unused_idx", metric: "pgwatch_unused_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "redundant_idx", metric: "pgwatch_redundant_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "invalid_idx_cnt", metric: "pgwatch_db_stats_invalid_indexes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "invalid_idx_bytes", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      // Cliffs & structural signals
+      // Cliffs & structural signals (+ W7 locks_mode fallback)
       { id: "max_idx_per_table", metric: "pgwatch_pg_fastpath_pressure_max_indexes_per_table", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "non_fp_locks", metric: "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "total_locks", metric: "pgwatch_pg_fastpath_pressure_total_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "locks_mode_total", metric: "pgwatch_locks_mode_count", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "subx_overflow", metric: "pgwatch_pg_subtrans_overflow_overflowed_backends", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "subx_max", metric: "pgwatch_pg_subtrans_overflow_max_subxact_count", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "notify_usage", metric: "pgwatch_pg_notify_queue_queue_usage_ratio", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "notify_waiters", metric: "pgwatch_pg_notify_queue_notify_waiters", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "max_attnum", metric: "pgwatch_pg_schema_limits_max_table_attnum", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "cat_dead", metric: "pgwatch_pg_schema_limits_catalog_dead_tuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "w_oid_gen", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'OidGenLock']]` },
       { id: "big_tables", metric: "pgwatch_pg_schema_limits_tables_gte_500gib", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "uuid_idx_count", metric: "pgwatch_pg_schema_limits_uuid_index_count", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints, SLRU, waits
+      // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints
       { id: "av_active", metric: "pgwatch_pg_autovacuum_workers_active_workers", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "av_max", metric: "pgwatch_pg_autovacuum_workers_max_workers", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "inactive_slots", metric: "pgwatch_replication_slots_non_active_int", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
@@ -201,19 +209,13 @@ export async function collectMonitoringCliffsReport(
       { id: "temp_bytes_inc", metric: "pgwatch_db_stats_temp_bytes", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "ckpt_timed_inc", metric: "pgwatch_checkpointer_num_timed", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "ckpt_req_inc", metric: "pgwatch_checkpointer_num_requested", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "subtrans_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Ss]ubtrans.*']]` },
-      { id: "subtrans_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Ss]ubtrans.*']]` },
-      { id: "mx_slru_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Mm]ulti[Xx]act.*']]` },
-      { id: "mx_slru_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*[Mm]ulti[Xx]act.*']]` },
-      { id: "w_lockmanager", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'LockManager']]` },
-      { id: "w_subtrans", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'Subtrans.*']]` },
-      { id: "w_sinval", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'SInval.*']]` },
-      { id: "w_multixact", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'MultiXact.*']]` },
-      { id: "w_wal_insert", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=', 'WALInsert']]` },
-      { id: "w_lock_rel", metric: "pgwatch_wait_events_total", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event_type', '=', 'Lock'], ['wait_event', '=', 'relation']]` },
+      // SLRU & wait events consolidated into 3 Parquet scans (instead of 11)
+      { id: "slru_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
+      { id: "slru_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
+      { id: "waits", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'LockManager|OidGen|OidGenLock|Subtrans.*|SInval.*|MultiXact.*|WALInsert|relation']]`, groupByLabels: ["wait_event_type", "wait_event"] },
     ];
 
-    const runChunked = async (specs: V4PartSpec[], intoSeries: boolean) => {
+    const runChunked = async (specs: V4PartSpec[], intoSeries: boolean, minReplaceLen = 0) => {
       for (let i = 0; i < specs.length; i += MAX_V4_PARTS_PER_JOB) {
         const chunk = specs.slice(i, i + MAX_V4_PARTS_PER_JOB);
         const sql = chunk.map(buildV4Leaf).join("\nUNION ALL\n");
@@ -225,9 +227,24 @@ export async function collectMonitoringCliffsReport(
           );
           const parsed = parseV4TaggedResult(res.result);
           for (const spec of chunk) {
-            const pts = parsed.get(spec.id) ?? [];
-            if (intoSeries) seriesMap.set(spec.id, pts);
-            else scalarMap.set(spec.id, lastVal(pts));
+            if (spec.groupByLabels && spec.groupByLabels.length > 0) {
+              const prefix = `${spec.id}:`;
+              for (const [key, pts] of parsed.entries()) {
+                if (!key.startsWith(prefix)) continue;
+                if (intoSeries) {
+                  if (pts.length >= minReplaceLen) seriesMap.set(key, pts);
+                } else {
+                  scalarMap.set(key, lastVal(pts));
+                }
+              }
+            } else {
+              const pts = parsed.get(spec.id) ?? [];
+              if (intoSeries) {
+                if (pts.length >= minReplaceLen) seriesMap.set(spec.id, pts);
+              } else {
+                scalarMap.set(spec.id, lastVal(pts));
+              }
+            }
           }
         } catch {
           // Leave missing entries as empty/null so other metrics still evaluate cleanly
@@ -238,8 +255,47 @@ export async function collectMonitoringCliffsReport(
     await runChunked(rangeSpecs, true);
     await runChunked(instantSpecs, false);
 
-    // Fast-burn hourly fallback on newly monitored clusters (<3d WAL or <7d XID/MultiXact)
-    // so sudden WAL/slot fill (6h+) or XID/MultiXact surges (24h+) forecast without waiting a week.
+    // Unpack consolidated label-grouped scans into canonical scalarMap keys
+    const unpackPrefixSum = (prefix: string, matchFn: (suffix: string) => boolean): number | null => {
+      let sum = 0;
+      let found = false;
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null) continue;
+        const suffix = k.slice(prefix.length);
+        if (matchFn(suffix)) {
+          sum += v;
+          found = true;
+        }
+      }
+      return found ? sum : null;
+    };
+    const unpackSetting = (prefix: string, setting: string, target: string) => {
+      const v = scalarMap.get(`${prefix}${setting}`);
+      if (v !== undefined) scalarMap.set(target, v);
+    };
+    unpackSetting("set_num:", "server_version_num", "pg_version_num");
+    unpackSetting("set_num:", "max_connections", "max_connections");
+    unpackSetting("set_num:", "max_locks_per_transaction", "max_locks_per_tx");
+    unpackSetting("set_norm:", "shared_buffers", "shared_buffers");
+    unpackSetting("set_norm:", "work_mem", "work_mem");
+    unpackSetting("set_norm:", "lock_timeout", "lock_timeout_s");
+    unpackSetting("set_norm:", "deadlock_timeout", "deadlock_timeout_s");
+
+    scalarMap.set("subtrans_hit", unpackPrefixSum("slru_hit:", (n) => /subtrans/i.test(n)));
+    scalarMap.set("subtrans_read", unpackPrefixSum("slru_read:", (n) => /subtrans/i.test(n)));
+    scalarMap.set("mx_slru_hit", unpackPrefixSum("slru_hit:", (n) => /multixact/i.test(n)));
+    scalarMap.set("mx_slru_read", unpackPrefixSum("slru_read:", (n) => /multixact/i.test(n)));
+
+    scalarMap.set("w_lockmanager", unpackPrefixSum("waits:", (s) => s.endsWith(":LockManager")));
+    scalarMap.set("w_oid_gen", unpackPrefixSum("waits:", (s) => /:OidGen(Lock)?$/.test(s)));
+    scalarMap.set("w_subtrans", unpackPrefixSum("waits:", (s) => /:Subtrans/.test(s)));
+    scalarMap.set("w_sinval", unpackPrefixSum("waits:", (s) => /:SInval/.test(s)));
+    scalarMap.set("w_multixact", unpackPrefixSum("waits:", (s) => /:MultiXact/.test(s)));
+    scalarMap.set("w_wal_insert", unpackPrefixSum("waits:", (s) => s.endsWith(":WALInsert")));
+    scalarMap.set("w_lock_rel", unpackPrefixSum("waits:", (s) => s === "Lock:relation"));
+
+    // Fast-burn hourly fallback on newly monitored clusters (<3d WAL or <7d XID/MultiXact).
+    // Uses minReplaceLen = 4 so a sparse/failed hourly query never wipes an existing daily series.
     const MS_1H = 3_600_000;
     const fastStartMs = nowMs - 48 * MS_1H;
     const fastSpecs: V4PartSpec[] = [];
@@ -248,15 +304,15 @@ export async function collectMonitoringCliffsReport(
       fastSpecs.push({ id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     const xidDaily = seriesMap.get("xid_age") ?? [];
-    if (xidDaily.length > 0 && xidDaily.length < 7) {
+    if (xidDaily.length > 0 && xidDaily.length < 8) {
       fastSpecs.push({ id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     const mxDaily = seriesMap.get("mx_members") ?? [];
-    if (mxDaily.length > 0 && mxDaily.length < 7) {
+    if (mxDaily.length > 0 && mxDaily.length < 8) {
       fastSpecs.push({ id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     if (fastSpecs.length > 0) {
-      await runChunked(fastSpecs, true);
+      await runChunked(fastSpecs, true, 4);
     }
   } else {
     // -------------------------------------------------------------------------
@@ -315,6 +371,8 @@ export async function collectMonitoringCliffsReport(
     await fetchPromScalar("av_active", "max(pgwatch_pg_autovacuum_workers_active_workers)");
     await fetchPromScalar("av_max", "max(pgwatch_pg_autovacuum_workers_max_workers)");
     await fetchPromScalar("inactive_slots", "sum(pgwatch_replication_slots_non_active_int)", "sum");
+    await fetchPromScalar("invalid_idx_cnt", "sum(pgwatch_db_stats_invalid_indexes)", "sum");
+    await fetchPromScalar("locks_mode_total", "sum(pgwatch_locks_mode_count)", "sum");
   }
 
   const g = (id: string): number | null => scalarMap.get(id) ?? null;
@@ -358,6 +416,8 @@ export async function collectMonitoringCliffsReport(
 
   const topInt4Pct = lastVal(s("int4_pct"));
   const invBytes = g("invalid_idx_bytes");
+  const invCount = g("invalid_idx_cnt");
+  const totalLocks = g("total_locks") ?? g("locks_mode_total");
 
   const evalInput: CliffsEvaluationInput = {
     source: dialect === "v4_sql" ? "monitoring_v4" : "monitoring_v3",
@@ -386,7 +446,7 @@ export async function collectMonitoringCliffsReport(
       index_bloat_bytes: g("index_bloat"),
       unused_indexes_bytes: g("unused_idx"),
       redundant_indexes_bytes: g("redundant_idx"),
-      invalid_indexes_count: invBytes !== null ? (invBytes > 0 ? 1 : 0) : null,
+      invalid_indexes_count: invCount !== null ? Math.round(invCount) : invBytes !== null ? (invBytes > 0 ? 1 : 0) : null,
       invalid_indexes_bytes: invBytes,
 
       largest_relation_bytes: lastVal(s("max_rel")),
@@ -415,7 +475,7 @@ export async function collectMonitoringCliffsReport(
 
       total_connections: lastVal(s("conn_max")),
       longest_tx_seconds: g("longest_tx_s"),
-      total_locks: g("total_locks"),
+      total_locks: totalLocks,
       non_fastpath_rel_locks: g("non_fp_locks"),
       max_indexes_per_table: g("max_idx_per_table"),
 
@@ -425,7 +485,7 @@ export async function collectMonitoringCliffsReport(
 
       max_table_attnum: g("max_attnum"),
       catalog_dead_tuples: g("cat_dead"),
-      max_toast_reltuples: g("max_toast_tuples"),
+      max_toast_reltuples: lastVal(s("max_toast_tuples")),
       wait_oid_gen_aas: waitAas(g("w_oid_gen")),
       tables_gte_500gib: g("big_tables"),
 

@@ -5515,30 +5515,48 @@ metrics:
             and d.deptype in ('a', 'i')
             and n.nspname not in ('pg_catalog', 'information_schema')
         ),
-        seq_stats as (
+        seq_candidates as materialized (
           select
-            s.schemaname as tag_schema,
-            s.sequencename as tag_sequence,
+            sc.oid as seq_oid,
+            seq.seqstart as seq_start,
+            sn.nspname as tag_schema,
+            sc.relname as tag_sequence,
             coalesce(o.table_schema || '.' || o.table_name, '') as tag_table,
             coalesce(o.col_name, '') as tag_column,
-            coalesce(o.col_type, format_type(s.data_type, null)) as tag_col_type,
+            coalesce(o.col_type, format_type(seq.seqtypid, null)) as tag_col_type,
+            least(
+              seq.seqmax::numeric,
+              coalesce(o.col_type_max, seq.seqmax::numeric)
+            ) as effective_max
+          from pg_sequence seq
+          join pg_class sc on sc.oid = seq.seqrelid and sc.relkind = 'S' and sc.relpersistence <> 't'
+          join pg_namespace sn on sn.oid = sc.relnamespace
+          left join seq_owners o on o.seq_oid = sc.oid
+          where sn.nspname !~ '^pg_(catalog|toast|temp_)'
+            and sn.nspname <> 'information_schema'
+            and seq.seqincrement > 0
+            and seq.seqmax > 0
+            and not exists (
+              select 1 from pg_locks l
+              where l.relation = sc.oid and l.mode = 'AccessExclusiveLock'
+            )
+          order by (least(seq.seqmax::numeric, coalesce(o.col_type_max, seq.seqmax::numeric)) <= 2147483647) desc, sc.oid
+          limit 500
+        ),
+        seq_stats as (
+          select
+            c.tag_schema,
+            c.tag_sequence,
+            c.tag_table,
+            c.tag_column,
+            c.tag_col_type,
             case
-              when has_sequence_privilege(sc.oid, 'SELECT, USAGE')
-                then coalesce(s.last_value, s.start_value)::numeric
+              when has_sequence_privilege(c.seq_oid, 'SELECT, USAGE')
+                then coalesce(pg_sequence_last_value(c.seq_oid::regclass), c.seq_start)::numeric
               else null
             end as current_val,
-            least(
-              s.max_value::numeric,
-              coalesce(o.col_type_max, s.max_value::numeric)
-            ) as effective_max
-          from pg_sequences s
-          join pg_namespace sn on sn.nspname = s.schemaname
-          join pg_class sc on sc.relnamespace = sn.oid and sc.relname = s.sequencename and sc.relkind = 'S'
-          left join seq_owners o on o.seq_oid = sc.oid
-          where s.schemaname !~ '^pg_(catalog|toast|temp_)'
-            and s.schemaname <> 'information_schema'
-            and s.increment_by > 0
-            and s.max_value > 0
+            c.effective_max
+          from seq_candidates c
         )
         select /* pgwatch_generated */
           (extract(epoch from now()) * 1e9)::int8 as epoch_ns,
@@ -5672,7 +5690,7 @@ metrics:
             and attnum > 0
           group by attrelid
         ),
-        top_tables as (
+        top_tables as materialized (
           select ut.oid, ut.reltoastrelid
           from user_tables ut
           where not exists (
@@ -5685,16 +5703,24 @@ metrics:
         table_sizes as (
           select
             tt.oid,
-            pg_table_size(tt.oid) as tbl_bytes,
-            case
-              when tt.reltoastrelid <> 0 and not exists (
-                select 1 from pg_locks l
-                where l.relation = tt.reltoastrelid and l.mode = 'AccessExclusiveLock'
-              )
-              then pg_total_relation_size(tt.reltoastrelid)
-              else 0
-            end as toast_bytes
+            pg_table_size(tt.oid) as tbl_bytes
           from top_tables tt
+        ),
+        top_toast_tables as materialized (
+          select t.oid as toast_oid
+          from user_tables ut
+          join pg_class t on t.oid = ut.reltoastrelid
+          where ut.reltoastrelid <> 0
+            and not exists (
+              select 1 from pg_locks l
+              where l.relation = t.oid and l.mode = 'AccessExclusiveLock'
+            )
+          order by t.relpages desc
+          limit 200
+        ),
+        toast_sizes as (
+          select pg_total_relation_size(toast_oid) as toast_bytes
+          from top_toast_tables
         ),
         toast_tuples_agg as (
           select coalesce(max(greatest(t.reltuples, 0)::int8), 0)::int8 as max_toast_reltuples
@@ -5737,7 +5763,7 @@ metrics:
           coalesce((select max(max_attnum) from col_counts), 0)::int8 as max_table_attnum,
           coalesce((select count(*) from col_counts where max_attnum >= 800), 0)::int8 as tables_gte_800_cols,
           coalesce((select dead_tup from cat_dead), 0)::int8 as catalog_dead_tuples,
-          coalesce((select max(toast_bytes) from table_sizes), 0)::int8 as max_toast_size_bytes,
+          coalesce((select max(toast_bytes) from toast_sizes), 0)::int8 as max_toast_size_bytes,
           coalesce((select max_toast_reltuples from toast_tuples_agg), 0)::int8 as max_toast_reltuples,
           coalesce((select count(*) from table_sizes where tbl_bytes >= 536870912000), 0)::int8 as tables_gte_500gib,
           coalesce((select count(*) from uuid_index_candidates), 0)::int8 as uuid_index_count,

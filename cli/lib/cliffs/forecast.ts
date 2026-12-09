@@ -515,8 +515,7 @@ export function forecastTimeToLimit(
 
   // Regime / changepoint slicing:
   // - Monotonic ("last") runs both step-drop resets AND BIC slope-shift detection.
-  // - Weekly-cyclic ("max") skips step-drop resets (to avoid resetting on weekend dips)
-  //   and only checks BIC slope shifts after weekly deseasonalization when >=28d exist.
+  // - Weekly-cyclic ("max") skips step-drop resets & BIC splits so weekend dips never reset the regime.
   const detectStepDrops = opts.detectChangepoint ?? aggMode === "last";
   const detectSlopeShifts = aggMode === "last";
   const { regime, changepointDetected, changepointDate, changepointKind } =
@@ -658,7 +657,7 @@ export function forecastTimeToLimit(
     };
   } else {
     // Trend-stationary peak series ("max"): linear trend + Bartlett AR(1) effective sample size
-    //   Var(Y_{T+h} - Yhat_{T+h}) = sigma_e^2 * ((1 + rho1) / (1 - rho1)) * (1 + 1/n + (x_h - xbar)^2 / Sxx)
+    //   Var(Y_{T+h} - Yhat_{T+h}) = sigma_e^2 * (1 + ((1 + rho1) / (1 - rho1)) * (1/n + (x_h - xbar)^2 / Sxx))
     modelName = "ar1_trend";
     const xs = adjusted.map((p) => (p.ts - t0) / MS_PER_DAY);
     const xMean = xs.reduce((a, b) => a + b, 0) / n;
@@ -674,7 +673,7 @@ export function forecastTimeToLimit(
 
     // Lag-1 residual autocorrelation (clamped to [0, 0.85] to avoid runaway inflation on tiny n)
     let num = 0;
-    let den = 0;
+    let den = resids.length > 0 ? resids[0] * resids[0] : 0;
     for (let i = 1; i < n; i++) {
       num += resids[i] * resids[i - 1];
       den += resids[i] * resids[i];
@@ -683,11 +682,12 @@ export function forecastTimeToLimit(
     const ar1Inflation = (1 + rho1) / (1 - rho1);
     const xLast = xs[n - 1];
 
+    // Prediction variance: future observation variance (1) + AR(1)-inflated estimation variance (1/n + lev)
     seAtDays = (d: number) => {
       if (d <= 0 || sigmaE <= 0) return 0;
       const xH = xLast + d;
       const lev = sxx > 1e-9 ? ((xH - xMean) * (xH - xMean)) / sxx : 0;
-      return sigmaE * Math.sqrt(ar1Inflation * (1 + 1 / n + lev));
+      return sigmaE * Math.sqrt(1 + ar1Inflation * (1 / n + lev));
     };
   }
 
@@ -700,16 +700,21 @@ export function forecastTimeToLimit(
   let daysP50: number | null = null;
   let daysP10: number | null = null;
   let daysP90: number | null = null;
+  const peakAlreadyAtLimit = baseLevel >= opts.limit;
 
-  if (slopePerDay > 0) {
+  if (peakAlreadyAtLimit) {
+    daysP50 = 0;
+    daysP10 = 0;
+    daysP90 = 0;
+  } else if (slopePerDay > 0) {
     const rawP50 = Math.max(0, (opts.limit - baseLevel) / slopePerDay);
     daysP50 = Math.min(MAX_FORECAST_DAYS, roundDays(rawP50));
 
     const rawP10 = bisectCrossing(evalUpper90, opts.limit, 0, Math.min(MAX_FORECAST_DAYS, Math.max(rawP50, 1)));
     daysP10 = rawP10 !== null ? Math.min(daysP50, roundDays(rawP10)) : daysP50;
 
-    // Lower 10th-percentile curve is strictly convex for both Drift-RW and AR(1) trend;
-    // it crosses `limit` at most once on [rawP50, MAX_FORECAST_DAYS].
+    // Lower 10th-percentile curve starts <= limit at rawP50 and crosses at most once on [rawP50, MAX_FORECAST_DAYS]
+    // whenever slope exceeds the asymptotic spread rate.
     const loStart = Math.min(MAX_FORECAST_DAYS, rawP50);
     const rawP90 = bisectCrossing(evalLower10, opts.limit, loStart, MAX_FORECAST_DAYS);
     daysP90 = rawP90 !== null ? Math.max(daysP50, Math.min(MAX_FORECAST_DAYS, roundDays(rawP90))) : null;
@@ -769,7 +774,8 @@ export function forecastTimeToLimit(
   if (seasonalAdjusted) {
     parts.push(aggMode === "max" ? "weekly peak envelope adjusted" : "weekly seasonality adjusted");
   }
-  if (slopePerDay <= 0) parts.push("flat or declining trend — no crossing projected");
+  if (peakAlreadyAtLimit) parts.push("weekly peak envelope already reaches or exceeds limit");
+  else if (slopePerDay <= 0) parts.push("flat or declining trend — no crossing projected");
   else if (daysP50 !== null && daysP50 >= MAX_FORECAST_DAYS) parts.push(">10 years at current growth rate");
   else if (daysP50 !== null && daysP90 === null) parts.push("80% lower bound does not cross within 10y");
 
