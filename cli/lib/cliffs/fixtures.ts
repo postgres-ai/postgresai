@@ -23,6 +23,20 @@ function dailySeries(days: number, startVal: number, stepPerDay: number, wobble 
   });
 }
 
+function dailyGrowthSeries(days: number, startVal: number, meanStepPerDay: number, dailyVol: number): TimeSeriesPoint[] {
+  const pts: TimeSeriesPoint[] = [];
+  let v = startVal;
+  for (let i = 0; i < days; i++) {
+    const ts = ANCHOR_TS - (days - 1 - i) * DAY_MS;
+    if (i > 0) {
+      const jitter = (Math.sin(i * 1.7) * 0.6 + Math.cos(i * 2.9) * 0.4) * dailyVol;
+      v = Math.max(0, v + meanStepPerDay + jitter);
+    }
+    pts.push({ ts, value: v });
+  }
+  return pts;
+}
+
 export interface CliffsFixtureMeta {
   name: string;
   description: string;
@@ -133,13 +147,13 @@ export const CLIFFS_FIXTURES: Record<string, CliffsFixtureMeta> = {
         client_backend_evictions_rate: 640,
       },
       series: {
-        total_db_bytes: dailySeries(45, 41.8 * TIB, 0.14 * TIB, 0.08 * TIB),
-        largest_relation_bytes: dailySeries(45, 11.8 * TIB, 0.05 * TIB, 0.02 * TIB),
-        top_int4_used_pct: dailySeries(45, 62.0, 0.38, 0.15),
+        total_db_bytes: dailyGrowthSeries(45, 41.8 * TIB, 0.14 * TIB, 0.12 * TIB),
+        largest_relation_bytes: dailyGrowthSeries(45, 11.8 * TIB, 0.05 * TIB, 0.04 * TIB),
+        top_int4_used_pct: dailyGrowthSeries(45, 62.0, 0.38, 0.24),
         max_xid_age: dailySeries(45, 180_000_000, 5_400_000, 4_000_000),
-        multixact_members_bytes: dailySeries(45, 1.5 * GIB, 0.068 * GIB, 0.03 * GIB),
+        multixact_members_bytes: dailyGrowthSeries(45, 1.5 * GIB, 0.068 * GIB, 0.045 * GIB),
         total_connections_daily_max: dailySeries(45, 330, 1.1, 8),
-        largest_uuid_index_bytes: dailySeries(45, 72 * GIB, 0.4 * GIB, 0.3 * GIB),
+        largest_uuid_index_bytes: dailyGrowthSeries(45, 72 * GIB, 0.4 * GIB, 0.3 * GIB),
       },
     },
   },
