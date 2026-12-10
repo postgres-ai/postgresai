@@ -42,9 +42,9 @@ Start: user pastes prompt (console → Create organization → "Set up with your
         │
 1. [?] Where is your database?   ← asked first: the price can depend on it
         ├── Supabase ......... connect via OAuth
-        ├── RDS / Aurora ..... public: login + password; private RDS: AWS PrivateLink (private Aurora: not yet)
-        ├── ClickHouse ....... login + password (optional Cloud API key for host metrics)
-        └── Generic Postgres . login + password
+        ├── RDS / Aurora ..... public: login + password in .env; private RDS: AWS PrivateLink (private Aurora: not yet)
+        ├── ClickHouse ....... login + password in .env (optional Cloud API key for host metrics)
+        └── Generic Postgres . login + password in .env
         │
 2. [?] Plan choice — present Starter ($16/cluster/month) and Scale ($512/cluster/month); ask which unless already specified.
         [?] Money question — the main gate (not ready to pay → stop here). Show the FINAL quote (incl. coupons):
@@ -131,9 +131,16 @@ would show, and stop.
   organization's subscription, the subscription is canceled and nothing more
   is charged; otherwise one fewer cluster is billed. The result's `billing`
   says which. It does not touch the database: the `postgres_ai_mon` role, the
-  `postgres_ai` schema and `pg_stat_statements` stay. `pgai unprepare-db
-  <admin URL>` drops the role and the schema (`--print-sql` shows the SQL
-  first). That is a change to their database, so run it only with their OK.
+  `postgres_ai` schema and `pg_stat_statements` stay. `pgai unprepare-db`
+  drops the role and its helper views, functions and grants (the
+  `postgres_ai` schema stays; `--print-sql` shows the SQL first). That is a
+  change to their database, so run it only with their OK. The user puts an
+  admin URL for the monitored database in `.env` as `PGAI_ADMIN_URL`
+  themselves (never in the chat); watch for it as in "When the user leaves
+  the terminal", with the check `grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_ADMIN_URL=' .env`, then run
+  `set -a; . ./.env 2>/dev/null; set +a; [ -n "$PGAI_ADMIN_URL" ] && pgai
+  unprepare-db "$PGAI_ADMIN_URL" --force` (never without the URL: it would
+  fall back to the `PG*` variables).
   For a private RDS, the PrivateLink stack in their AWS account stays, and
   AWS keeps charging for it: once the instance is deleted, and nothing else is
   to monitor that RDS, they delete the stack themselves (the result's `next`
@@ -211,7 +218,8 @@ creates nothing; it only reads whether a card is on file".
 ## 0. Sign in and pick the organization
 
 Skip the sign-in if `PGAI_API_KEY` is set in the environment or in `.env`
-(check the names only), or if `pgai orgs` already works.
+(check the names only: `[ -n "$PGAI_API_KEY" ] || grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_API_KEY=' .env`),
+or if `pgai orgs` already works.
 
 On the user's own computer, first tell them a browser window will open and that
 they need to approve the sign-in there. Then run `pgai auth login` with a
@@ -219,9 +227,8 @@ timeout of more than 2 minutes: it waits 2 minutes for the browser.
 
 On a remote machine (SSH, a container, a cloud sandbox) the browser sign-in
 cannot finish. Ask the user to create an API key at https://console.postgres.ai
-(their organization → Access tokens) and to either run
-`npx postgresai auth login --set-key <key>` in a terminal on this machine or
-add `PGAI_API_KEY=<key>` to `.env` (check that `.env` is in `.gitignore`), so
+(their organization → Access tokens) and to add it to `.env` themselves as
+`PGAI_API_KEY=` followed by the key (check that `.env` is in `.gitignore`), so
 the key never passes through you. Watch for it as in "When the user leaves the
 terminal", with the check `set -a; . ./.env 2>/dev/null; set +a; pgai orgs
 >/dev/null 2>&1`.
@@ -268,19 +275,30 @@ user and ask which is right.
   (never in the chat).
 
 **Which database.** Look for the connection URL: environment variables
-(`DATABASE_URL`, `POSTGRES_URL`, `PG*`), `.env*` files (list the variable
-names only, such as `grep -o '^[A-Z_]*=' .env`), `docker-compose*.yml`, and
+(`DATABASE_URL`, `POSTGRES_URL`, `PG*`; names only, such as
+`env | grep -oE '^(DATABASE_URL|POSTGRES_URL|PG[A-Z_]*)='`), `.env*` files
+(list the variable names only, such as
+`grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' .env`), `docker-compose*.yml`, and
 framework config (Rails `database.yml`, Django `settings.py`, Prisma
-`schema.prisma`, and so on).
+`schema.prisma`, and so on). In the compose and framework config files read
+only the host, port, database and user, never a password, a key or a URL that
+carries one (such as `grep -niE 'host|port|database|dbname|user' <file> |
+grep -viE 'pass|pwd|secret|token|key|://'`); where they name a variable, look
+up the variable's name instead.
 
 Never choose the database yourself, even when you find only one: a URL in
 `.env` or config is a candidate, not the user's choice. Show the user the
 candidates as a numbered list, each without its password: where it came from (file and variable), host,
 port, database name, and whether it looks like development, staging or
 production. Then ask one question: which database to set up monitoring on.
-If you find no URL, ask for one: a login and password in a URL in `.env`,
-never in the chat. The only exception: the user's own message gives the URL,
-the variable name, or the host and database.
+If you find no URL, ask the user to put one in `.env` (a login and password
+in a URL), never in the chat. The user's own message may name the variable,
+or the host and database, to use. If they paste a URL with a password into
+the chat anyway, don't use it, repeat it or write it anywhere: ask them to
+put it in `.env` themselves as `PGAI_DATABASE_URL` (not `DATABASE_URL`, which
+their app may read), and use that name in place of `DATABASE_URL` from then
+on. Watch for it as in "When the user leaves the terminal", with the check
+`grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_DATABASE_URL=' .env`.
 
 To show a URL's parts without its password:
 
@@ -465,7 +483,8 @@ silent about a failure:
     why. Re-run with `--yes --ip-allowed` only when they say it is allowed.
     With `last_error`, the box tried and the database still refused it: say
     so, with the error. If the error says the password was refused, the IP got
-    through: ask for the right password (in `.env`) instead of the allowlist.
+    through: ask the user to correct the password in `.env` themselves (never
+    in the chat) instead of the allowlist.
     Otherwise ask them to check the allowlist before re-running. Re-running
     without `--ip-allowed` shows the same IP again; it never reserves a second
     one. `pgai mon instances watch` and `list` show the same step for it (exit
@@ -509,13 +528,19 @@ silent about a failure:
     instance is deleted first, only with the user's OK (see Rules). Keep the
     PrivateLink stack then: the new deploy reuses it.
   - It returns `sql` (the URL is not an admin URL): give the user that SQL to
-    run as an admin, then re-run the deploy with the `postgres_ai_mon` URL
-    (its password in `.env`); or ask them for an admin URL.
+    run as an admin, with a password they choose for `postgres_ai_mon`. Then
+    ask them to put the `postgres_ai_mon` URL, with that password, in `.env`
+    themselves as `PGAI_MON_ROLE_URL` (never in the chat), watch for it as in
+    "When the user leaves the terminal", with the check
+    `grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_MON_ROLE_URL=' .env`, and re-run the deploy with
+    `"$PGAI_MON_ROLE_URL"`. Or ask them to put an admin URL in `.env` the same
+    way as `PGAI_ADMIN_URL` (check `grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_ADMIN_URL=' .env`) and
+    re-run with `"$PGAI_ADMIN_URL"`.
   - The role `postgres_ai_mon` exists and its password is unknown: ask the user
     to put it in `.env` as `PGAI_MON_PASSWORD` (never in the chat), or to
     approve `--reset-password`. If they put it in `.env`, watch for it as in
     "When the user leaves the terminal", with the check
-    `grep -q '^PGAI_MON_PASSWORD=' .env`, then re-run the deploy.
+    `grep -qE '^[[:space:]]*(export[[:space:]]+)?PGAI_MON_PASSWORD=' .env`, then re-run the deploy.
   - A payment method or a coupon: back to "2–3".
   - It says "did not confirm the monitoring box" (the platform was slow to
     answer, and no box appeared while deploy looked for it): run
