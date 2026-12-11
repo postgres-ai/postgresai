@@ -36,18 +36,66 @@ export interface MonitoringCliffsOptions {
   orgScope?: OrgScope;
   historyDays?: number;
   sinceTs?: number | null;
+  /** Optional anchor timestamp (Unix ms) for historical/frozen snapshots; defaults to auto-anchor on frozen v4 boxes or now. */
+  asOf?: number | null;
   platform?: CloudPlatform;
   storageLimitOverrideBytes?: number | null;
   includeConePoints?: boolean;
   timeoutMs?: number;
 }
 
+export interface MonitoringCliffsReport extends CliffsReport {
+  /** Effective query anchor timestamp (Unix ms); equals latest recorded scrape on frozen snapshots or explicit asOf. */
+  data_as_of_ms?: number;
+  /** True when live scraping stopped >15m ago (auto-anchored) or explicit asOf is >15m before now. */
+  is_historical_snapshot?: boolean;
+  /** Human-readable note when anchored to a historical snapshot (e.g. "Historical snapshot · last scrape YYYY-MM-DD HH:MM UTC"). */
+  snapshot_note?: string;
+  /** Non-fatal query failure warnings when a subset of monitoring queries failed. */
+  warnings?: string[];
+}
+
 const MS_PER_DAY = 86_400_000;
 const MS_15M = 15 * 60_000;
 const MS_1H = 3_600_000;
 const MS_3H = 3 * 3_600_000;
+const HISTORICAL_SNAPSHOT_THRESHOLD_MS = 15 * 60_000;
 const MAX_V4_PARTS_PER_JOB = 3;
 const LABEL_SEP = "||";
+
+export function formatUtcTimestamp(ms: number): string {
+  const iso = new Date(ms).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+/**
+ * Parse an `--as-of` timestamp into Unix ms: ISO-8601 `YYYY-MM-DD[( |T)HH:MM[:SS[.fff]][Z|±HH[:]MM]]`
+ * (no offset = UTC) or Unix epoch seconds/milliseconds.
+ * Returns null for any other text and for a time more than 60 s in the future.
+ */
+export function parseAsOfTimestamp(raw: string | number): number | null {
+  const MAX_DATE_MS = 8.64e15;
+  const fromEpoch = (n: number): number | null => {
+    if (!Number.isFinite(n) || n <= 0 || n > MAX_DATE_MS) return null;
+    if (n >= 1e12) return Math.round(n);
+    if (n >= 1e8) return Math.round(n * 1000);
+    return null;
+  };
+  let ms: number | null;
+  const trimmed = String(raw).trim();
+  if (typeof raw === "number") {
+    ms = fromEpoch(raw);
+  } else if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    ms = fromEpoch(Number(trimmed));
+  } else {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(trimmed);
+    if (!m) return null;
+    const [, date, time = "00:00", offset = "Z"] = m;
+    const parsed = Date.parse(`${date}T${time}${offset.toUpperCase().replace(/^([+-]\d{2})(\d{2})$/, "$1:$2")}`);
+    ms = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return ms !== null && ms <= Date.now() + 60_000 ? ms : null;
+}
 
 async function fetchInstanceVcpus(
   apiKey: string,
@@ -76,26 +124,6 @@ async function fetchInstanceVcpus(
   }
 }
 
-function foldBucketWaitSumsToDailyPeak(
-  bucketSums: Map<number, number>,
-  upByTs: Map<number, number>,
-  bucketMs: number,
-): TimeSeriesPoint[] {
-  if (bucketSums.size === 0) return [];
-  const fallbackScrapes = Math.max(1, Math.round(bucketMs / 15_000));
-  const dailyPeak = new Map<number, number>();
-  for (const [ts, sumVal] of bucketSums.entries()) {
-    const denom = upByTs.get(ts) ?? fallbackScrapes;
-    const aas = Number((sumVal / denom).toFixed(3));
-    const dayTs = Math.floor(ts / MS_PER_DAY) * MS_PER_DAY;
-    const prev = dailyPeak.get(dayTs);
-    if (prev === undefined || aas > prev) dailyPeak.set(dayTs, aas);
-  }
-  return [...dailyPeak.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([ts, value]) => ({ ts, value }));
-}
-
 interface V4PartSpec {
   id: string;
   metric: string;
@@ -108,6 +136,12 @@ interface V4PartSpec {
   matcherSql?: string;
   /** Optional label keys to group by inside a single Parquet scan (`id||val1||val2`). */
   groupByLabels?: string[];
+  /**
+   * Average active sessions per bucket, as the ASH dashboards compute it: per `instance`, `fn`
+   * (sum_over_time) summed over all matched series (datname, query_id, ...) and divided by the
+   * `up` scrapes of that instance in the bucket; then `agg` across instances.
+   */
+  perScrapeAas?: boolean;
 }
 
 function sqlLit(s: string): string {
@@ -118,10 +152,24 @@ function buildV4Leaf(spec: V4PartSpec): string {
   const m = sqlLit(spec.metric);
   const ms = spec.matcherSql ?? "CAST([] AS VARCHAR[][])";
   const macro = `prom_${spec.fn}`;
-  if (spec.groupByLabels && spec.groupByLabels.length > 0) {
-    const labelExpr = spec.groupByLabels
-      .map((k) => `coalesce(labels[${sqlLit(k)}], '')`)
-      .join(` || '||' || `);
+  const labelExpr = (spec.groupByLabels ?? [])
+    .map((k) => `coalesce(labels[${sqlLit(k)}], '')`)
+    .join(` || '||' || `);
+  if (spec.perScrapeAas) {
+    const args = `${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs}`;
+    return (
+      `SELECT ${sqlLit(spec.id + "||")} || k AS id, t, ${spec.agg}(v / n) AS value FROM (\n` +
+      `  SELECT ${labelExpr} AS k, coalesce(labels['instance'], '') AS instance, t, sum(value) AS v\n` +
+      `  FROM ${macro}(${m}, ${ms}, ${args})\n` +
+      `  WHERE NOT isnan(value) GROUP BY ALL\n` +
+      `) JOIN (\n` +
+      `  SELECT coalesce(labels['instance'], '') AS instance, t, sum(value) AS n\n` +
+      `  FROM ${macro}('up', [['job', '=', 'pgwatch-prometheus']], ${args})\n` +
+      `  WHERE NOT isnan(value) GROUP BY ALL HAVING sum(value) > 0\n` +
+      `) USING (instance, t) GROUP BY 1, t`
+    );
+  }
+  if (labelExpr) {
     return (
       `SELECT ${sqlLit(spec.id + "||")} || ${labelExpr} AS id, t, ${spec.agg}(value) AS value FROM (\n` +
       `  SELECT labels, t, value FROM ${macro}(${m}, ${ms}, ${spec.startMs}, ${spec.endMs}, ${spec.stepMs}, ${spec.windowMs})\n` +
@@ -169,7 +217,7 @@ function safeRatioPct(num: number | null, den: number | null): number | null {
 
 export async function collectMonitoringCliffsReport(
   opts: MonitoringCliffsOptions,
-): Promise<CliffsReport> {
+): Promise<MonitoringCliffsReport> {
   const instanceId =
     opts.instanceId ??
     (await resolveMonitoringInstanceId({
@@ -188,9 +236,14 @@ export async function collectMonitoringCliffsReport(
 
   const historyDays = Math.max(1, Math.min(365, opts.historyDays ?? 30));
   const nowMs = Date.now();
-  const startMs = nowMs - historyDays * MS_PER_DAY;
-  const startIso = new Date(startMs).toISOString();
-  const endIso = new Date(nowMs).toISOString();
+  const explicitAsOfMs =
+    typeof opts.asOf === "number" && Number.isFinite(opts.asOf) && opts.asOf > 0
+      ? Math.round(opts.asOf)
+      : null;
+  let endMs = explicitAsOfMs ?? nowMs;
+  let isHistoricalSnapshot =
+    explicitAsOfMs !== null && nowMs - explicitAsOfMs > HISTORICAL_SNAPSHOT_THRESHOLD_MS;
+  let autoAnchored = false;
   const queryOpts = { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs ?? 45_000, orgScope: opts.orgScope };
 
   const seriesMap = new Map<string, TimeSeriesPoint[]>();
@@ -200,6 +253,18 @@ export async function collectMonitoringCliffsReport(
   let maxXidDb: string | undefined;
   let topInt4Entries: Int4HeadroomEntry[] | undefined;
   let invalidIndexNames: string[] | undefined;
+
+  let succeededQueries = 0;
+  let failedQueries = 0;
+  let lastQueryError: string | null = null;
+  const recordSuccess = () => {
+    succeededQueries += 1;
+  };
+  const recordFailure = (err: unknown) => {
+    failedQueries += 1;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg) lastQueryError = msg;
+  };
 
   const instanceVcpusPromise = fetchInstanceVcpus(opts.apiKey, instanceId, {
     apiBaseUrl: opts.apiBaseUrl,
@@ -211,80 +276,121 @@ export async function collectMonitoringCliffsReport(
     // -------------------------------------------------------------------------
     // Monitoring v4 (pgai-mon DuckDB): pack 3 leaves per SQL job!
     // -------------------------------------------------------------------------
+    if (explicitAsOfMs === null) {
+      // Auto-anchor frozen/historical snapshots so 15m/3h instant queries never go blank when live scraping paused.
+      const lookbackMs = Math.max(historyDays, 90) * MS_PER_DAY;
+      const latestScrapeSql =
+        `SELECT 'latest_scrape' AS id, CAST(0 AS BIGINT) AS t, CAST(max(value) AS DOUBLE) AS value\n` +
+        `FROM prom_tlast_over_time('pgwatch_db_size_size_b', CAST([] AS VARCHAR[][]), ${nowMs}, ${nowMs}, 300000, ${lookbackMs})\n` +
+        `WHERE NOT isnan(value)\n` +
+        `HAVING count(*) > 0`;
+      try {
+        const probeRes = await runMonitoringQuery(
+          opts.apiKey,
+          { instanceId, kind: "sql", query: latestScrapeSql },
+          queryOpts,
+        );
+        if (probeRes.status === "done" && !probeRes.error) {
+          const parsed = parseV4TaggedResult(probeRes.result);
+          const rawTs = lastVal(parsed.get("latest_scrape"));
+          const latestScrapeMs =
+            rawTs !== null && rawTs > 0
+              ? rawTs > 1e12
+                ? Math.round(rawTs)
+                : Math.round(rawTs * 1000)
+              : null;
+          if (
+            latestScrapeMs !== null &&
+            latestScrapeMs > 0 &&
+            nowMs - latestScrapeMs > HISTORICAL_SNAPSHOT_THRESHOLD_MS
+          ) {
+            endMs = latestScrapeMs;
+            isHistoricalSnapshot = true;
+            autoAnchored = true;
+          }
+        }
+      } catch {
+        // Best-effort anchor probe; fall back to nowMs if prom_tlast_over_time is unavailable.
+      }
+    }
+
+    const startMs = endMs - historyDays * MS_PER_DAY;
     const waitBucketMs = historyDays <= 35 ? MS_1H : MS_3H;
+
     const rangeSpecs: V4PartSpec[] = [
       // Class A: daily last_over_time
-      { id: "db_size", metric: "pgwatch_db_size_size_b", fn: "last_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "max_rel", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['table_name', '!=', '$other$']]` },
-      { id: "xid_age_by_db", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['datname', '!=', 'server_process']]`, groupByLabels: ["datname"] },
-      { id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "db_size", metric: "pgwatch_db_size_size_b", fn: "last_over_time", agg: "sum", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "max_rel", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['table_name', '!=', '$other$']]` },
+      { id: "xid_age_by_db", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY, matcherSql: `[['datname', '!=', 'server_process']]`, groupByLabels: ["datname"] },
+      { id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       // Class B: daily peak (max_over_time) so daytime spikes are never averaged away
-      { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      { id: "replay_lag_max", metric: "pgwatch_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs: nowMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      // Wait-event AAS: linear sum_over_time / up scrapes per 1h/3h bucket -> daily peak (no query_id overcounting)
-      { id: "waits_sum_by_ev", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "sum", startMs, endMs: nowMs, stepMs: waitBucketMs, windowMs: waitBucketMs, matcherSql: `[['datname', '!=', 'server_process'], ['wait_event', '=~', 'LockManager|Subtrans.*|SInval.*|MultiXact.*|WALInsert']]`, groupByLabels: ["wait_event"] },
-      { id: "waits_up_sum", metric: "up", fn: "sum_over_time", agg: "max", startMs, endMs: nowMs, stepMs: waitBucketMs, windowMs: waitBucketMs, matcherSql: `[['job', '=', 'pgwatch-prometheus']]` },
+      { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      { id: "replay_lag_max", metric: "pgwatch_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      // Wait-event AAS per 1h (3h above 35 days) bucket, folded below into a daily peak per cliff family.
+      { id: "waits_peak_by_ev", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "max", perScrapeAas: true, startMs, endMs, stepMs: waitBucketMs, windowMs: waitBucketMs, matcherSql: `[['datname', '!=', 'server_process'], ['wait_event', '=~', 'LockManager|Subtrans.*|SInval.*|MultiXact.*|WALInsert|WALWrite|WALBufMapping']]`, groupByLabels: ["wait_event_type", "wait_event"] },
+      // Wait-event AAS per 15m bucket over the last 3h; its peak per cliff family is the current value.
+      // All events: every live scrape has a sample (the sampler's own CPU* row), so no rows = no data.
+      { id: "waits", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "max", perScrapeAas: true, startMs: endMs - MS_3H + MS_15M, endMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['datname', '!=', 'server_process']]`, groupByLabels: ["wait_event_type", "wait_event"] },
     ];
 
     const instantSpecs: V4PartSpec[] = [
       // Settings + cloud platform detection consolidated into 4 Parquet scans
-      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name", "node_name"] },
-      { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout']]`, groupByLabels: ["setting_name"] },
-      { id: "cloud_info", metric: "host_instance_info", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["engine"] },
-      { id: "cloud_gucs", metric: "pgwatch_settings_configured", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', '(aurora_|apg_|rds[.]|cloudsql[.]|azure[.]).*']]`, groupByLabels: ["setting_name"] },
+      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name", "node_name"] },
+      { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout']]`, groupByLabels: ["setting_name"] },
+      { id: "cloud_info", metric: "host_instance_info", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["engine"] },
+      { id: "cloud_gucs", metric: "pgwatch_settings_configured", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', '(aurora_|apg_|rds[.]|cloudsql[.]|azure[.]).*']]`, groupByLabels: ["setting_name"] },
       // Real object labels for W2 (largest table) & W3 (top int4 sequences)
-      { id: "top_rel_lbl", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['table_name', '!=', '$other$']]`, groupByLabels: ["schema", "table_name"] },
-      { id: "top_int4_lbl", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema", "sequence", "table", "column", "col_type"] },
+      { id: "top_rel_lbl", metric: "pgwatch_table_size_detailed_table_main_size_b", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['table_name', '!=', '$other$']]`, groupByLabels: ["schema", "table_name"] },
+      { id: "top_int4_lbl", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema", "sequence", "table", "column", "col_type"] },
       // Host resources (disk, IOPS, throughput, memory, vCPUs)
-      { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "host_mem_total", metric: "host_os_memory_total_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "host_cpu_count", metric: "host_cpu_cores", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "host_swap_used", metric: "host_os_swap_used_bytes", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "disk_read_iops", metric: "host_disk_read_iops", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "disk_write_iops", metric: "host_disk_write_iops", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "disk_prov_iops", metric: "host_disk_provisioned_iops", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "disk_read_bps", metric: "host_disk_read_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "disk_write_bps", metric: "host_disk_write_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "disk_prov_bps", metric: "host_disk_provisioned_throughput_bytes_per_second", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_disk_size", metric: "host_disk_size_bytes", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_disk_free", metric: "host_disk_free_bytes", fn: "last_over_time", agg: "min", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_mem_total", metric: "host_os_memory_total_bytes", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_cpu_count", metric: "host_cpu_cores", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "host_swap_used", metric: "host_os_swap_used_bytes", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "disk_read_iops", metric: "host_disk_read_iops", fn: "max_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_write_iops", metric: "host_disk_write_iops", fn: "max_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_prov_iops", metric: "host_disk_provisioned_iops", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "disk_read_bps", metric: "host_disk_read_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_write_bps", metric: "host_disk_write_bytes_per_second", fn: "max_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "disk_prov_bps", metric: "host_disk_provisioned_throughput_bytes_per_second", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
       // Bloat & indexes (Buy Runway + C14 exact invalid-index count & names)
-      { id: "table_bloat", metric: "pgwatch_pg_table_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "index_bloat", metric: "pgwatch_pg_btree_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "unused_idx", metric: "pgwatch_unused_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "redundant_idx", metric: "pgwatch_redundant_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "invalid_idx_cnt", metric: "pgwatch_db_stats_invalid_indexes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "invalid_idx_lbl", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema_name", "table_name", "index_name"] },
+      { id: "table_bloat", metric: "pgwatch_pg_table_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "index_bloat", metric: "pgwatch_pg_btree_bloat_extra_size", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "unused_idx", metric: "pgwatch_unused_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "redundant_idx", metric: "pgwatch_redundant_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "invalid_idx_cnt", metric: "pgwatch_db_stats_invalid_indexes", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "invalid_idx_lbl", metric: "pgwatch_pg_invalid_indexes_index_size_bytes", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["schema_name", "table_name", "index_name"] },
       // Cliffs & structural signals (+ W7 locks_mode fallback)
-      { id: "max_idx_per_table", metric: "pgwatch_pg_fastpath_pressure_max_indexes_per_table", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "non_fp_locks", metric: "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "total_locks", metric: "pgwatch_pg_fastpath_pressure_total_locks", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "locks_mode_total", metric: "pgwatch_locks_mode_count", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "subx_overflow", metric: "pgwatch_pg_subtrans_overflow_overflowed_backends", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "subx_max", metric: "pgwatch_pg_subtrans_overflow_max_subxact_count", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "notify_usage", metric: "pgwatch_pg_notify_queue_queue_usage_ratio", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "notify_waiters", metric: "pgwatch_pg_notify_queue_notify_waiters", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "max_attnum", metric: "pgwatch_pg_schema_limits_max_table_attnum", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "cat_dead", metric: "pgwatch_pg_schema_limits_catalog_dead_tuples", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "big_tables", metric: "pgwatch_pg_schema_limits_tables_gte_500gib", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "uuid_idx_count", metric: "pgwatch_pg_schema_limits_uuid_index_count", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "max_idx_per_table", metric: "pgwatch_pg_fastpath_pressure_max_indexes_per_table", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "non_fp_locks", metric: "pgwatch_pg_fastpath_pressure_non_fastpath_rel_locks", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "total_locks", metric: "pgwatch_pg_fastpath_pressure_total_locks", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "locks_mode_total", metric: "pgwatch_locks_mode_count", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "subx_overflow", metric: "pgwatch_pg_subtrans_overflow_overflowed_backends", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "subx_max", metric: "pgwatch_pg_subtrans_overflow_max_subxact_count", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "notify_usage", metric: "pgwatch_pg_notify_queue_queue_usage_ratio", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "notify_waiters", metric: "pgwatch_pg_notify_queue_notify_waiters", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "max_attnum", metric: "pgwatch_pg_schema_limits_max_table_attnum", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "cat_dead", metric: "pgwatch_pg_schema_limits_catalog_dead_tuples", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "big_tables", metric: "pgwatch_pg_schema_limits_tables_gte_500gib", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "uuid_idx_count", metric: "pgwatch_pg_schema_limits_uuid_index_count", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
       // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints
-      { id: "av_active", metric: "pgwatch_pg_autovacuum_workers_active_workers", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "av_max", metric: "pgwatch_pg_autovacuum_workers_max_workers", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "inactive_slots", metric: "pgwatch_replication_slots_non_active_int", fn: "last_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "max_slot_lag", metric: "pgwatch_replication_slots_restart_lsn_lag_b", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "longest_tx_s", metric: "pgwatch_pg_stat_activity_max_tx_duration", fn: "max_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "xmin_horizon_age", metric: "pgwatch_xmin_horizon_data_horizon_age_tx", fn: "last_over_time", agg: "max", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "temp_bytes_inc", metric: "pgwatch_db_stats_temp_bytes", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M },
-      { id: "ckpt_timed_inc", metric: "pgwatch_checkpointer_num_timed", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      { id: "ckpt_req_inc", metric: "pgwatch_checkpointer_num_requested", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-      // SLRU & wait events consolidated into 3 Parquet scans (instead of 11)
-      { id: "slru_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
-      { id: "slru_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
-      { id: "waits", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['wait_event', '=~', 'LockManager|OidGen|OidGenLock|Subtrans.*|SInval.*|MultiXact.*|WALInsert|relation']]`, groupByLabels: ["wait_event_type", "wait_event"] },
+      { id: "av_active", metric: "pgwatch_pg_autovacuum_workers_active_workers", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "av_max", metric: "pgwatch_pg_autovacuum_workers_max_workers", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "inactive_slots", metric: "pgwatch_replication_slots_non_active_int", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "max_slot_lag", metric: "pgwatch_replication_slots_restart_lsn_lag_b", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "longest_tx_s", metric: "pgwatch_pg_stat_activity_max_tx_duration", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "xmin_horizon_age", metric: "pgwatch_xmin_horizon_data_horizon_age_tx", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "temp_bytes_inc", metric: "pgwatch_db_stats_temp_bytes", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "ckpt_timed_inc", metric: "pgwatch_checkpointer_num_timed", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "ckpt_req_inc", metric: "pgwatch_checkpointer_num_requested", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      // SLRU counters
+      { id: "slru_hit", metric: "pgwatch_pg_stat_slru_blks_hit", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
+      { id: "slru_read", metric: "pgwatch_pg_stat_slru_blks_read", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['name', '=~', '.*([Ss]ubtrans|[Mm]ulti[Xx]act).*']]`, groupByLabels: ["name"] },
     ];
 
     const runChunked = async (specs: V4PartSpec[], intoSeries: boolean, minReplaceLen = 0) => {
@@ -297,6 +403,11 @@ export async function collectMonitoringCliffsReport(
             { instanceId, kind: "sql", query: sql },
             queryOpts,
           );
+          if (res.status !== "done" || res.error) {
+            recordFailure(res.error ?? `Query failed (${res.status})`);
+            continue;
+          }
+          recordSuccess();
           const parsed = parseV4TaggedResult(res.result);
           for (const spec of chunk) {
             if (spec.groupByLabels && spec.groupByLabels.length > 0) {
@@ -318,14 +429,20 @@ export async function collectMonitoringCliffsReport(
               }
             }
           }
-        } catch {
-          // Leave missing entries as empty/null so other metrics still evaluate cleanly
+        } catch (err) {
+          recordFailure(err);
         }
       }
     };
 
     await runChunked(rangeSpecs, true);
     await runChunked(instantSpecs, false);
+
+    if (succeededQueries === 0 && failedQueries > 0) {
+      throw new Error(
+        `Failed to query monitoring box (${failedQueries} queries failed; last error: ${lastQueryError ?? "unknown error"})`,
+      );
+    }
 
     // PG14-16 report checkpoint counters via pg_stat_bgwriter (checkpoints_timed / checkpoints_req)
     // instead of PG17+ pg_stat_checkpointer (num_timed / num_requested).
@@ -335,8 +452,8 @@ export async function collectMonitoringCliffsReport(
     ) {
       await runChunked(
         [
-          { id: "bgwriter_ckpt_timed_inc", metric: "pgwatch_bgwriter_checkpoints_timed", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
-          { id: "bgwriter_ckpt_req_inc", metric: "pgwatch_bgwriter_checkpoints_req", fn: "increase", agg: "sum", startMs: nowMs, endMs: nowMs, stepMs: MS_3H, windowMs: MS_3H },
+          { id: "bgwriter_ckpt_timed_inc", metric: "pgwatch_bgwriter_checkpoints_timed", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+          { id: "bgwriter_ckpt_req_inc", metric: "pgwatch_bgwriter_checkpoints_req", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
         ],
         false,
       );
@@ -368,44 +485,49 @@ export async function collectMonitoringCliffsReport(
       }
     }
 
-    // Fold hourly/3h wait-event sum_over_time / up scrapes into daily peak AAS by cliff family (C1, C3, C6, C7, C13)
+    // Fold wait-event AAS by cliff family (C1, C3, C6, C7, C13, OidGen, Lock:relation). Events of one
+    // family add up per bucket. Daily series = peak bucket per day (days aligned to endMs).
+    // Current value (`w_*`) = peak 15m bucket in the last 3h.
     {
-      const prefix = `waits_sum_by_ev${LABEL_SEP}`;
-      const upByTs = new Map<number, number>();
-      for (const p of seriesMap.get("waits_up_sum") ?? []) {
-        if (p.value > 0) upByTs.set(p.ts, p.value);
-      }
-      const buckets: Record<string, Map<number, number>> = {
-        wait_lm_peak: new Map(),
-        wait_subtrans_peak: new Map(),
-        wait_sinval_peak: new Map(),
-        wait_mx_peak: new Map(),
-        wait_wal_peak: new Map(),
+      // Lock:relation, or one of these LWLock events. Names are case-sensitive, as in the SQL matcher:
+      // IPC:MultixactCreation (PG17+) and IO:WALWrite are not LWLock waits.
+      const family = (tp: string, ev: string): string | null => {
+        if (tp === "Lock") return ev === "relation" ? "lock_rel" : null;
+        if (tp !== "LWLock") return null;
+        if (ev === "LockManager") return "lm";
+        if (ev === "OidGen" || ev === "OidGenLock") return "oid_gen";
+        if (ev.startsWith("Subtrans")) return "subtrans";
+        if (ev.startsWith("SInval")) return "sinval";
+        if (ev.startsWith("MultiXact")) return "mx";
+        if (ev === "WALInsert" || ev === "WALWrite" || ev === "WALBufMapping") return "wal";
+        return null;
       };
+      const dailyKeys: Record<string, string> = { lm: "wait_lm_peak", subtrans: "wait_subtrans_peak", sinval: "wait_sinval_peak", mx: "wait_mx_peak", wal: "wait_wal_peak" };
+      const currentKeys: Record<string, string> = { lm: "w_lockmanager", oid_gen: "w_oid_gen", subtrans: "w_subtrans", sinval: "w_sinval", mx: "w_multixact", wal: "w_wal_insert", lock_rel: "w_lock_rel" };
+      const sums = new Map<string, Map<number, number>>(); // "<spec id>||<family>" -> bucket ts -> AAS
       for (const [k, pts] of seriesMap.entries()) {
-        if (!k.startsWith(prefix)) continue;
-        const ev = k.slice(prefix.length);
-        const target =
-          ev === "LockManager"
-            ? buckets.wait_lm_peak
-            : /^Subtrans/i.test(ev)
-              ? buckets.wait_subtrans_peak
-              : /^SInval/i.test(ev)
-                ? buckets.wait_sinval_peak
-                : /^MultiXact/i.test(ev)
-                  ? buckets.wait_mx_peak
-                  : ev === "WALInsert"
-                    ? buckets.wait_wal_peak
-                    : null;
-        if (!target) continue;
-        for (const p of pts) {
-          target.set(p.ts, (target.get(p.ts) ?? 0) + p.value);
-        }
+        const [id, tp = "", ev = ""] = k.split(LABEL_SEP);
+        if (id !== "waits" && id !== "waits_peak_by_ev") continue;
+        const fam = family(tp, ev);
+        if (!fam) continue;
+        const byTs = sums.get(`${id}${LABEL_SEP}${fam}`) ?? new Map<number, number>();
+        for (const p of pts) byTs.set(p.ts, (byTs.get(p.ts) ?? 0) + p.value);
+        sums.set(`${id}${LABEL_SEP}${fam}`, byTs);
       }
-      for (const [key, byTs] of Object.entries(buckets)) {
-        const folded = foldBucketWaitSumsToDailyPeak(byTs, upByTs, waitBucketMs);
-        if (folded.length > 0) {
-          seriesMap.set(key, folded);
+      for (const [key, byTs] of sums.entries()) {
+        const [id, fam] = key.split(LABEL_SEP);
+        if (id === "waits") {
+          scalarMap.set(currentKeys[fam], Number(Math.max(...byTs.values()).toFixed(3)));
+        } else if (dailyKeys[fam]) {
+          const byDay = new Map<number, number>();
+          for (const [ts, v] of byTs.entries()) {
+            const dayTs = endMs - Math.floor((endMs - ts) / MS_PER_DAY) * MS_PER_DAY;
+            byDay.set(dayTs, Math.max(byDay.get(dayTs) ?? 0, v));
+          }
+          seriesMap.set(
+            dailyKeys[fam],
+            [...byDay.entries()].sort((x, y) => x[0] - y[0]).map(([ts, v]) => ({ ts, value: Number(v.toFixed(3)) })),
+          );
         }
       }
     }
@@ -539,29 +661,22 @@ export async function collectMonitoringCliffsReport(
     scalarMap.set("mx_slru_hit", unpackPrefixSum(`slru_hit${LABEL_SEP}`, ([n]) => /multixact/i.test(n ?? "")));
     scalarMap.set("mx_slru_read", unpackPrefixSum(`slru_read${LABEL_SEP}`, ([n]) => /multixact/i.test(n ?? "")));
 
-    scalarMap.set("w_lockmanager", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "LockManager"));
-    scalarMap.set("w_oid_gen", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "OidGen" || ev === "OidGenLock"));
-    scalarMap.set("w_subtrans", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^Subtrans/.test(ev ?? "")));
-    scalarMap.set("w_sinval", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^SInval/.test(ev ?? "")));
-    scalarMap.set("w_multixact", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => /^MultiXact/.test(ev ?? "")));
-    scalarMap.set("w_wal_insert", unpackPrefixSum(`waits${LABEL_SEP}`, ([, ev]) => ev === "WALInsert"));
-    scalarMap.set("w_lock_rel", unpackPrefixSum(`waits${LABEL_SEP}`, ([tp, ev]) => tp === "Lock" && ev === "relation"));
 
     // Fast-burn hourly fallback on newly monitored clusters (<3d WAL or <7d XID/MultiXact).
     // Uses minReplaceLen = 4 so a sparse/failed hourly query never wipes an existing daily series.
-    const fastStartMs = nowMs - 48 * MS_1H;
+    const fastStartMs = endMs - 48 * MS_1H;
     const fastSpecs: V4PartSpec[] = [];
     const walDaily = seriesMap.get("wal_max") ?? [];
     if (walDaily.length > 0 && walDaily.length < 4) {
-      fastSpecs.push({ id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+      fastSpecs.push({ id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs: fastStartMs, endMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     const xidDaily = seriesMap.get("xid_age") ?? [];
     if (xidDaily.length > 0 && xidDaily.length < 8) {
-      fastSpecs.push({ id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+      fastSpecs.push({ id: "xid_age", metric: "pgwatch_pg_database_wraparound_age_datfrozenxid", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     const mxDaily = seriesMap.get("mx_members") ?? [];
     if (mxDaily.length > 0 && mxDaily.length < 8) {
-      fastSpecs.push({ id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs: nowMs, stepMs: MS_1H, windowMs: MS_1H });
+      fastSpecs.push({ id: "mx_members", metric: "pgwatch_multixact_size_members_bytes", fn: "last_over_time", agg: "max", startMs: fastStartMs, endMs, stepMs: MS_1H, windowMs: MS_1H });
     }
     if (fastSpecs.length > 0) {
       await runChunked(fastSpecs, true, 4);
@@ -570,6 +685,10 @@ export async function collectMonitoringCliffsReport(
     // -------------------------------------------------------------------------
     // Legacy Monitoring v3 (VictoriaMetrics PromQL)
     // -------------------------------------------------------------------------
+    const startMs = endMs - historyDays * MS_PER_DAY;
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(endMs).toISOString();
+
     const fetchPromRange = async (id: string, promql: string, agg: "max" | "sum" = "max") => {
       try {
         const res = await runMonitoringQuery(
@@ -577,8 +696,15 @@ export async function collectMonitoringCliffsReport(
           { instanceId, kind: "promql_range", query: promql, start: startIso, end: endIso, stepS: 86_400 },
           queryOpts,
         );
+        if (res.status !== "done" || res.error) {
+          recordFailure(res.error ?? `Query failed (${res.status})`);
+          seriesMap.set(id, []);
+          return;
+        }
+        recordSuccess();
         seriesMap.set(id, extractPromSeries(res.result as PromQLPayload | null, agg));
-      } catch {
+      } catch (err) {
+        recordFailure(err);
         seriesMap.set(id, []);
       }
     };
@@ -586,11 +712,23 @@ export async function collectMonitoringCliffsReport(
       try {
         const res = await runMonitoringQuery(
           opts.apiKey,
-          { instanceId, kind: "promql_instant", query: promql },
+          {
+            instanceId,
+            kind: "promql_instant",
+            query: promql,
+            ...(explicitAsOfMs !== null ? { at: endIso } : {}),
+          },
           queryOpts,
         );
+        if (res.status !== "done" || res.error) {
+          recordFailure(res.error ?? `Query failed (${res.status})`);
+          scalarMap.set(id, null);
+          return;
+        }
+        recordSuccess();
         scalarMap.set(id, extractPromScalar(res.result as PromQLPayload | null, agg));
-      } catch {
+      } catch (err) {
+        recordFailure(err);
         scalarMap.set(id, null);
       }
     };
@@ -629,12 +767,26 @@ export async function collectMonitoringCliffsReport(
     await fetchPromScalar("ckpt_timed_inc", "sum(increase(pgwatch_checkpointer_num_timed[3h]))", "sum");
     await fetchPromScalar("ckpt_req_inc", "sum(increase(pgwatch_checkpointer_num_requested[3h]))", "sum");
     if (
+      succeededQueries > 0 &&
       (scalarMap.get("ckpt_timed_inc") ?? null) === null &&
       (scalarMap.get("ckpt_req_inc") ?? null) === null
     ) {
       await fetchPromScalar("bgwriter_ckpt_timed_inc", "sum(increase(pgwatch_bgwriter_checkpoints_timed[3h]))", "sum");
       await fetchPromScalar("bgwriter_ckpt_req_inc", "sum(increase(pgwatch_bgwriter_checkpoints_req[3h]))", "sum");
     }
+  }
+
+  if (succeededQueries === 0 && failedQueries > 0) {
+    throw new Error(
+      `Failed to query monitoring box (${failedQueries} queries failed; last error: ${lastQueryError ?? "unknown error"})`,
+    );
+  }
+
+  const warnings: string[] = [];
+  if (failedQueries > 0) {
+    warnings.push(
+      `Partial monitoring query failure: ${failedQueries} of ${succeededQueries + failedQueries} queries failed (last error: ${lastQueryError ?? "unknown error"}). Some items may show UNKNOWN.`,
+    );
   }
 
   const g = (id: string): number | null => scalarMap.get(id) ?? null;
@@ -664,8 +816,19 @@ export async function collectMonitoringCliffsReport(
     return h + r > 0 ? (100 * h) / (h + r) : 100;
   };
 
-  // Approximate AAS from 15m wait_events increase (15s scrape interval -> 60 scrapes per 15m)
-  const waitAas = (inc: number | null): number | null => (inc !== null ? inc / 60 : null);
+  // The 3h wait-event query returned samples: it succeeded and pgwatch scraped this node (v4 only).
+  const hasRecentWaitSamples = [...seriesMap.keys()].some((k) => k.startsWith(`waits${LABEL_SEP}`));
+  // Peak 15m wait-event AAS in the last 3h; 0 when the 3h samples have no such waits;
+  // the latest daily peak within 2d when scraping paused.
+  const waitAas = (peak: number | null, fallbackSeries?: TimeSeriesPoint[]): number | null => {
+    if (peak !== null) return peak;
+    if (hasRecentWaitSamples) return 0;
+    if (fallbackSeries && fallbackSeries.length > 0) {
+      const latest = fallbackSeries[fallbackSeries.length - 1];
+      if (endMs - latest.ts <= 2 * MS_PER_DAY) return latest.value;
+    }
+    return null;
+  };
 
   const hasCheckpointer = g("ckpt_timed_inc") !== null || g("ckpt_req_inc") !== null;
   const ckptTimed = hasCheckpointer ? g("ckpt_timed_inc") : g("bgwriter_ckpt_timed_inc");
@@ -763,11 +926,11 @@ export async function collectMonitoringCliffsReport(
       wait_oid_gen_aas: waitAas(g("w_oid_gen")),
       tables_gte_500gib: g("big_tables"),
 
-      wait_lockmanager_aas: waitAas(g("w_lockmanager")),
-      wait_subtrans_aas: waitAas(g("w_subtrans")),
-      wait_sinval_aas: waitAas(g("w_sinval")),
-      wait_multixact_slru_aas: waitAas(g("w_multixact")),
-      wait_wal_insert_aas: waitAas(g("w_wal_insert")),
+      wait_lockmanager_aas: waitAas(g("w_lockmanager"), s("wait_lm_peak")),
+      wait_subtrans_aas: waitAas(g("w_subtrans"), s("wait_subtrans_peak")),
+      wait_sinval_aas: waitAas(g("w_sinval"), s("wait_sinval_peak")),
+      wait_multixact_slru_aas: waitAas(g("w_multixact"), s("wait_mx_peak")),
+      wait_wal_insert_aas: waitAas(g("w_wal_insert"), s("wait_wal_peak")),
       wait_lock_relation_aas: waitAas(g("w_lock_rel")),
 
       subtrans_overflowed_backends: g("subx_overflow"),
@@ -806,5 +969,16 @@ export async function collectMonitoringCliffsReport(
     },
   };
 
-  return evaluateCliffsAndWalls(evalInput);
+  const report: MonitoringCliffsReport = evaluateCliffsAndWalls(evalInput);
+  report.data_as_of_ms = endMs;
+  if (isHistoricalSnapshot) {
+    report.is_historical_snapshot = true;
+    report.snapshot_note = autoAnchored
+      ? `Historical snapshot · last scrape ${formatUtcTimestamp(endMs)}`
+      : `Historical snapshot · as of ${formatUtcTimestamp(endMs)}`;
+  }
+  if (warnings.length > 0) {
+    report.warnings = warnings;
+  }
+  return report;
 }

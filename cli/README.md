@@ -679,7 +679,7 @@ npx pgai@latest cliffs inspect W1_total_storage --project prod-main --org acme
 npx pgai@latest cliffs simulate --upgrade-to 19 --project prod-main --org acme
 ```
 
-See the [Cliffs & Walls CLI guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md) and [docs](https://postgres.ai/docs/monitoring/cliffs-and-walls) for all flags (`--instance`, `--db`, `--days`, `--since`, `--platform`, `--all`, `--json`).
+See the [Cliffs & Walls CLI guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md) and [docs](https://postgres.ai/docs/monitoring/cliffs-and-walls) for all flags (`--instance`, `--db`, `--days`, `--since`, `--as-of`, `--platform`, `--all`, `--json`).
 
 ### MCP server (`mcp` group)
 

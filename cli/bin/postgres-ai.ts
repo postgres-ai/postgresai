@@ -72,11 +72,13 @@ import {
   evaluateCliffsAndWalls,
   getCliffsFixture,
   listCliffsFixtures,
+  parseAsOfTimestamp,
   renderCliffInspect,
   renderCliffsReport,
   renderUpgradeSimulation,
   simulateUpgrade,
   type CloudPlatform,
+  type MonitoringCliffsReport,
 } from "../lib/cliffs";
 import {
   fetchMonitoringDashboard,
@@ -5250,6 +5252,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
   .option("--list-fixtures", "list all built-in v4 monitoring fixture datasets")
   .option("--days <n>", "days of monitoring history to fetch for forecasting (default: 30)", "30")
   .option("--since <YYYY-MM-DD>", "pin forecast baseline date (ignore history before this date)")
+  .option("--as-of <time>", "anchor monitoring queries to a past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms (for historical snapshots)")
   .option("--platform <type>", "cloud platform ceiling (aws_rds|aws_aurora|gcp_cloudsql|supabase|azure_flex|self_hosted)")
   .option("--storage-limit-gib <n>", "override hard storage ceiling in GiB")
   .option("--all", "include SAFE and UNKNOWN items in table output")
@@ -5262,6 +5265,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
     listFixtures?: boolean;
     days?: string;
     since?: string;
+    asOf?: string;
     platform?: string;
     storageLimitGib?: string;
     all?: boolean;
@@ -5308,9 +5312,17 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
         process.exitCode = 1;
         return;
       }
+      const asOfMs = opts.asOf ? parseAsOfTimestamp(opts.asOf) : null;
+      if (opts.asOf && asOfMs === null) {
+        console.error(
+          `Invalid --as-of '${opts.asOf}'. Expected a past ISO-8601 time (e.g. 2026-12-09T20:16:00Z; no offset = UTC) or Unix epoch seconds/ms.`,
+        );
+        process.exitCode = 1;
+        return;
+      }
       const platform = opts.platform as CloudPlatform | undefined;
 
-      let report;
+      let report: MonitoringCliffsReport;
       if (opts.fixture) {
         const fx = getCliffsFixture(opts.fixture);
         if (!fx) {
@@ -5356,10 +5368,17 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: Number(opts.days ?? 30) || 30,
           sinceTs,
+          asOf: asOfMs,
           platform,
           storageLimitOverrideBytes,
           includeConePoints: Boolean(opts.json),
         });
+      }
+
+      if (report.warnings && report.warnings.length > 0) {
+        for (const w of report.warnings) {
+          console.error(`Warning: ${w}`);
+        }
       }
 
       if (opts.json) {
@@ -5381,6 +5400,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
   .option("--db <url>", "direct Postgres connection URL")
   .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset")
   .option("--days <n>", "days of monitoring history (default: 30)", "30")
+  .option("--as-of <time>", "anchor monitoring queries to a past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms (for historical snapshots)")
   .option("--platform <type>", "cloud platform ceiling")
   .option("--json", "output JSON")
   .action(async (id: string, opts: {
@@ -5389,6 +5409,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
     db?: string;
     fixture?: string;
     days?: string;
+    asOf?: string;
     platform?: string;
     json?: boolean;
   }) => {
@@ -5410,6 +5431,15 @@ withOrgOptions(cliffsCmd.command("inspect"))
         process.exitCode = 1;
         return;
       }
+      const rawAsOf = opts.asOf || parentOpts.asOf;
+      const asOfMs = rawAsOf ? parseAsOfTimestamp(rawAsOf) : null;
+      if (rawAsOf && asOfMs === null) {
+        console.error(
+          `Invalid --as-of '${rawAsOf}'. Expected a past ISO-8601 time (e.g. 2026-12-09T20:16:00Z; no offset = UTC) or Unix epoch seconds/ms.`,
+        );
+        process.exitCode = 1;
+        return;
+      }
       const platform = rawPlatform as CloudPlatform | undefined;
       const dbUrl = opts.db || parentOpts.db;
       const fixtureName = opts.fixture || parentOpts.fixture;
@@ -5417,7 +5447,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
       const explicitInstance = opts.instance || parentOpts.instance;
       const daysVal = Number(opts.days ?? parentOpts.days ?? 30) || 30;
       const jsonOut = Boolean(opts.json || parentOpts.json);
-      let report;
+      let report: MonitoringCliffsReport;
       if (fixtureName) {
         const fx = getCliffsFixture(fixtureName);
         if (!fx) {
@@ -5454,9 +5484,15 @@ withOrgOptions(cliffsCmd.command("inspect"))
           instanceId,
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: daysVal,
+          asOf: asOfMs,
           platform,
           includeConePoints: true,
         });
+      }
+      if (report.warnings && report.warnings.length > 0) {
+        for (const w of report.warnings) {
+          console.error(`Warning: ${w}`);
+        }
       }
       const needle = id.trim().toLowerCase();
       const exactMatch = report.items.find((i) => i.id.toLowerCase() === needle);
@@ -5479,8 +5515,15 @@ withOrgOptions(cliffsCmd.command("inspect"))
         return;
       }
       if (jsonOut) {
-        console.log(JSON.stringify(item, null, 2));
+        const snapshot =
+          report.is_historical_snapshot || report.warnings
+            ? { data_as_of_ms: report.data_as_of_ms, is_historical_snapshot: report.is_historical_snapshot, snapshot_note: report.snapshot_note, warnings: report.warnings }
+            : {};
+        console.log(JSON.stringify({ ...item, ...snapshot }, null, 2));
       } else {
+        if (report.is_historical_snapshot && report.snapshot_note) {
+          console.log(report.snapshot_note);
+        }
         console.log(renderCliffInspect(item));
       }
     } catch (err) {
@@ -5497,6 +5540,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
   .option("--db <url>", "direct Postgres connection URL")
   .option("--fixture <name>", "evaluate a built-in v4 monitoring fixture dataset")
   .option("--since <YYYY-MM-DD>", "ignore monitoring samples before this date (manual baseline override)")
+  .option("--as-of <time>", "anchor monitoring queries to a past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms (for historical snapshots)")
   .option("--json", "output JSON")
   .action(async (opts: {
     upgradeTo: string;
@@ -5505,6 +5549,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
     db?: string;
     fixture?: string;
     since?: string;
+    asOf?: string;
     json?: boolean;
   }) => {
     try {
@@ -5518,6 +5563,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
       const dbUrl = opts.db || parentOpts.db;
       const fixtureName = opts.fixture || parentOpts.fixture;
       const sinceRaw = opts.since || parentOpts.since;
+      const rawAsOf = opts.asOf || parentOpts.asOf;
       const project = opts.project || parentOpts.project;
       const explicitInstance = opts.instance || parentOpts.instance;
       const jsonOut = Boolean(opts.json || parentOpts.json);
@@ -5527,7 +5573,15 @@ withOrgOptions(cliffsCmd.command("simulate"))
         process.exitCode = 1;
         return;
       }
-      let report;
+      const asOfMs = rawAsOf ? parseAsOfTimestamp(rawAsOf) : null;
+      if (rawAsOf && asOfMs === null) {
+        console.error(
+          `Invalid --as-of '${rawAsOf}'. Expected a past ISO-8601 time (e.g. 2026-12-09T20:16:00Z; no offset = UTC) or Unix epoch seconds/ms.`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      let report: MonitoringCliffsReport;
       if (fixtureName) {
         const fx = getCliffsFixture(fixtureName);
         if (!fx) {
@@ -5562,12 +5616,25 @@ withOrgOptions(cliffsCmd.command("simulate"))
           orgId: configOrgIdForBody(apiKey, cfg.orgId),
           historyDays: 7,
           sinceTs,
+          asOf: asOfMs,
         });
+      }
+      if (report.warnings && report.warnings.length > 0) {
+        for (const w of report.warnings) {
+          console.error(`Warning: ${w}`);
+        }
       }
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
       if (jsonOut) {
-        console.log(JSON.stringify(sim, null, 2));
+        const snapshot =
+          report.is_historical_snapshot || report.warnings
+            ? { data_as_of_ms: report.data_as_of_ms, is_historical_snapshot: report.is_historical_snapshot, snapshot_note: report.snapshot_note, warnings: report.warnings }
+            : {};
+        console.log(JSON.stringify({ ...sim, ...snapshot }, null, 2));
       } else {
+        if (report.is_historical_snapshot && report.snapshot_note) {
+          console.log(report.snapshot_note);
+        }
         console.log(renderUpgradeSimulation(sim));
       }
     } catch (err) {

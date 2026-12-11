@@ -8,8 +8,10 @@ import {
   evaluateCliffsAndWalls,
   extractPromScalar,
   extractPromSeries,
+  formatUtcTimestamp,
   getCliffsFixture,
   listCliffsFixtures,
+  parseAsOfTimestamp,
   renderCliffInspect,
   renderCliffsReport,
   renderUpgradeSimulation,
@@ -24,7 +26,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-async function runCli(args: string[]) {
+async function runCli(args: string[], env: Record<string, string> = {}) {
   const cliPath = resolve(import.meta.dir, "..", "bin", "postgres-ai.ts");
   const bunBin = typeof process.execPath === "string" && process.execPath.length > 0 ? process.execPath : "bun";
   const cfgHome = mkdtempSync(resolve(tmpdir(), "cliffs-cli-test-"));
@@ -34,6 +36,7 @@ async function runCli(args: string[]) {
   }
   childEnv.HOME = cfgHome;
   childEnv.XDG_CONFIG_HOME = cfgHome;
+  Object.assign(childEnv, env);
 
   try {
     const proc = Bun.spawn([bunBin, cliPath, ...args], {
@@ -359,6 +362,567 @@ describe("monitoring collector PG14-16 bgwriter fallback for C13", () => {
   });
 });
 
+/**
+ * Fake monitoring box for the cliffs collector. `answer` gets each job's query text and body and
+ * returns the job result (SQL rows, or a PromQL payload when `v3`), or an error text for a failed job.
+ * `handle` serves both a mocked `fetch` and a real `Bun.serve` (for CLI runs in a child process).
+ */
+function fakeBox(answer: (q: string, job: Record<string, unknown>) => unknown, opts: { v3?: boolean } = {}) {
+  const jobs: Record<string, unknown>[] = [];
+  const handle = async (url: string, bodyText?: string): Promise<Response> => {
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+    if (url.includes("/rpc/instance_query_enqueue")) {
+      jobs.push(body);
+      return Response.json({ job_id: String(jobs.length), first_answer_estimate_s: 1 });
+    }
+    if (!url.includes("/rpc/instance_query_result")) return new Response("not found", { status: 404 });
+    const job = jobs[Number(body.p_job_id) - 1] ?? {};
+    const q = String(job.p_query ?? "");
+    const out = q === "SELECT 1 AS ok" ? (opts.v3 ? "no SQL on v3" : [[1]]) : answer(q, job);
+    const failed = typeof out === "string";
+    return Response.json({
+      status: failed ? "failed" : "done",
+      outcome: failed ? "error" : "ok",
+      result: failed ? null : Array.isArray(out) ? { columns: ["id", "t", "value"], rows: out, truncated: false } : out,
+      error: failed ? out : null,
+      failure_class: null,
+      started_at: null,
+      finished_at: null,
+    });
+  };
+  globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) =>
+    handle(String(url), init?.body ? String(init.body) : undefined),
+  ) as unknown as typeof fetch;
+  return { jobs, handle };
+}
+
+describe("monitoring collector wait-event AAS (v4)", () => {
+  const INSTANCE_ID = "00000000-0000-4000-8000-000000000017";
+  const BASE = "https://api.test.local";
+  const H = 3_600_000;
+  const D = 86_400_000;
+
+  // Current wait-event AAS of each cliff family, as the report shows it.
+  const waitEvidence = (report: { items: Array<{ id: string; evidence: Record<string, unknown> }> }) => {
+    const ev = (id: string, key: string) => report.items.find((i) => i.id === id)!.evidence[key];
+    return {
+      lm: ev("C1_lockmanager_fastpath", "wait_lockmanager_aas"),
+      subtrans: ev("C3_subtrans_slru", "wait_subtrans_aas"),
+      sinval: ev("C6_sinval_queue_wrap", "wait_sinval_aas"),
+      mx: ev("C7_multixact_slru", "wait_multixact_slru_aas"),
+      wal: ev("C13_wal_insert_checkpoint", "wait_wal_insert_aas"),
+      oid_gen: ev("W11_toast_oid_exhaustion", "wait_oid_gen_aas"),
+      lock_rel: ev("C11_lock_timeout_pileup", "wait_lock_relation_aas"),
+    };
+  };
+
+  test("AAS = summed sessions / up scrapes per instance and bucket; each event goes to its own cliff family", async () => {
+    const nowMs = Date.now();
+    const box = fakeBox((q) => {
+      const rows: unknown[][] = [];
+      if (q.includes("'waits_peak_by_ev||'")) {
+        // Daily peak of hourly AAS: WAL day -1 peaks at 0.2 + 0.3 (same hour), day 0 at 0.6.
+        rows.push(["waits_peak_by_ev||LWLock||WALInsert", nowMs - D - H, 0.2]);
+        rows.push(["waits_peak_by_ev||LWLock||WALWrite", nowMs - D - H, 0.3]);
+        rows.push(["waits_peak_by_ev||LWLock||WALInsert", nowMs - D - 3 * H, 0.4]);
+        rows.push(["waits_peak_by_ev||LWLock||WALBufMapping", nowMs - H, 0.6]);
+        rows.push(["waits_peak_by_ev||IO||WALWrite", nowMs - 2 * H, 9]);
+        rows.push(["waits_peak_by_ev||LWLock||LockManager", nowMs - D - H, 1.5]);
+        rows.push(["waits_peak_by_ev||LWLock||LockManager", nowMs - H, 2]);
+        rows.push(["waits_peak_by_ev||LWLock||SInvalRead", nowMs - H, 0.4]);
+        rows.push(["waits_peak_by_ev||LWLock||MultiXactOffsetSLRU", nowMs - H, 0.8]);
+      }
+      if (q.includes("'waits||'")) {
+        // Peak 15-minute AAS in the last 3 h: SubtransSLRU + SubtransBuffer in one bucket.
+        rows.push(["waits||LWLock||SubtransSLRU", nowMs, 0.4]);
+        rows.push(["waits||LWLock||SubtransBuffer", nowMs, 0.4]);
+        rows.push(["waits||LWLock||SubtransSLRU", nowMs - 15 * 60_000, 0.5]);
+        rows.push(["waits||LWLock||WALInsert", nowMs, 0.3]);
+        rows.push(["waits||IO||WALWrite", nowMs, 5]);
+        // LockManager peaks 2 h ago, not in the latest bucket.
+        rows.push(["waits||LWLock||LockManager", nowMs - 2 * H, 3]);
+        rows.push(["waits||LWLock||LockManager", nowMs, 0.2]);
+        rows.push(["waits||LWLock||OidGenLock", nowMs, 0.6]);
+        rows.push(["waits||LWLock||SInvalRead", nowMs, 0.7]);
+        rows.push(["waits||LWLock||MultiXactMemberSLRU", nowMs, 0.9]);
+        rows.push(["waits||IPC||MultixactCreation", nowMs, 1.2]);
+        rows.push(["waits||Lock||relation", nowMs, 2.5]);
+        rows.push(["waits||IO||relation", nowMs, 7]);
+      }
+      if (q.includes("'set_num||'")) rows.push(["set_num||server_version_num||pg16-node", nowMs, 160004]);
+      return rows;
+    });
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      includeConePoints: true,
+    });
+
+    // The box runs this SQL; the fake box ignores it, so check the parts that make AAS right.
+    const leaf = /prom_sum_over_time\('pgwatch_wait_events_total', (\[.*?\]\]), (\d+), (\d+), (\d+), (\d+)\)/;
+    const windows = { "'waits_peak_by_ev||'": [7 * D, H], "'waits||'": [3 * H - 15 * 60_000, 15 * 60_000] };
+    for (const [id, [span, step]] of Object.entries(windows)) {
+      const job = String(box.jobs.find((j) => String(j.p_query).includes(id))?.p_query);
+      const sql = job.split("\nUNION ALL\n").find((part) => part.includes(id))!;
+      expect(sql).toContain(" AS k, coalesce(labels['instance'], '') AS instance, t, sum(value) AS v\n");
+      expect(sql).toContain("SELECT coalesce(labels['instance'], '') AS instance, t, sum(value) AS n\n");
+      expect(sql).toContain("prom_sum_over_time('up', [['job', '=', 'pgwatch-prometheus']]");
+      expect(sql).toContain("HAVING sum(value) > 0\n) USING (instance, t)");
+      expect(sql).toContain("max(v / n)");
+      const [, matcher, start, end, stepMs, windowMs] = sql.match(leaf)!;
+      expect(Number(end)).toBeGreaterThanOrEqual(nowMs);
+      expect([Number(end) - Number(start), Number(stepMs), Number(windowMs)]).toEqual([span, step, step]);
+      // The 3 h leaf keeps every event, so an idle node still has a sample (the sampler's own CPU* row).
+      if (id === "'waits||'") expect(matcher).toBe("[['datname', '!=', 'server_process']]");
+    }
+
+    expect(waitEvidence(report)).toEqual({ lm: 3, subtrans: 0.8, sinval: 0.7, mx: 0.9, wal: 0.3, oid_gen: 0.6, lock_rel: 2.5 });
+    expect(report.items.find((i) => i.id === "C1_lockmanager_fastpath")!.status).toBe("firing");
+    const daily = (id: string) => report.items.find((i) => i.id === id)!.forecast?.observed_points?.map((p) => p.value);
+    expect(daily("C1_lockmanager_fastpath")).toEqual([1.5, 2]);
+    expect(daily("C6_sinval_queue_wrap")).toEqual([0.4]);
+    expect(daily("C7_multixact_slru")).toEqual([0.8]);
+    expect(daily("C13_wal_insert_checkpoint")).toEqual([0.5, 0.6]);
+    expect(report.items.find((i) => i.id === "C13_wal_insert_checkpoint")!.summary).toContain(
+      "LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=0.30",
+    );
+  });
+
+  test("AAS reads 0 only when the 3 h wait-event query returned samples; otherwise unknown", async () => {
+    const nowMs = Date.now();
+    const zero = { lm: 0, subtrans: 0, sinval: 0, mx: 0, wal: 0, oid_gen: 0, lock_rel: 0 };
+    const unknown = { lm: null, subtrans: null, sinval: null, mx: null, wal: null, oid_gen: null, lock_rel: null };
+    const telemetry = (q: string): unknown[][] =>
+      q.includes("'set_num||'") ? [["set_num||server_version_num||pg16-node", nowMs, 160004]]
+        : q.includes("'db_size'") ? [["db_size", nowMs, 1e9]]
+          : [];
+    const cases = [
+      // The 3 h query fails (it shares a job with the 30-day leaf): unknown, never SAFE.
+      { name: "wait job fails", answer: (q: string) => (q.includes("'waits||'") ? "query timeout" : telemetry(q)), expected: unknown },
+      // Other metrics are live, but no wait-event sample in 3 h.
+      { name: "no wait samples", answer: telemetry, expected: unknown },
+      // Only the sampler's idle CPU* row: the node is live and has none of these waits.
+      { name: "idle sampler row", answer: (q: string) => (q.includes("'waits||'") ? [["waits||CPU*||CPU*", nowMs, 0]] : []), expected: zero },
+    ];
+    for (const { name, answer, expected } of cases) {
+      fakeBox(answer);
+      const report = await collectMonitoringCliffsReport({ apiKey: "test-key", apiBaseUrl: BASE, instanceId: INSTANCE_ID, historyDays: 7 });
+      expect({ name, ...waitEvidence(report) }).toEqual({ name, ...expected });
+      if (expected === unknown) {
+        for (const id of ["C1_lockmanager_fastpath", "C3_subtrans_slru", "C6_sinval_queue_wrap", "C7_multixact_slru", "C13_wal_insert_checkpoint"]) {
+          expect({ name, id, status: report.items.find((i) => i.id === id)!.status }).toEqual({ name, id, status: "unknown" });
+        }
+      }
+    }
+  });
+
+  test("paused scraping: uses a daily peak from the last 2 days, ignores an older one", async () => {
+    const nowMs = Date.now();
+    fakeBox((q) =>
+      q.includes("'waits_peak_by_ev||'")
+        ? [
+            ["waits_peak_by_ev||LWLock||WALWrite", nowMs - 6 * H, 2.5],
+            ["waits_peak_by_ev||LWLock||LockManager", nowMs - 5 * D, 9],
+          ]
+        : [],
+    );
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+    });
+
+    const c13 = report.items.find((i) => i.id === "C13_wal_insert_checkpoint")!;
+    expect(c13.evidence.wait_wal_insert_aas).toBe(2.5);
+    expect(c13.status).toBe("firing");
+
+    const c1 = report.items.find((i) => i.id === "C1_lockmanager_fastpath")!;
+    expect(c1.evidence.wait_lockmanager_aas).toBeNull();
+  });
+});
+
+describe("monitoring collector frozen snapshot auto-anchor, --as-of, and query failure handling", () => {
+  const INSTANCE_ID = "00000000-0000-4000-8000-000000000018";
+  const BASE = "https://api.test.local";
+
+  test("parseAsOfTimestamp: ISO-8601 (no offset = UTC), epoch seconds or ms; rejects other text and future times", () => {
+    const expectedMs = Date.UTC(2026, 11, 9, 20, 16, 0);
+    const expectedSec = Math.floor(expectedMs / 1000);
+    const tz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      expect(parseAsOfTimestamp("2026-12-09T20:16:00Z")).toBe(expectedMs);
+      expect(parseAsOfTimestamp("2026-12-09 20:16Z")).toBe(expectedMs);
+      expect(parseAsOfTimestamp("2026-12-09 20:16")).toBe(expectedMs);
+      expect(parseAsOfTimestamp("2026-12-09T20:16:00")).toBe(expectedMs);
+      expect(parseAsOfTimestamp("2026-12-09 20:16+0530")).toBe(expectedMs - 5.5 * 3_600_000);
+      expect(parseAsOfTimestamp("2026-12-09")).toBe(Date.UTC(2026, 11, 9));
+    } finally {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
+    expect(parseAsOfTimestamp(String(expectedSec))).toBe(expectedMs);
+    expect(parseAsOfTimestamp(expectedSec)).toBe(expectedMs);
+    expect(parseAsOfTimestamp(String(expectedMs))).toBe(expectedMs);
+    expect(parseAsOfTimestamp(expectedMs)).toBe(expectedMs);
+
+    expect(parseAsOfTimestamp("12/9/2026")).toBeNull();
+    expect(parseAsOfTimestamp("Dec 9 2026")).toBeNull();
+    expect(parseAsOfTimestamp("2099-01-01")).toBeNull();
+    expect(parseAsOfTimestamp(Date.now() + 10 * 60_000)).toBeNull();
+    expect(parseAsOfTimestamp(Date.now() + 30_000)).not.toBeNull();
+    expect(parseAsOfTimestamp("not-a-time")).toBeNull();
+    expect(parseAsOfTimestamp("")).toBeNull();
+    expect(parseAsOfTimestamp("42")).toBeNull();
+    expect(parseAsOfTimestamp(-1)).toBeNull();
+    expect(parseAsOfTimestamp(0)).toBeNull();
+    expect(parseAsOfTimestamp(9e15)).toBeNull();
+  });
+
+  test("auto-anchors frozen v4 snapshots via prom_tlast_over_time when latest scrape is >15m old", async () => {
+    const frozenMs = Math.floor((Date.now() - 10 * 86_400_000) / 60_000) * 60_000;
+    const frozenSec = Math.floor(frozenMs / 1000);
+    const seenQueries: string[] = [];
+    const jobs = new Map<string, string>();
+    let seq = 0;
+
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.includes("/rpc/instance_query_enqueue")) {
+        const id = `j-${++seq}`;
+        const q = String(body.p_query ?? "");
+        jobs.set(id, q);
+        seenQueries.push(q);
+        return Response.json({ job_id: id, first_answer_estimate_s: 1 });
+      }
+      if (u.includes("/rpc/instance_query_result")) {
+        const q = jobs.get(String(body.p_job_id ?? "")) ?? "";
+        if (q === "SELECT 1 AS ok") {
+          return Response.json({
+            status: "done",
+            outcome: "ok",
+            result: { columns: ["ok"], rows: [[1]], truncated: false },
+            error: null,
+            failure_class: null,
+            started_at: null,
+            finished_at: null,
+          });
+        }
+        const rows: unknown[][] = [];
+        if (q.includes("prom_tlast_over_time('pgwatch_db_size_size_b'")) {
+          rows.push(["latest_scrape", 0, frozenSec]);
+        }
+        if (q.includes("'set_num||'")) {
+          rows.push(["set_num||server_version_num||frozen-node", frozenMs, 170006]);
+        }
+        if (q.includes("'db_size'")) {
+          rows.push(["db_size", frozenMs - 86_400_000, 100 * 1024 ** 3]);
+          rows.push(["db_size", frozenMs, 105 * 1024 ** 3]);
+        }
+        return Response.json({
+          status: "done",
+          outcome: "ok",
+          result: { columns: ["id", "t", "value"], rows, truncated: false },
+          error: null,
+          failure_class: null,
+          started_at: null,
+          finished_at: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 30,
+    });
+
+    expect(seenQueries.some((q) => q.includes("prom_tlast_over_time('pgwatch_db_size_size_b'"))).toBe(true);
+    const rangeQuery = seenQueries.find((q) => q.includes("'db_size'"));
+    const instantQuery = seenQueries.find((q) => q.includes("'set_num||'"));
+    expect(rangeQuery).toContain(`, ${frozenMs}, `);
+    expect(instantQuery).toContain(`${frozenMs}, ${frozenMs}, `);
+
+    const expectedNote = `Historical snapshot · last scrape ${formatUtcTimestamp(frozenMs)}`;
+    expect(report.data_as_of_ms).toBe(frozenMs);
+    expect(report.is_historical_snapshot).toBe(true);
+    expect(report.snapshot_note).toBe(expectedNote);
+    expect(renderCliffsReport(report)).toContain(expectedNote);
+  });
+
+  test("honors explicit asOf option without running prom_tlast_over_time probe", async () => {
+    const explicitMs = Math.floor((Date.now() - 5 * 86_400_000) / 60_000) * 60_000;
+    const seenQueries: string[] = [];
+    const jobs = new Map<string, string>();
+    let seq = 0;
+
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.includes("/rpc/instance_query_enqueue")) {
+        const id = `j-${++seq}`;
+        const q = String(body.p_query ?? "");
+        jobs.set(id, q);
+        seenQueries.push(q);
+        return Response.json({ job_id: id, first_answer_estimate_s: 1 });
+      }
+      if (u.includes("/rpc/instance_query_result")) {
+        const q = jobs.get(String(body.p_job_id ?? "")) ?? "";
+        if (q === "SELECT 1 AS ok") {
+          return Response.json({
+            status: "done",
+            outcome: "ok",
+            result: { columns: ["ok"], rows: [[1]], truncated: false },
+            error: null,
+            failure_class: null,
+            started_at: null,
+            finished_at: null,
+          });
+        }
+        return Response.json({
+          status: "done",
+          outcome: "ok",
+          result: { columns: ["id", "t", "value"], rows: [], truncated: false },
+          error: null,
+          failure_class: null,
+          started_at: null,
+          finished_at: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      asOf: explicitMs,
+    });
+
+    expect(seenQueries.some((q) => q.includes("prom_tlast_over_time"))).toBe(false);
+    expect(seenQueries.find((q) => q.includes("'db_size'"))).toContain(`, ${explicitMs}, `);
+    expect(seenQueries.find((q) => q.includes("'set_num||'"))).toContain(`${explicitMs}, ${explicitMs}, `);
+    expect(report.data_as_of_ms).toBe(explicitMs);
+    expect(report.is_historical_snapshot).toBe(true);
+    expect(report.snapshot_note).toBe(`Historical snapshot · as of ${formatUtcTimestamp(explicitMs)}`);
+
+    // An asOf 1 min ago is within the 15 min threshold: a live report, not a historical snapshot.
+    const recentMs = Date.now() - 60_000;
+    const recent = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      asOf: recentMs,
+    });
+    expect(recent.data_as_of_ms).toBe(recentMs);
+    expect(recent.is_historical_snapshot).toBeUndefined();
+    expect(recent.snapshot_note).toBeUndefined();
+  });
+
+  test("throws when all v4 SQL queries fail instead of returning silent 0d history", async () => {
+    const jobs = new Map<string, string>();
+    let seq = 0;
+
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.includes("/rpc/instance_query_enqueue")) {
+        const id = `j-${++seq}`;
+        jobs.set(id, String(body.p_query ?? ""));
+        return Response.json({ job_id: id, first_answer_estimate_s: 1 });
+      }
+      if (u.includes("/rpc/instance_query_result")) {
+        const q = jobs.get(String(body.p_job_id ?? "")) ?? "";
+        if (q === "SELECT 1 AS ok") {
+          return Response.json({
+            status: "done",
+            outcome: "ok",
+            result: { columns: ["ok"], rows: [[1]], truncated: false },
+            error: null,
+            failure_class: null,
+            started_at: null,
+            finished_at: null,
+          });
+        }
+        return Response.json({
+          status: "failed",
+          outcome: "error",
+          result: null,
+          error: "box restarting: duckdb unavailable",
+          failure_class: "execution_error",
+          started_at: null,
+          finished_at: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      collectMonitoringCliffsReport({
+        apiKey: "test-key",
+        apiBaseUrl: BASE,
+        instanceId: INSTANCE_ID,
+        historyDays: 7,
+      }),
+    ).rejects.toThrow(/Failed to query monitoring box \(\d+ queries failed; last error: box restarting: duckdb unavailable\)/);
+  });
+
+  test("throws when dialect probe and all fallback PromQL queries fail (HTTP 503)", async () => {
+    globalThis.fetch = mock(async () => new Response("Service Unavailable", { status: 503 })) as unknown as typeof fetch;
+
+    await expect(
+      collectMonitoringCliffsReport({
+        apiKey: "test-key",
+        apiBaseUrl: BASE,
+        instanceId: INSTANCE_ID,
+        historyDays: 7,
+      }),
+    ).rejects.toThrow(/Failed to query monitoring box \(\d+ queries failed; last error: Service Unavailable\)/);
+  });
+
+  test("attaches visible warnings on partial query failure while preserving succeeded metrics", async () => {
+    const nowMs = Date.now();
+    const jobs = new Map<string, string>();
+    let seq = 0;
+
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.includes("/rpc/instance_query_enqueue")) {
+        const id = `j-${++seq}`;
+        jobs.set(id, String(body.p_query ?? ""));
+        return Response.json({ job_id: id, first_answer_estimate_s: 1 });
+      }
+      if (u.includes("/rpc/instance_query_result")) {
+        const q = jobs.get(String(body.p_job_id ?? "")) ?? "";
+        if (q === "SELECT 1 AS ok") {
+          return Response.json({
+            status: "done",
+            outcome: "ok",
+            result: { columns: ["ok"], rows: [[1]], truncated: false },
+            error: null,
+            failure_class: null,
+            started_at: null,
+            finished_at: null,
+          });
+        }
+        if (q.includes("'db_size'")) {
+          return Response.json({
+            status: "failed",
+            outcome: "error",
+            result: null,
+            error: "timeout on chunk 1",
+            failure_class: "timeout",
+            started_at: null,
+            finished_at: null,
+          });
+        }
+        const rows: unknown[][] = [];
+        if (q.includes("'set_num||'")) {
+          rows.push(["set_num||server_version_num||pg17-node", nowMs, 170006]);
+        }
+        return Response.json({
+          status: "done",
+          outcome: "ok",
+          result: { columns: ["id", "t", "value"], rows, truncated: false },
+          error: null,
+          failure_class: null,
+          started_at: null,
+          finished_at: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+    });
+
+    expect(report.target.pg_major).toBe(17);
+    expect(report.warnings).toBeDefined();
+    expect(report.warnings!.length).toBe(1);
+    expect(report.warnings![0]).toContain("Partial monitoring query failure");
+    expect(report.warnings![0]).toContain("timeout on chunk 1");
+  });
+
+  test("auto-anchor: a probe 2 min old or in the future keeps now; a probe in ms anchors to that time", async () => {
+    const frozenMs = Math.floor((Date.now() - 10 * 86_400_000) / 60_000) * 60_000;
+    const cases = [
+      { probe: Math.floor((Date.now() - 2 * 60_000) / 1000), anchoredTo: null },
+      { probe: Math.floor((Date.now() + 10 * 60_000) / 1000), anchoredTo: null },
+      { probe: frozenMs, anchoredTo: frozenMs },
+    ];
+    for (const { probe, anchoredTo } of cases) {
+      fakeBox((q) => (q.includes("prom_tlast_over_time(") ? [["latest_scrape", 0, probe]] : []));
+      const startedMs = Date.now();
+      const report = await collectMonitoringCliffsReport({
+        apiKey: "test-key",
+        apiBaseUrl: BASE,
+        instanceId: INSTANCE_ID,
+        historyDays: 7,
+      });
+      if (anchoredTo === null) {
+        expect(report.data_as_of_ms!).toBeGreaterThanOrEqual(startedMs);
+        expect(report.is_historical_snapshot).toBeUndefined();
+        expect(report.snapshot_note).toBeUndefined();
+      } else {
+        expect(report.data_as_of_ms).toBe(anchoredTo);
+        expect(report.is_historical_snapshot).toBe(true);
+      }
+    }
+  });
+
+  test("v3: asOf anchors PromQL instant `at` and range end; failed jobs give a warning, or an error when all fail", async () => {
+    const asOfMs = Date.UTC(2026, 0, 2, 3, 4);
+    const asOfIso = new Date(asOfMs).toISOString();
+    const vector = { resultType: "vector", result: [{ metric: {}, value: [asOfMs / 1000, "42"] }] };
+    const matrix = { resultType: "matrix", result: [{ metric: {}, values: [[asOfMs / 1000, "42"]] }] };
+    const box = fakeBox(
+      (q, job) =>
+        q.includes("pgwatch_db_size_size_b") || q.includes("host_disk_size_bytes")
+          ? "vmselect timeout"
+          : job.p_kind === "promql_range"
+            ? matrix
+            : vector,
+      { v3: true },
+    );
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      asOf: asOfMs,
+    });
+    const instant = box.jobs.filter((j) => j.p_kind === "promql_instant");
+    const range = box.jobs.filter((j) => j.p_kind === "promql_range");
+    expect(instant.length).toBeGreaterThan(0);
+    expect(range.length).toBeGreaterThan(0);
+    expect(instant.every((j) => j.p_at === asOfIso)).toBe(true);
+    expect(range.every((j) => j.p_end === asOfIso)).toBe(true);
+    expect(report.data_as_of_ms).toBe(asOfMs);
+    expect(report.warnings).toHaveLength(1);
+    expect(report.warnings![0]).toMatch(/: 2 of \d+ queries failed \(last error: vmselect timeout\)/);
+
+    fakeBox(() => "vmselect down", { v3: true });
+    await expect(
+      collectMonitoringCliffsReport({ apiKey: "test-key", apiBaseUrl: BASE, instanceId: INSTANCE_ID, historyDays: 7 }),
+    ).rejects.toThrow(/Failed to query monitoring box \(\d+ queries failed; last error: vmselect down\)/);
+  });
+});
+
 describe("cliffs renderers terminology & crossing labels", () => {
   test("renderCliffInspect uses Mitigation:, sentence case, Postgres, and Hard wall vs Cliff threshold crossing", () => {
     const fx = getCliffsFixture("rds-pg17-pressure")!;
@@ -450,6 +1014,14 @@ describe("pgai cliffs CLI --list-fixtures, --fixture, and flag validation", () =
     expect(badSince.status).toBe(1);
     expect(badSince.stderr).toContain("Invalid --since date 'not-a-date'");
 
+    for (const cmd of [["cliffs"], ["cliffs", "inspect", "W1_total_storage"], ["cliffs", "simulate", "--upgrade-to", "19"]]) {
+      for (const bad of ["not-a-time", "2099-01-01"]) {
+        const badAsOf = await runCli([...cmd, "--fixture", "rds-pg17-pressure", "--as-of", bad]);
+        expect(badAsOf.status).toBe(1);
+        expect(badAsOf.stderr).toContain(`Invalid --as-of '${bad}'`);
+      }
+    }
+
     const badInspect = await runCli(["cliffs", "inspect", "W99_missing", "--fixture", "rds-pg17-pressure"]);
     expect(badInspect.status).toBe(1);
     expect(badInspect.stderr).toContain("Unknown wall/cliff 'W99_missing'");
@@ -457,5 +1029,52 @@ describe("pgai cliffs CLI --list-fixtures, --fixture, and flag validation", () =
     const badUpgrade = await runCli(["cliffs", "simulate", "--upgrade-to", "12", "--fixture", "rds-pg17-pressure"]);
     expect(badUpgrade.status).toBe(1);
     expect(badUpgrade.stderr).toContain("Invalid --upgrade-to '12'");
+  });
+
+  test("--as-of on a monitoring box: reaches the SQL, prints the snapshot note and stderr warnings, adds the fields to --json", async () => {
+    const asOfMs = Date.UTC(2026, 0, 2, 3, 4);
+    const note = "Historical snapshot · as of 2026-01-02 03:04 UTC";
+    const box = fakeBox((q) =>
+      q.includes("'db_size'")
+        ? "chunk timeout"
+        : q.includes("'set_num||'")
+          ? [["set_num||server_version_num||node-1", asOfMs, 170006]]
+          : [],
+    );
+    globalThis.fetch = originalFetch;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => box.handle(req.url, await req.text()),
+    });
+    const env = { PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: `http://127.0.0.1:${server.port}` };
+    const at = ["--instance", "00000000-0000-4000-8000-000000000019", "--as-of", "2026-01-02T03:04:00Z"];
+    try {
+      const runs = {
+        report: ["cliffs", ...at, "--json"],
+        inspect: ["cliffs", "inspect", "W1_total_storage", ...at],
+        inspectJson: ["cliffs", "inspect", "W1_total_storage", ...at, "--json"],
+        simulate: ["cliffs", "simulate", "--upgrade-to", "19", ...at],
+        simulateJson: ["cliffs", "simulate", "--upgrade-to", "19", ...at, "--json"],
+      };
+      for (const [name, args] of Object.entries(runs)) {
+        box.jobs.length = 0;
+        const r = await runCli(args, env);
+        expect(r.status).toBe(0);
+        expect(r.stderr).toContain("Warning: Partial monitoring query failure");
+        expect(box.jobs.some((j) => String(j.p_query).includes(`, ${asOfMs}, `))).toBe(true);
+        if (name === "inspect" || name === "simulate") {
+          expect(r.stdout.startsWith(note)).toBe(true);
+        } else {
+          const out = JSON.parse(r.stdout);
+          expect(out.data_as_of_ms).toBe(asOfMs);
+          expect(out.is_historical_snapshot).toBe(true);
+          expect(out.snapshot_note).toBe(note);
+          expect(out.warnings).toHaveLength(1);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
   });
 });
