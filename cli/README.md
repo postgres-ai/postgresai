@@ -703,23 +703,41 @@ Cursor configuration example (Settings → MCP):
 
 Every org-scoped tool takes an `org_id` argument. Under a per-organization
 token it is optional (the token supplies the org); under a **global token it is
-required** — the server will not assume an organization. Call `orgs_list` (or
-run `npx pgai orgs`) to discover the available ids.
+required** — the server will not assume an organization. Call `orgs_list` to
+discover the available ids. Errors of the monitoring tools (`deploy_monitoring`,
+the `*_monitoring_instance*` tools, `list_projects`, `billing_status`) come back
+as the same JSON as their results: `{ status: "failed", next }`.
 
-Tools exposed:
-- `orgs_list`: list accessible organizations (args: `{ debug? }`; no `org_id`). Returns `{ org_id, alias, name, is_active }[]`, or `[]` if none. Use first with a global token.
-- `mon_sql`: query the Monitoring v4 telemetry store with one read-only DuckDB SQL statement (args: `{ query, project?, instance_id?, org_id?, limit?, timeout_seconds? }`). Pass exactly one `project` (ID, alias, or name) or `instance_id`; the MCP server does not infer a monitoring box from its working directory. Returns lossless JSON (`columns`, `rows`, `truncated`, and optional row count/timing). `limit` caps returned rows and sets `truncated`; use SQL `LIMIT` or aggregation to reduce remote work within the 1 MB result budget. The default wait matches `npx pgai mon sql` poll pacing, with an 11-minute fallback (explicit `timeout_seconds`: 1–1800); configure the MCP client's request timeout accordingly. A client timeout does not cancel an already queued query; retrying queues another read-only job. An `unknown_kind` error points to a v3 VictoriaMetrics box that needs upgrading to v4.
-- `mon_dashboard`: inspect a Monitoring v4 dashboard or panel by Console URL or flags (args: `{ url?, project?, instance_id?, org_id?, uid?, panel?, from?, to?, vars?, include_sql?, raw?, format?, timeout_seconds? }`). Returns a compact Markdown digest (or JSON with `format: "json"`) with p50, peak, server-filled DuckDB SQL for `mon_sql` follow-ups, plus a downsampled timeline and sibling panel IDs for single-panel views. Exception to the `org_id` rule above: when `url` is given without `org_id`, the organization alias is inferred from the URL; explicit `org_id` overrides it.
-- `list_walls_and_cliffs`, `inspect_wall_or_cliff`, `simulate_upgrade_cliffs`, `query_monitoring`: Cliffs & Walls assessment, single-item inspection, PG 18/19 upgrade simulation, and read-only monitoring queries (see [cliffs.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md)).
-- `list_issues`: returns the same JSON as `npx pgai issues list` (args: `{ org_id, status?, hidden_only?, limit?, offset?, debug? }`; 50 issues by default, at most 500), plus a second text block with the total and how to get the next page (`Showing 1–50 of 120 open issues. Use offset=50 for the next page, or limit=120 for all.`). Unlike the CLI, omitting `status` returns open and closed issues; pass `status: "open"` to match the CLI default.
-- `view_issue`: view a single issue with its comments (args: `{ issue_id, org_id, debug? }`).
-- `create_issue`: create a new issue (args: `{ title, description?, org_id, project_id?, labels?, attachments?, is_hidden?, debug? }`).
-- `update_issue`: update title/description/status/labels/is_hidden (args: `{ issue_id, org_id, title?, description?, status?, labels?, attachments?, is_hidden?, notify?, debug? }`). `notify: true` with `is_hidden: false` asks for the new-issue email and Slack post (see `--notify` below); a second text item says whether they were requested.
-- `post_issue_comment`: post a comment (args: `{ issue_id, org_id, content?, parent_comment_id?, attachments?, debug? }`).
-- `update_issue_comment`: update an existing comment (args: `{ comment_id, org_id, content?, attachments?, debug? }`).
-- `upload_file`: upload a local file and return the storage URL plus a ready-to-paste markdown link (args: `{ path, org_id, debug? }`).
-- `download_file`: download a file from storage (args: `{ url, org_id, output_path?, debug? }`).
-- `deploy_monitoring`: `npx pgai mon deploy` as a tool (args: `{ database_url, org_id, provider?, clickhouse_key?, yes?, coupon?, monitoring_user?, debug? }`). Returns the same JSON (`status`: `ready`, `in_progress`, `deleting`, `deleted`, `inactive`, `action_required` or `failed`; `health_url`; `dashboard_url`; `next`). For a billed box, the tool first returns the price with `action_required`; an explicit call with `yes: true` accepts it. `coupon` supplies a promotion code. It does not wait for the monitoring box: call it again to see the status. Supabase needs no password (PostgresAI prepares the database through the Supabase Management API): the first time, the result is `action_required` with a consent link in `next`; the user opens and approves it, then the tool is called again. Elsewhere `database_url` must carry its password, and only the query parameters `sslmode`, `channel_binding`, `application_name` (and `password`); `PGAI_MON_PASSWORD`, `PGPASSWORD` and `CLICKHOUSE_KEY_ID` + `CLICKHOUSE_KEY_SECRET` of the server process are not used, a TLS failure is not retried in plaintext, and `--self-hosted` is CLI-only. For another database on a server PostgresAI already monitors for the organization, an admin `database_url` with `sslmode=require` (or `verify-*`) is enough: PostgresAI fills in the password of `postgres_ai_mon` it keeps.
+Tools exposed (29; arguments and results: [docs/mcp-tools.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/mcp-tools.md); `test/mcp-cli-parity.test.ts` keeps this list equal to `tools/list`):
+- `orgs_list`: organizations the token can reach (no `org_id`); call first with a global token
+- `mon_sql`: one read-only DuckDB query against a Monitoring v4 box
+- `mon_dashboard`: a Monitoring v4 dashboard or panel, digested
+- `deploy_monitoring`: `pgai mon deploy`: put a database under monitoring (Supabase: by project, no URL)
+- `list_monitoring_instances`: `pgai mon instances list`
+- `monitoring_instance_status`: `pgai mon instances watch` (`wait_seconds` up to 50), no database credentials
+- `delete_monitoring_instance`: `pgai mon instances delete` (destructive; needs `yes: true`)
+- `set_monitoring_instance`: `pgai mon instances set --vcpus`
+- `list_projects`: `pgai projects`: the `project` values `mon_sql` / `mon_dashboard` take
+- `billing_status`: `pgai billing status`
+- `list_walls_and_cliffs`: `pgai cliffs` ([cliffs.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md))
+- `inspect_wall_or_cliff`: `pgai cliffs inspect`
+- `simulate_upgrade_cliffs`: `pgai cliffs simulate`
+- `query_monitoring`: one read-only monitoring query, SQL or PromQL
+- `list_issues`: `pgai issues list` (all statuses unless `status` is given)
+- `view_issue`: `pgai issues view`
+- `create_issue`: `pgai issues create`
+- `update_issue`: `pgai issues update`
+- `post_issue_comment`: `pgai issues post-comment`
+- `update_issue_comment`: `pgai issues update-comment`
+- `upload_file`: `pgai issues files upload`
+- `download_file`: `pgai issues files download`
+- `list_action_items`: `pgai issues action-items`
+- `view_action_item`: `pgai issues view-action-item`
+- `create_action_item`: `pgai issues create-action-item` (proposed SQL / configs, never executed)
+- `update_action_item`: `pgai issues update-action-item`
+- `list_reports`: `pgai reports list` (`kind`: checkup or health)
+- `list_report_files`: `pgai reports files`
+- `get_report_data`: `pgai reports data`
 
 #### `attachments` parameter (issue/comment tools)
 

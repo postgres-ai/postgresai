@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Client } from "pg";
 import { parse as parseConnString, parseIntoClientConfig } from "pg-connection-string";
+import { shellWord, words } from "./agent-words";
 import { findService } from "./clickhouse";
 import { getConfigDir } from "./config";
 import {
@@ -91,6 +92,8 @@ export interface ConnectResult {
   supabase_org?: string;
   /** --provider supabase without a URL: the projects to pick from (postgresai#438). */
   projects?: SupabaseProject[];
+  /** Supabase not connected yet: the consent page to open and approve (also in next; postgresai#597). */
+  auth_url?: string;
   /**
    * step allow_ip (platform-all#987): the box's IP is reserved and the box waits for the
    * database to allow it: ip (cidr) on host:port, held until reserved_until; last_error is
@@ -666,15 +669,12 @@ function storedPasswordNeeds(monitoringUrl: string): string | undefined {
   return needs.length ? needs.join(" and ") : undefined;
 }
 
-/** A word for the user's shell: quoted unless plain (a name made in the console is free text). */
-const shellWord = (s: string) => (/^[\w./:@%+=,-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
-
 /** What `pgai mon instances delete` takes for `d`: its name, or its id when another live box has that name. */
 const deleteRef = (d: Database, list: Database[]) =>
   (list.some((o) => o.id !== d.id && !disconnecting(o.status) && o.name === d.name) ? d.id : d.name);
 
-/** `pgai mon instances delete` for each database named. */
-const disconnectEach = (names: string[]) => names.map((n) => `pgai mon instances delete ${shellWord(n)} --yes`).join(" and ");
+/** `pgai mon instances delete` (or the agent's tool call) for each database named. */
+const disconnectEach = (names: string[], agent?: boolean) => names.map((n) => words(agent).remove(n)).join(" and ");
 
 /**
  * The monitoring role's login through `url`: a URL user `<session user>.<suffix>` (the
@@ -719,13 +719,16 @@ function chargeFailed(error: string, rerun: string, billingUrl?: string, couponF
 }
 
 /** A platform row as a result with its next action; `fresh` (provisioned just now) adds the first-checkup ETA. */
-export function connectStatus(row: Database, provider = row.provider as Provider, fresh = false): ConnectResult {
+export function connectStatus(row: Database, provider = row.provider as Provider, fresh = false, agent = false): ConnectResult {
+  const w = words(agent);
+  // A person gets the command; an agent the call, with how long to follow it.
+  const follow = (id: string) => (agent ? followInstance(id) : w.watch(id));
   const base = { provider, name: row.name, id: row.id, ...(row.health_url ? { health_url: row.health_url } : {}), dashboard_url: row.dashboard_url, host_metrics: row.host_metrics,
     ...(row.shared ? { shared: true, queued: false, ...(row.allowlist ? { allowlist: row.allowlist } : {}),
       ...(row.console_url ? { console_url: row.console_url } : {}) } : {}) };
   // platform-all#1378: waiting for a slot on the shared machine is progress, not a failure; it returns at once.
   if (row.shared && row.status === "queued") {
-    return { ...base, status: "in_progress", queued: true, next: `pgai mon instances watch ${row.id}` };
+    return { ...base, status: "in_progress", queued: true, next: follow(row.id) };
   }
   // Collecting fails (the database refuses the shared machine, a stale password): the user's to fix.
   if (row.shared && row.degraded && stateOf(row.status) === "ready") {
@@ -735,22 +738,25 @@ export function connectStatus(row: Database, provider = row.provider as Provider
   // Removed because its first charge failed: the user's to fix, whichever command reads it (deploy, watch, list).
   if (row.billing_error && (status === "deleting" || status === "deleted")) {
     return { ...base, status: "action_required",
-      next: `${chargeFailed(row.billing_error, "re-run pgai mon deploy")}.` };
+      next: `${chargeFailed(row.billing_error, w.rerun, undefined, w.flag("coupon"))}.` };
   }
   if (status === "ready") {
     return {
       ...base, status,
       ...(row.egress_ip ? { egress_ip: row.egress_ip } : {}),
       ...(fresh ? { first_checkup_eta: new Date(Date.now() + FIRST_CHECKUP_DELAY_MS).toISOString() } : {}),
-      next: row.health_url || row.dashboard_url ? `Open ${row.health_url || row.dashboard_url}` : `pgai mon instances watch ${row.id}`,
+      next: row.health_url || row.dashboard_url ? `Open ${row.health_url || row.dashboard_url}` : follow(row.id),
     };
   }
   if (status === "deleting" || status === "deleted" || status === "inactive") return { ...base, status, next: "none" };
-  if (status === "failed") return { ...base, status, next: `pgai mon instances delete ${row.id} --yes, then pgai mon deploy again` };
+  if (status === "failed") return { ...base, status, next: agent ? `Call ${w.remove(row.id)}, then call deploy_monitoring again` : `${w.remove(row.id)}, then pgai mon deploy again` };
   // platform-all#987: list and watch show a reservation as the step it waits on (exit 3), not as in progress.
-  if (row.status === "ip_reserved" && row.egress_ip) return { ...allowIpResult(row, provider, row.name, { waitMs: 0 }, ""), ...base, status: "action_required", step: "allow_ip" };
-  return { ...base, status, next: `pgai mon instances watch ${row.id}` };
+  if (row.status === "ip_reserved" && row.egress_ip) return { ...allowIpResult(row, provider, row.name, { waitMs: 0, agent }, ""), ...base, status: "action_required", step: "allow_ip" };
+  return { ...base, status, next: follow(row.id) };
 }
+
+/** An agent's next for an instance on its way: the status tool, followed until it is ready. */
+const followInstance = (id: string) => `Call ${words(true).watch(id)} and wait_seconds: 50 until it is ready`;
 
 /** What renders progress: JSON events, plain lines, or a step view at a terminal. */
 export interface StepViewLike {
@@ -1007,6 +1013,8 @@ function weakSslmode(url: string): string | undefined {
 
 export async function connect(url: string, opts: ConnectOptions, deps: ConnectDeps): Promise<ConnectResult> {
   const started = deps.now();
+  // A person gets pgai commands in next, an agent the MCP tool calls (postgresai#597).
+  const w = words(opts.agent);
   let step: ProgressEvent["event"] = "preparing";
   const progress = (event: ProgressEvent["event"], message: string, more: Partial<ProgressEvent> = {}) => {
     if (event !== "billing") step = event;
@@ -1022,10 +1030,10 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   // --supabase-project names a Supabase project: no URL is needed (postgresai#438).
   const project = opts.supabaseProject?.trim();
   const provider = (providerArg(opts.provider) ?? (!url ? (project ? "supabase" : "self-managed") : detectCloudProvider(url))) as Provider;
-  if (!PROVIDERS.includes(provider)) throw new Error(`--provider must be one of: generic, ${PROVIDERS.join(", ")}`);
+  if (!PROVIDERS.includes(provider)) throw new Error(`${w.flag("provider")} must be one of: generic, ${PROVIDERS.join(", ")}`);
   const plan = planArg(opts.plan, opts.agent);
   if (project !== undefined && provider !== "supabase") {
-    return { status: "action_required", provider, name: url ? databaseName(url) : "", next: "--supabase-project applies to Supabase only: leave it out, or use --provider supabase" };
+    return { status: "action_required", provider, name: url ? databaseName(url) : "", next: `${w.flag("supabase-project")} applies to Supabase only: leave it out, or use ${opts.agent ? 'provider: "supabase"' : "--provider supabase"}` };
   }
   // platform-all#987: before the Supabase branches, which would ignore the flags and create the box.
   if ((opts.ipFirst || opts.ipAllowed) && (opts.selfHosted || provider === "supabase")) {
@@ -1060,7 +1068,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
           : "Pass the database URL to reserve a dedicated monitoring box's IP: pgai mon deploy <database-url> --ip-first",
       };
     }
-    if (provider !== "supabase") return { status: "action_required", provider, name: "", next: "Pass the database URL: pgai mon deploy postgresql://user:password@host:5432/dbname (Supabase: --provider supabase)" };
+    if (provider !== "supabase") return { status: "action_required", provider, name: "", next: opts.agent
+      ? 'Pass database_url: postgresql://user:password@host:5432/dbname (Supabase: provider: "supabase", or supabase_project)'
+      : "Pass the database URL: pgai mon deploy postgresql://user:password@host:5432/dbname (Supabase: --provider supabase)" };
     if (opts.selfHosted) return { status: "action_required", provider, name: "", next: "--self-hosted needs the database URL: pass the project's connection string" };
     return deploySupabaseProject(undefined, opts, deps, progress);
   }
@@ -1084,6 +1094,11 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   }
   if (monitoringUser && Buffer.byteLength(monitoringUser) > 63) {
     return { status: "action_required", provider, name, next: `${opts.agent ? "monitoring_user" : "--monitoring-user"} must be at most 63 bytes (Postgres truncates longer role names)` };
+  }
+  // An agent can't reset a custom role (PostgresAI keeps no password for it, and the agent sets none): said before
+  // any step that would ask to delete other instances for it (REV !674 round 4). A person sets PGAI_MON_PASSWORD.
+  if (opts.agent && monitoringUser && opts.resetPassword) {
+    return { status: "action_required", provider, name, next: `reset_password does not apply to a custom monitoring_user: PostgresAI keeps no password for ${monitoringUser}; pass its URL (with its password) as database_url` };
   }
   const resolveCollector = async (): Promise<ConnectResult | undefined> => {
     try {
@@ -1183,7 +1198,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
     }
   };
   // A database already monitored keeps its name: --name names a new instance only.
-  if (row && opts.name && row.name !== opts.name) note = `; --name ignored: this database is already monitored as ${row.name}`;
+  if (row && opts.name && row.name !== opts.name) note = `; ${w.flag("name")} ignored: this database is already monitored as ${row.name}`;
   // Its vCPUs (#904): missing ones are set (--vcpus, or asked at a terminal); a set
   // value is never changed here. ClickHouse's come from ClickHouse Cloud.
   if (row && !disconnecting(row.status) && provider !== "clickhouse") {
@@ -1196,16 +1211,18 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         note += `; vCPUs set to ${want}: AAS (database load) is collected from now on`;
       } catch (err) {
         if (httpStatus(err) !== 403) throw err;
-        note += `; vCPUs not set: only an organization admin can (pgai mon instances set ${row.id} --vcpus ${want})`;
+        note += `; vCPUs not set: only an organization admin can (${w.setVcpus(row.id, want)})`;
       }
     } else if (want !== undefined && has && row.vcpus !== want) {
-      note += `; --vcpus ignored: ${row.name} already has ${row.vcpus} vCPUs (to change them: pgai mon instances set ${row.id} --vcpus ${want})`;
+      note += `; ${w.flag("vcpus")} ignored: ${row.name} already has ${row.vcpus} vCPUs (to change them: ${w.setVcpus(row.id, want)})`;
     } else if (!has) {
-      note += `; no vCPUs, so no AAS (database load) data for this database (add them: pgai mon instances set ${row.id} --vcpus <n>)`;
+      note += `; no vCPUs, so no AAS (database load) data for this database (add them: ${w.setVcpus(row.id, "<n>")})`;
     }
   }
   if (row && opts.resetPassword) {
-    return { status: "action_required", provider, name, id: row.id, next: `${row.name} is already monitored, and its monitoring uses the current password. Delete it, then run this deploy again with --reset-password: ${disconnectEach([deleteRef(row, rows)])}` };
+    return { status: "action_required", provider, name, id: row.id, next: opts.agent
+      ? `${row.name} is already monitored, and its monitoring uses the current password. To reset it anyway: call ${disconnectEach([deleteRef(row, rows)], true)}, then call deploy_monitoring again with reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)`
+      : `${row.name} is already monitored, and its monitoring uses the current password. Delete it, then run this deploy again with --reset-password: ${disconnectEach([deleteRef(row, rows)])}` };
   }
   if (row && key) {
     const found = await findOrg();
@@ -1214,7 +1231,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
   if (!row) {
     if (!/^[A-Za-z0-9._-]*$/.test(new URL(url).pathname.replace(/^\//, "")) && rows.some((d) =>
       !disconnecting(d.status) && d.cluster && serverOf(d.cluster) === cluster && d.database == null && /^Monitoring [0-9a-f]{6}$/.test(d.name))) {
-      return { status: "action_required", provider, name, next: "An earlier box on this server may already monitor this database (its name is not known): see pgai mon instances list, and delete that box first (pgai mon instances delete <id>) if it is this database" };
+      return { status: "action_required", provider, name, next: `An earlier box on this server may already monitor this database (its name is not known): see ${w.list}, and delete that box first (${opts.agent ? w.remove("<id>") : "pgai mon instances delete <id>"}) if it is this database` };
     }
     let ch: { orgId: string } | undefined;
     if (key) {
@@ -1248,9 +1265,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       const maybe = others.filter(unread).map(label).join(", ");
       const what = [on && `would cut off the monitoring of ${on} on this server`, maybe && `may cut off the monitoring of ${maybe} (the platform could not read its URL, so its server is not known)`].filter(Boolean).join(", and ");
       const instead = [
-        ...(storedPassword ? ["deploy without --reset-password (PostgresAI keeps its password for this server, and sends it only over TLS)"] : []),
-        "set PGAI_MON_PASSWORD to its password instead",
-        `${disconnectEach(others.map((d) => deleteRef(d, list)))} first`,
+        ...(storedPassword ? [`deploy without ${w.flag("reset-password")} (PostgresAI keeps its password for this server, and sends it only over TLS)`] : []),
+        opts.agent ? "pass the postgres_ai_mon URL (with its password) as database_url instead" : "set PGAI_MON_PASSWORD to its password instead",
+        `${opts.agent ? "call " : ""}${disconnectEach(others.map((d) => deleteRef(d, list)), opts.agent)} first`,
       ];
       return { status: "action_required", provider, name, next: `A new password for ${role} ${what}: ${instead.join(", or ")}` };
     };
@@ -1377,10 +1394,10 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         lock = await deps.resetLock(cluster);
       } catch (err) {
         if (err instanceof HttpStatusError && err.status === 409) {
-          return { status: "action_required", provider, name, ...billing, next: `Another pgai mon deploy --reset-password for ${cluster} is running: wait for it to finish, then re-run (a run that stopped frees the server 15 minutes after it started)` };
+          return { status: "action_required", provider, name, ...billing, next: `Another ${opts.agent ? "deploy_monitoring call with reset_password: true" : "pgai mon deploy --reset-password"} for ${cluster} is running: wait for it to finish, then ${opts.agent ? "call deploy_monitoring again" : "re-run"} (a run that stopped frees the server 15 minutes after it started)` };
         }
         if (err instanceof HttpStatusError && err.status === 404) {
-          return { status: "action_required", provider, name, ...billing, next: `This platform cannot lock the server for --reset-password yet: set PGAI_MON_PASSWORD to ${role}'s password instead` };
+          return { status: "action_required", provider, name, ...billing, next: `This platform cannot lock the server for ${w.flag("reset-password")} yet: ${opts.agent ? `pass the ${role} URL (with its password) as database_url` : `set PGAI_MON_PASSWORD to ${role}'s password`} instead` };
         }
         throw err;
       }
@@ -1398,7 +1415,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       if (lockId) {
         const now = await deps.list();
         const same = findDatabase(now.filter((d) => d.id !== ownId));
-        if (same) return { status: "action_required", provider, name, id: same.id, ...billing, next: `${same.name} is already monitored, and its monitoring uses the current password. Delete it, then run this deploy again with --reset-password: ${disconnectEach([deleteRef(same, now)])}` };
+        if (same) return { status: "action_required", provider, name, id: same.id, ...billing, next: opts.agent
+          ? `${same.name} is already monitored, and its monitoring uses the current password. To reset it anyway: call ${disconnectEach([deleteRef(same, now)], true)}, then call deploy_monitoring again with reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)`
+          : `${same.name} is already monitored, and its monitoring uses the current password. Delete it, then run this deploy again with --reset-password: ${disconnectEach([deleteRef(same, now)])}` };
         const others = othersOnServer(now);
         if (others.length) return { ...cutOff(others, now), ...billing };
       }
@@ -1472,7 +1491,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
         // The IP is reserved and the box waits for it to be allowed: shown, then continued at
         // the terminal, or the run stops there (the reservation stays).
         const reservation = await waitForIp(c.id, deps);
-        if (!reservation || !reservedStatus(reservation.status)) return { ...c, status: reservation?.status ?? "failed", error: reservation ? undefined : "The IP reservation did not report back in time; see pgai mon instances list." };
+        if (!reservation || !reservedStatus(reservation.status)) return { ...c, status: reservation?.status ?? "failed", error: reservation ? undefined : `The IP reservation did not report back in time; see ${w.list}.` };
         // Continuing (--ip-allowed, or Enter on a reservation still being reserved): once its IP is
         // known the box is asked for, as the user already said the database allows it. Only after
         // the first answer was "still reserving": a reserved answer to a Continue is its refusal.
@@ -1513,9 +1532,9 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
           // Nothing starts with this URL: the server lock can go (finally).
           unanswered = false;
           return { status: "failed", provider, name, id: made.id, next: disconnecting(made.status)
-            ? "PostgresAI could not launch the monitoring box. Re-run pgai mon deploy later."
+            ? `PostgresAI could not launch the monitoring box. ${opts.agent ? "Call deploy_monitoring again" : "Re-run pgai mon deploy"} later.`
             // A failed row stays in the list: the next deploy would follow it.
-            : `PostgresAI could not launch the monitoring box. Run pgai mon instances delete ${made.id} --yes, then pgai mon deploy again.` };
+            : `PostgresAI could not launch the monitoring box. ${opts.agent ? `Call ${w.remove(made.id)}, then call deploy_monitoring again` : `Run pgai mon instances delete ${made.id} --yes, then pgai mon deploy again`}.` };
         }
         // The box has its URL: the server lock can go (finally).
         unanswered = false;
@@ -1526,12 +1545,12 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       if (created === "declined") {
         return { status: "action_required", provider, name, ...billingPage!, next: billingPage!.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
       }
-      if (created === "price") return { status: "action_required", provider, name, ...billing, next: "The price changed since it was shown: re-run pgai mon deploy to see it" };
+      if (created === "price") return { status: "action_required", provider, name, ...billing, next: `The price changed since it was shown: ${words(opts.agent).rerun} to see it` };
       if (created === "stored") {
         // No box of this org on the server keeps it now; what else logs in as the role is not known here.
         const gone = `PostgresAI no longer keeps the password of ${DEFAULT_MONITORING_USER} for this server`;
         return { status: "action_required", provider, name, ...billing, next: opts.agent
-          ? `${gone}: pass its URL as database_url, or run pgai mon deploy <admin-url> --reset-password in a terminal`
+          ? `${gone}: pass its URL as database_url, or call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)`
           : `${gone}: re-run with --reset-password (anything else that logs in as ${DEFAULT_MONITORING_USER} then needs the new one), or set PGAI_MON_PASSWORD to its password` };
       }
       // platform-all#987: stopped at the reserved IP (not continued, or nobody to ask). No box got
@@ -1545,7 +1564,7 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
       // Before the lock goes: the next run may be creating the role this drops.
       if (created.status === "failed") {
         await undo(prepared);
-        return { status: "failed", provider, name, id: created.id, next: `${created.error} Re-run pgai mon deploy later.` };
+        return { status: "failed", provider, name, id: created.id, next: `${created.error} ${opts.agent ? "Call deploy_monitoring again" : "Re-run pgai mon deploy"} later.` };
       }
     } finally {
       // The box has its URL (or none was requested): the next run may go. A box
@@ -1557,12 +1576,12 @@ export async function connect(url: string, opts: ConnectOptions, deps: ConnectDe
     if (created.shared && created.queued) {
       return { status: "in_progress", provider, name, id: created.id, shared: true, queued: true, ...billing,
         ...(created.allowlist ? { allowlist: created.allowlist } : {}), ...(created.console_url ? { console_url: created.console_url } : {}),
-        next: `pgai mon instances watch ${created.id}` };
+        next: opts.agent ? followInstance(created.id) : w.watch(created.id) };
     }
     row = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: !!ch,
       ...(created.shared ? { shared: true, console_url: created.console_url ?? null, ...(created.allowlist ? { allowlist: created.allowlist } : {}) } : {}) };
     // Ctrl-C while the box was requested: it exists now, so the run detaches (it keeps going on PostgresAI).
-    if (deps.aborted?.()) return { ...connectStatus(row, provider, true), ...billing };
+    if (deps.aborted?.()) return { ...connectStatus(row, provider, true, opts.agent), ...billing };
     const made = prepared;
     undoRole = () => undo(made);
   }
@@ -1594,7 +1613,7 @@ async function waitForIp(id: string, deps: ConnectDeps): Promise<Database | unde
 
 /** The command that continues a reservation, with the URL's password masked. */
 const continueCommand = (opts: ConnectOptions, url: string) =>
-  opts.agent ? "call deploy_monitoring again with ip_allowed: true"
+  opts.agent ? (url ? "call deploy_monitoring again with ip_allowed: true" : "call deploy_monitoring with this database's database_url and ip_allowed: true")
   : `pgai mon deploy ${url ? quoteArg(maskConnectionString(url)) : "<database URL>"} --yes --ip-allowed`;
 
 const quoteArg = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
@@ -1631,7 +1650,9 @@ async function allowIpStep(row: Database, c: { provider: Provider; name: string;
   if (row.status === "ip_reserving") row = (await waitForIp(row.id, c.deps)) ?? row;
   if (!reservedStatus(row.status) || !row.egress_ip) {
     return { status: "action_required", provider: c.provider, name: c.name, id: row.id,
-      next: row.status === "ip_reserving" ? `The IP is still being reserved: re-run in a minute, or see pgai mon instances list` : `See pgai mon instances list (${row.status ?? "unknown"})` };
+      next: row.status === "ip_reserving"
+        ? `The IP is still being reserved: ${c.opts.agent ? "call deploy_monitoring again" : "re-run"} in a minute, or see ${words(c.opts.agent).list}`
+        : `See ${words(c.opts.agent).list} (${row.status ?? "unknown"})` };
   }
   const r = allowIpResult(row, c.provider, c.name, c.opts, c.url);
   c.progress("allow_ip", `Reserved IP for the monitoring box: ${r.ip}`, { ip: r.ip, cidr: r.cidr, host: r.host, port: r.port, reserved_until: r.reserved_until, id: row.id });
@@ -1670,10 +1691,10 @@ async function placeBox(deps: ConnectDeps, opts: ConnectOptions, where: { db_hos
       ...(plan ? { software_plan: plan } : {}) });
   } catch (err) {
     if (httpStatus(err) !== 404) throw err;
-    if (cloud) throw new Error(`This PostgresAI platform does not take ${flag("cloud")} yet: re-run without it. Nothing was created.`);
+    if (cloud) throw new Error(`This PostgresAI platform does not take ${flag("cloud")} yet: ${opts.agent ? "call deploy_monitoring again" : "re-run"} without it. Nothing was created.`);
     // A database URL still sends --location as server_location; a Supabase box would drop it.
     if (location && where.supabase_project_ids) {
-      throw new Error(`This PostgresAI platform does not take ${flag("location")} for Supabase yet: re-run without it. Nothing was created.`);
+      throw new Error(`This PostgresAI platform does not take ${flag("location")} for Supabase yet: ${opts.agent ? "call deploy_monitoring again" : "re-run"} without it. Nothing was created.`);
     }
     return undefined;
   }
@@ -1797,7 +1818,7 @@ const OAUTH_POLL_MS = 2_000;
 async function deploySupabase(url: string, opts: ConnectOptions, deps: ConnectDeps, progress: Progress): Promise<ConnectResult> {
   const provider = "supabase";
   const ref = extractProjectRefFromUrl(url);
-  if (!ref) return { status: "action_required", provider, name: databaseName(url), next: "Not a Supabase project URL: use the project's connection string (db.<project-ref>.supabase.co, or the pooler with user postgres.<project-ref>), or pass --provider supabase without a URL to pick the project" };
+  if (!ref) return { status: "action_required", provider, name: databaseName(url), next: `Not a Supabase project URL: use the project's connection string (db.<project-ref>.supabase.co, or the pooler with user postgres.<project-ref>), or pass ${opts.agent ? 'provider: "supabase" without database_url' : "--provider supabase without a URL"} to pick the project` };
   // One name for the direct and the pooler URL of a project.
   const db = decodeURIComponent(new URL(url).pathname.replace(/^\//, "")) || "postgres";
   const name = databaseName(supabaseProjectUrl(ref, db));
@@ -1810,7 +1831,7 @@ async function deploySupabase(url: string, opts: ConnectOptions, deps: ConnectDe
   if (opts.supabaseProject?.trim()) return deploySupabaseProject(ref, opts, deps, progress);
   const row = await boxOnProject(ref, deps);
   if (row) {
-    const note = opts.name && row.name !== opts.name ? `; --name ignored: this database is already monitored as ${row.name}` : "";
+    const note = opts.name && row.name !== opts.name ? `; ${words(opts.agent).flag("name")} ignored: this database is already monitored as ${row.name}` : "";
     return follow(row, { provider, name, fresh: false, billing: {}, note }, opts, deps, progress);
   }
   let started: Awaited<ReturnType<ConnectDeps["supabaseStart"]>>;
@@ -1848,7 +1869,7 @@ function supabaseProjectUrl(ref: string, db = "postgres"): string {
 
 /** Options that do not apply to a Supabase project, or undefined. */
 function supabaseOptionsRefused(opts: ConnectOptions): string | undefined {
-  if (opts.resetPassword) return "--reset-password does not apply to Supabase: PostgresAI creates postgres_ai_mon through the Supabase Management API";
+  if (opts.resetPassword) return `${words(opts.agent).flag("reset-password")} does not apply to Supabase: PostgresAI creates postgres_ai_mon through the Supabase Management API`;
   // The platform creates postgres_ai_mon there, and keeps its password: a custom role would not be used.
   if (opts.monitoringUser !== undefined && opts.monitoringUser.trim() !== DEFAULT_MONITORING_USER) {
     return `${opts.agent ? "monitoring_user" : "--monitoring-user"} does not apply to Supabase: PostgresAI creates ${DEFAULT_MONITORING_USER} through the Supabase Management API`;
@@ -1863,9 +1884,9 @@ function supabaseOptionsRefused(opts: ConnectOptions): string | undefined {
 async function supabaseConsent(started: { auth_url: string; session_id: string; expires_at?: string }, opts: ConnectOptions, deps: ConnectDeps,
   progress: Progress, stop: (next: string, more?: Partial<ConnectResult>) => ConnectResult): Promise<ConnectResult | undefined> {
   // The link goes to the browser opener and the terminal: Supabase's own https page only.
-  if (!isSupabaseUrl(started.auth_url)) return { ...stop(""), status: "failed", next: `The platform sent a Supabase consent link that is not ${SUPABASE_API_BASE}: not opened. Re-run pgai mon deploy later.` };
+  if (!isSupabaseUrl(started.auth_url)) return { ...stop(""), status: "failed", next: `The platform sent a Supabase consent link that is not ${SUPABASE_API_BASE}: not opened. ${opts.agent ? "Call deploy_monitoring again" : "Re-run pgai mon deploy"} later.` };
   const approve = `Open ${started.auth_url} in a browser and approve PostgresAI's access to Supabase`;
-  if (opts.agent || opts.waitMs <= 0) return stop(`${approve}, then ${opts.agent ? "call deploy_monitoring again" : "re-run"}`);
+  if (opts.agent || opts.waitMs <= 0) return stop(`${approve}, then ${opts.agent ? "call deploy_monitoring again" : "re-run"}`, { auth_url: started.auth_url });
   progress("preparing", `Connect Supabase to PostgresAI: approve access in the browser (open ${started.auth_url} if it did not open). Waiting...`, { auth_url: started.auth_url });
   deps.openUrl?.(started.auth_url);
   // A declined consent is never reported: the session stays pending until it expires.
@@ -1936,7 +1957,11 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
   const stop = (next: string, more: Partial<ConnectResult> = {}): ConnectResult => ({ status: "action_required", provider, name, ...more, next });
   const refused = supabaseOptionsRefused(opts);
   if (refused) return stop(refused);
-  const urlHint = "pass the project's URL instead (pgai mon deploy 'postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres')";
+  const w = words(opts.agent);
+  const urlHint = opts.agent
+    ? "pass the project's URL as database_url instead (postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres)"
+    : "pass the project's URL instead (pgai mon deploy 'postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres')";
+  const rerun = opts.agent ? "call deploy_monitoring again" : "re-run";
   if (!deps.supabaseProjects) return stop(`Picking a Supabase project needs a newer pgai: ${urlHint}`);
   const listed = async (fullAccess?: boolean): Promise<SupabaseProjects | ConnectResult> => {
     try {
@@ -1958,33 +1983,33 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
     list = await listed(opts.pgMonitor);
     if ("status" in list) return list;
     // Approved, yet not connected: the grant went missing between the two calls.
-    if (!list.connected) return stop("Supabase did not stay connected after the approval: re-run pgai mon deploy --provider supabase");
+    if (!list.connected) return stop(`Supabase did not stay connected after the approval: ${opts.agent ? 'call deploy_monitoring again with provider: "supabase"' : "re-run pgai mon deploy --provider supabase"}`);
   }
   const org = list.supabase_org_name;
   const projects = list.projects;
   const shown = { supabase_org: org, projects };
   // Supabase did not answer the sync: the stored list, which may be out of date.
-  if (!list.synced && !projects.length) return stop("Supabase did not answer the project list: re-run in a minute");
+  if (!list.synced && !projects.length) return stop(`Supabase did not answer the project list: ${rerun} in a minute`);
   const stale = list.synced ? "" : " (Supabase did not answer just now: the list may be out of date)";
   const inOrg = `organization "${org}"`;
-  const useFlag = "--supabase-project <name or project ID>";
-  if (!projects.length) return stop(`There are no projects in the Supabase ${inOrg}: create one there, then re-run`, shown);
+  const useFlag = opts.agent ? "supabase_project set to the name or project ID (ref) of one of the projects listed" : "--supabase-project <name or project ID>";
+  if (!projects.length) return stop(`There are no projects in the Supabase ${inOrg}: create one there, then ${rerun}`, shown);
   const wanted = opts.supabaseProject?.trim();
   let picked: SupabaseProject | undefined;
   if (wanted) {
     const m = matchSupabaseProject(projects, wanted);
-    if ("none" in m) return stop(`No Supabase project "${wanted}" in ${inOrg}: re-run with ${useFlag} of one of its projects`, shown);
-    if ("ambiguous" in m) return stop(`Several projects in ${inOrg} are called "${wanted}": re-run with the project ID instead`, { supabase_org: org, projects: m.ambiguous });
+    if ("none" in m) return stop(opts.agent ? `No Supabase project "${wanted}" in ${inOrg}: ${rerun} with ${useFlag}` : `No Supabase project "${wanted}" in ${inOrg}: re-run with ${useFlag} of one of its projects`, shown);
+    if ("ambiguous" in m) return stop(`Several projects in ${inOrg} are called "${wanted}": ${rerun} with the project ID instead`, { supabase_org: org, projects: m.ambiguous });
     picked = m.project;
   } else {
     // Nothing to pick: say why before any prompt.
     if (!projects.some((p) => p.selectable)) {
       return stop(projects.some((p) => p.monitored)
-        ? `Every active project in ${inOrg} is already monitored: see pgai mon instances list (a paused project can be monitored once it is resumed in Supabase)`
-        : `No active project in ${inOrg}: resume one in Supabase, then re-run`, shown);
+        ? `Every active project in ${inOrg} is already monitored: see ${w.list} (a paused project can be monitored once it is resumed in Supabase)`
+        : `No active project in ${inOrg}: resume one in Supabase, then ${rerun}`, shown);
     }
     const ask = !opts.agent && !opts.yes ? deps.chooseSupabaseProject : undefined;
-    if (!ask) return stop(`Choose the Supabase project to monitor, then re-run with ${useFlag}${stale}`, shown);
+    if (!ask) return stop(opts.agent ? `Ask the user which Supabase project to monitor, then ${rerun} with ${useFlag}${stale}` : `Choose the Supabase project to monitor, then re-run with ${useFlag}${stale}`, shown);
     const ref = await ask(projects, org);
     if (deps.aborted?.()) throw new CancelledError();
     if (!ref) return stop(`No project chosen: re-run and pick one, or pass ${useFlag}`, shown);
@@ -1993,24 +2018,24 @@ async function deploySupabaseProject(urlRef: string | undefined, opts: ConnectOp
   if (!picked) return stop(`No project chosen: re-run and pick one, or pass ${useFlag}`, shown);
   if (urlRef && picked.ref !== urlRef) {
     const urlProject = projects.find((p) => p.ref === urlRef);
-    return stop(`--supabase-project is ${picked.name}, but the database URL is for ${urlProject ? urlProject.name : `project ${urlRef}`}: pass only one of them`);
+    return stop(`${w.flag("supabase-project")} is ${picked.name}, but the database URL is for ${urlProject ? urlProject.name : `project ${urlRef}`}: pass only one of them`);
   }
   name = databaseName(supabaseProjectUrl(picked.ref));
   // Already monitored: that box, as on a re-run with the URL; no second box.
   if (picked.monitored) {
     const box = (await deps.list()).find((d) => d.id === picked!.monitored!.id);
     if (box && !disconnecting(box.status)) {
-      const note = opts.name && box.name !== opts.name ? `; --name ignored: this database is already monitored as ${box.name}` : "";
+      const note = opts.name && box.name !== opts.name ? `; ${words(opts.agent).flag("name")} ignored: this database is already monitored as ${box.name}` : "";
       return follow(box, { provider, name, fresh: false, billing: {}, note }, opts, deps, progress);
     }
-    return stop(`${picked.name} is already monitored${picked.monitored.name ? ` as ${picked.monitored.name}` : ""}: see pgai mon instances list`);
+    return stop(`${picked.name} is already monitored${picked.monitored.name ? ` as ${picked.monitored.name}` : ""}: see ${w.list}`);
   }
-  if (picked.reason === "paused") return stop(`${picked.name} is paused: resume it in Supabase, then re-run`);
-  if (!picked.selectable) return stop(`${picked.name} is not ready in Supabase (${supabaseStatusWords(picked.status)}): re-run when it is active`);
+  if (picked.reason === "paused") return stop(`${picked.name} is paused: resume it in Supabase, then ${rerun}`);
+  if (!picked.selectable) return stop(`${picked.name} is not ready in Supabase (${supabaseStatusWords(picked.status)}): ${rerun} when it is active`);
   // A box on the project's database that the platform does not link to the project: that one, not a second.
   const existing = await boxOnProject(picked.ref, deps);
   if (existing) {
-    const note = opts.name && existing.name !== opts.name ? `; --name ignored: this database is already monitored as ${existing.name}` : "";
+    const note = opts.name && existing.name !== opts.name ? `; ${words(opts.agent).flag("name")} ignored: this database is already monitored as ${existing.name}` : "";
     return follow(existing, { provider, name, fresh: false, billing: {}, note }, opts, deps, progress);
   }
   return supabaseBox(picked.ref, name, opts, deps, progress, stop, `${picked.name} (Supabase)`, justAuthorized);
@@ -2094,10 +2119,10 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
           const usedFlag = confirmSsl
             ? (opts.agent ? "confirm_ssl_enforcement" : "--confirm-ssl-enforcement")
             : (opts.agent ? "pg_monitor" : "--pg-monitor");
-          return { refused: `This PostgresAI platform does not support ${usedFlag} for Supabase yet: re-run without it. Nothing was created.` } as const;
+          return { refused: `This PostgresAI platform does not support ${usedFlag} for Supabase yet: ${opts.agent ? "call deploy_monitoring again" : "re-run"} without it. Nothing was created.` } as const;
         }
         if (plan) {
-          return { refused: `This PostgresAI platform does not take ${opts.agent ? "plan" : "--plan"} for Supabase yet: re-run without it. Nothing was created.` } as const;
+          return { refused: `This PostgresAI platform does not take ${opts.agent ? "plan" : "--plan"} for Supabase yet: ${opts.agent ? "call deploy_monitoring again" : "re-run"} without it. Nothing was created.` } as const;
         }
       }
       throw err;
@@ -2156,11 +2181,11 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
     if (typeof attempt === "object" && "refused" in attempt) return stop(attempt.refused);
     if (attempt === "payment") return { status: "action_required", provider, name, ...b.billingPage };
     if (attempt === "declined") return { status: "action_required", provider, name, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
-    if (attempt === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", b.billing);
+    if (attempt === "price") return stop(`The price changed since it was shown: ${words(opts.agent).rerun} to see it`, b.billing);
     created = attempt;
     break;
   }
-  if (created.status === "failed") return { status: "failed", provider, name, id: created.id, ...b.billing, next: `${created.error} Re-run pgai mon deploy later.` };
+  if (created.status === "failed") return { status: "failed", provider, name, id: created.id, ...b.billing, next: `${created.error} ${opts.agent ? "Call deploy_monitoring again" : "Re-run pgai mon deploy"} later.` };
   if (created.shared && created.queued) {
     return {
       status: "in_progress",
@@ -2174,7 +2199,7 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
       ...(created.console_url ? { console_url: created.console_url } : {}),
       ...(created.allowlist ? { allowlist: created.allowlist } : {}),
       ...b.billing,
-      next: `Queued for the shared monitoring machine: watch with pgai mon instances watch ${created.id}`,
+      next: opts.agent ? `Queued for the shared monitoring machine: ${followInstance(created.id)}` : `Queued for the shared monitoring machine: watch with ${words(false).watch(created.id)}`,
     };
   }
   const box: Database = {
@@ -2189,7 +2214,7 @@ async function supabaseBox(ref: string, name: string, opts: ConnectOptions, deps
     ...(created.allowlist ? { allowlist: created.allowlist } : {}),
   };
   // Ctrl-C while the box was requested: it exists now, so the run detaches (it keeps going on PostgresAI).
-  if (deps.aborted?.()) return { ...connectStatus(box, provider, true), ...(created.shared ? { shared: true } : {}), ...(created.queued ? { queued: true } : {}), ...b.billing };
+  if (deps.aborted?.()) return { ...connectStatus(box, provider, true, opts.agent), ...(created.shared ? { shared: true } : {}), ...(created.queued ? { queued: true } : {}), ...b.billing };
   const result = await follow(box, { provider, name, fresh: true, billing: b.billing, billingUrl: b.billingUrl, note: "", place }, opts, deps, progress);
   return {
     ...result,
@@ -2256,9 +2281,11 @@ async function rdsRoute(url: string, opts: ConnectOptions, deps: ConnectDeps, pr
     if (a === "y" || a === "yes") return { private: false };
     if (a !== "n" && a !== "no") return stop("Stopped: nothing was created");
   }
-  if (!ep) return stop(`${PL} needs the RDS instance endpoint (<instance>.<id>.<region>.rds.amazonaws.com) in the URL, not ${host}; or monitor from this network with --self-hosted`);
-  if (ep.partition !== "aws") return stop(`${ep.partition === "aws-cn" ? "AWS China" : "AWS GovCloud"} can't reach PostgresAI over ${PL} (it does not cross AWS partitions): monitor from this network with --self-hosted`);
-  if (ep.kind !== "instance" || read.inst?.engine?.startsWith("aurora")) return stop(`${ep.kind === "proxy" ? "An RDS Proxy endpoint" : "Aurora"} is not supported over ${PL} yet: monitor from this network with --self-hosted, or ask support@postgres.ai`);
+  // Self-hosted monitoring is set up at a terminal on that network: an agent says so (postgresai#597).
+  const selfHosted = opts.agent ? "the user can monitor it with self-hosted monitoring on a machine in that network (set up from the CLI there)" : "monitor from this network with --self-hosted";
+  if (!ep) return stop(`${PL} needs the RDS instance endpoint (<instance>.<id>.<region>.rds.amazonaws.com) in the URL, not ${host}; or ${selfHosted}`);
+  if (ep.partition !== "aws") return stop(`${ep.partition === "aws-cn" ? "AWS China" : "AWS GovCloud"} can't reach PostgresAI over ${PL} (it does not cross AWS partitions): ${selfHosted}`);
+  if (ep.kind !== "instance" || read.inst?.engine?.startsWith("aurora")) return stop(`${ep.kind === "proxy" ? "An RDS Proxy endpoint" : "Aurora"} is not supported over ${PL} yet: ${selfHosted}, or ask support@postgres.ai`);
   return { private: true, ep, ...read };
 }
 
@@ -2326,10 +2353,13 @@ export function verifiedWords(verified: string): string {
 export const privateLinkFailure = (s: RdsStatus | undefined): string | undefined => (s ? VERIFY_FAILED[s.verified_status] : undefined);
 
 /** After a PrivateLink box is deleted: the customer's stack, which only they can delete. */
-export function stackTeardown(s: RdsStatus, id: string): string {
+export function stackTeardown(s: RdsStatus, id: string, agent = false): string {
   const ep = rdsEndpoint(s.rds_endpoint);
-  const made = ep ? ` If deploy's link made it:\n  aws cloudformation delete-stack --stack-name ${stackNameFor(ep.id)} --region ${ep.region}` : "";
-  return `Once it is deleted (pgai mon instances watch ${id}), and if nothing else is to monitor this RDS (a new deploy for it reuses the stack), delete the PrivateLink stack in your AWS account whose VpceServiceName is ${s.vpce_service_name} (terraform destroy, if it was made with Terraform).${made}`;
+  // For an agent: the user's to decide and run (another database on that RDS may use the stack), never a command to run itself.
+  const made = !ep ? "" : agent
+    ? ` If deploy's link made it, the user deletes it in their AWS account (stack ${stackNameFor(ep.id)} in ${ep.region}).`
+    : ` If deploy's link made it:\n  aws cloudformation delete-stack --stack-name ${stackNameFor(ep.id)} --region ${ep.region}`;
+  return `Once it is deleted (${words(agent).watch(id)}), and if nothing else is to monitor this RDS (a new deploy for it reuses the stack), ${agent ? "ask the user to delete the PrivateLink stack in their" : "delete the PrivateLink stack in your"} AWS account whose VpceServiceName is ${s.vpce_service_name} (terraform destroy, if it was made with Terraform).${made}`;
 }
 
 /** A time as people read it in UTC ("2026-10-28 12:02:03 UTC"); AWS writes "2026-10-28T12:02:03.456000+00:00". */
@@ -2396,7 +2426,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
   }
   const already = (d: Database, how: string) => {
     const instead = d.database != null && decodeURIComponent(d.database) !== db ? `To monitor ${db} instead` : "To set it up from here instead";
-    return stop(`${ep.id} is already monitored ${how} (instance ${d.name}). Setting up another instance would change ${DEFAULT_MONITORING_USER}'s password, which that instance logs in with. ${instead}, delete that instance first (pgai mon instances delete ${deleteRef(d, rows)})`);
+    return stop(`${ep.id} is already monitored ${how} (instance ${d.name}). Setting up another instance would change ${DEFAULT_MONITORING_USER}'s password, which that instance logs in with. ${instead}, delete that instance first (${opts.agent ? words(true).remove(deleteRef(d, rows)) : `pgai mon instances delete ${deleteRef(d, rows)}`})`);
   };
   if (onServer.length) return already(onServer[0], onServer[0].privatelink || onServer[0].provider === "rds" ? `over ${PL}, database ${decodeURIComponent(onServer[0].database ?? "?")}` : "directly");
   // A console-made PrivateLink box names no server in a list before platform-all#1058: its route does.
@@ -2409,7 +2439,7 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
       throw err;
     })));
   } catch (err) {
-    return stop(`Could not check what already monitors ${ep.id} (${errorText(err)}): re-run pgai mon deploy. Nothing was changed`);
+    return stop(`Could not check what already monitors ${ep.id} (${errorText(err)}): ${words(opts.agent).rerun}. Nothing was changed`);
   }
   const viaConsole = candidates.find((_, i) => routes[i]?.rds_endpoint.toLowerCase().replace(/\.$/, "") === ep.host);
   if (viaConsole) return already(viaConsole, `over ${PL}, set up in the console`);
@@ -2482,19 +2512,20 @@ async function deployPrivateLink(url: string, route: Extract<RdsRoute, { private
   if (typeof created === "object" && "refused" in created) return stop(`${created.refused.replace(/\.?$/, ".")} No monitoring box was created.`, more);
   if (created === "payment") return { status: "action_required", provider, name, ...place, ...b.billingPage };
   if (created === "declined") return { status: "action_required", provider, name, ...place, ...b.billingPage, next: b.billingPage.next.replace("Add a payment method at ", "The payment method on file was declined: update it at ") };
-  if (created === "price") return stop("The price changed since it was shown: re-run pgai mon deploy to see it", more);
+  if (created === "price") return stop(`The price changed since it was shown: ${words(opts.agent).rerun} to see it`, more);
   let box: Database;
   if (created === "unanswered") {
     progress("provisioning", STILL_CREATING);
     const known = new Set(rows.map((d) => d.id));
     const made = await lookForBox((list) => list.find((d) => !known.has(d.id) && !!d.cluster && serverOf(d.cluster) === cluster), opts, deps, deps.now());
-    if (!made) return stop(deps.aborted?.() ? STOPPED_LOOKING : opts.agent ? NOT_CONFIRMED_AGENT : NOT_CONFIRMED, more);
+    // Over PrivateLink there is no reset_password: calling again (the saved env_file) is the way on.
+    if (!made) return stop(deps.aborted?.() ? STOPPED_LOOKING : opts.agent ? NOT_CONFIRMED_AGENT_PRIVATELINK : NOT_CONFIRMED, more);
     box = made;
   } else {
     box = { id: created.id, name: created.name, provider, status: created.status, dashboard_url: null, host_metrics: !!stack.roleArn };
   }
   await deps.clearPrepareState?.(prepareKey).catch(() => {});
-  if (deps.aborted?.()) return { ...connectStatus(box, provider, true), ...more };
+  if (deps.aborted?.()) return { ...connectStatus(box, provider, true, opts.agent), ...more };
   return overPrivateLink(await follow(box, { provider, name, fresh: true, billing: b.billing, billingUrl: b.billingUrl, note: "", place, verify }, opts, deps, progress));
 }
 
@@ -2660,8 +2691,9 @@ async function privateLinkStack(c: {
       const why = ((aws && await stackFailure(aws, failed.name, ep.region)) || failed.reason || failed.status).replace(/\s*\(RequestId: [^)]*\)/g, "");
       // A stack that never got made is deleted and made again; one whose update failed is repaired where it is.
       const fix = /^(CREATE_FAILED|ROLLBACK_|DELETE_FAILED)/.test(failed.status)
-        ? `delete the stack, then re-run pgai mon deploy:\n  aws cloudformation delete-stack --stack-name ${failed.name} --region ${ep.region}`
-        : "repair the stack in the CloudFormation console (Stack actions, Continue update rollback), then re-run pgai mon deploy";
+        ? (opts.agent ? `ask the user to delete stack ${failed.name} in ${ep.region} in their AWS account, then ${words(true).rerun}`
+          : `delete the stack, then ${words(opts.agent).rerun}:\n  aws cloudformation delete-stack --stack-name ${failed.name} --region ${ep.region}`)
+        : `repair the stack in the CloudFormation console (Stack actions, Continue update rollback), then ${words(opts.agent).rerun}`;
       return c.stop(`Stack ${failed.name} failed (${failed.status}): ${why}\nFix that, ${fix}`, { step: "privatelink_stack", stack_name: failed.name, region: ep.region });
     }
     const being = found.find((s) => stackState(s.status) === "in_progress");
@@ -2682,7 +2714,7 @@ async function privateLinkStack(c: {
         if (a === "o") deps.openUrl!(shown.cfn_url!);
       }
       if (deps.aborted?.()) throw new CancelledError();
-      if (deps.now() >= deadline) return c.stop(`No stack for ${ep.id} was ready within ${STACK_WAIT_MS / 60_000} minutes: re-run pgai mon deploy once it is. Nothing was created on PostgresAI yet.`, shown);
+      if (deps.now() >= deadline) return c.stop(`No stack for ${ep.id} was ready within ${STACK_WAIT_MS / 60_000} minutes: ${words(opts.agent).rerun} once it is. Nothing was created on PostgresAI yet.`, shown);
       progress("privatelink", making ?? `Waiting for you to create the stack from the link above (any name; deploy finds it by its RDS; up to ${STACK_WAIT_MS / 60_000} min)`, { stack_name: being?.name ?? stackNameFor(ep.id) });
       await deps.sleep(STACK_POLL_MS);
       continue;
@@ -2914,7 +2946,7 @@ async function privateLinkRole(url: string, prepareKey: string, db: string, opts
     ? `delete ${saved.envFile} and ${opts.agent ? "call deploy_monitoring again" : "re-run pgai mon deploy"} for a new SQL, and run only that one`
     : opts.monitoringPassword !== undefined
       ? `${opts.agent ? "call again without monitoring_password and nonce" : "re-run without PGAI_MON_PASSWORD and PGAI_MON_NONCE"} for a new SQL, and run only that one`
-      : "re-run pgai mon deploy";
+      : words(opts.agent).rerun;
   if (found === undefined) {
     return stop(saved
       ? `The SQL in ${saved.sqlFile} has not run in database ${db} (perhaps in another database): run it connected to database ${db}, then ${resumeWithFile(saved.envFile)}`
@@ -2962,7 +2994,8 @@ export const STILL_CREATING = "Still creating the monitoring box";
 export const NOT_CONFIRMED = "PostgresAI did not confirm the monitoring box within 5 minutes. Run pgai mon instances list: if this database is there, follow it with pgai mon instances watch <id>; if not, run pgai mon deploy again";
 export const STOPPED_LOOKING = `${STILL_IN_PROGRESS}: deploy stopped watching before PostgresAI confirmed the monitoring box; it may still appear. Run pgai mon instances list before running deploy again`;
 /** The MCP tool's: a second call finds the box (it is safe to call again). */
-const NOT_CONFIRMED_AGENT = "PostgresAI did not confirm the monitoring box yet. Call deploy_monitoring again in a minute: it continues with the box if PostgresAI created it. If pgai mon instances list still has no box for this database, ask the user to run pgai mon deploy with --reset-password in a terminal";
+const NOT_CONFIRMED_AGENT_PRIVATELINK = "PostgresAI did not confirm the monitoring instance yet. Call deploy_monitoring again in a minute: it continues with the instance if PostgresAI created it. If list_monitoring_instances still has no instance for this database after a few minutes, tell the user and ask PostgresAI support";
+const NOT_CONFIRMED_AGENT = "PostgresAI did not confirm the monitoring instance yet. Call deploy_monitoring again in a minute: it continues with the instance if PostgresAI created it. If list_monitoring_instances still has no instance for this database, call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)";
 /** How long deploy looks for that box: it appears once the platform's request commits. An agent's tool call waits less. */
 export const LOOKUP_MS = 5 * 60_000;
 const AGENT_RUN_MS = 50_000;
@@ -3031,7 +3064,7 @@ async function follow(row: Database, f: Followed, opts: ConnectOptions, deps: Co
       if (undoRole) await undoRole();
       return { ...allowIpResult(row, provider, name, opts, url(row)), ...billing };
     }
-    const result = connectStatus(row, provider, fresh);
+    const result = connectStatus(row, provider, fresh, opts.agent);
     // platform-all#1378: a queued shared database returns at once on a re-run too (REV !626)
     if (result.queued) return { ...result, ...billing, next: result.next + note };
     const state = boxState(row);
@@ -3043,9 +3076,11 @@ async function follow(row: Database, f: Followed, opts: ConnectOptions, deps: Co
     }
     shown = state;
     if (result.status !== "in_progress" || deps.now() >= deadline) {
-      const final = deps.links ? connectStatus(await deps.links(row), provider, fresh) : result;
+      const final = deps.links ? connectStatus(await deps.links(row), provider, fresh, opts.agent) : result;
       if (final.status === "ready" && provider === "clickhouse" && !row.host_metrics) {
-        final.next += "; for CPU, memory and disk, delete the instance (pgai mon instances delete) and deploy again with --clickhouse-key <key-id>:<key-secret>";
+        final.next += opts.agent
+          ? `; for CPU, memory and disk, ${words(true).remove(row.id)}, then call deploy_monitoring again with clickhouse_key <key-id>:<key-secret>`
+          : "; for CPU, memory and disk, delete the instance (pgai mon instances delete) and deploy again with --clickhouse-key <key-id>:<key-secret>";
       }
       const { next, ...rest } = final;
       const why = unverified && final.status !== "ready" ? `${unverified} ` : "";
@@ -3063,7 +3098,7 @@ async function follow(row: Database, f: Followed, opts: ConnectOptions, deps: Co
     // A box this run created that is gone (its role, if this run made one, is dropped).
     if (listed && !now && fresh) {
       if (undoRole) await undoRole();
-      return { status: "failed", provider, name, id: row.id, ...billing, next: "The monitoring box was removed before it became active: see pgai mon instances list, then re-run pgai mon deploy" };
+      return { status: "failed", provider, name, id: row.id, ...billing, next: `The monitoring box was removed before it became active: see ${words(opts.agent).list}, then ${words(opts.agent).rerun}` };
     }
     // The created row's shared-machine addresses are not in the list rows (platform-all#1378).
     row = now ? (row.allowlist && !now.allowlist ? { ...now, allowlist: row.allowlist } : now) : row;
@@ -3156,7 +3191,9 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
   };
   const { client, usedSsl, refusedTls } = await open(url).catch((err) => {
     // pg's words for "the server asked for a password and there is none".
-    if (/client password must be a string/.test(String(err?.message))) throw new Error("The URL has no password (and PGPASSWORD is not set): pgai mon deploy postgresql://user:password@host:5432/dbname");
+    if (/client password must be a string/.test(String(err?.message))) throw new Error(opts.agent
+      ? "database_url has no password: pass postgresql://user:password@host:5432/dbname (a Supabase project needs none: use its db.<project-ref>.supabase.co URL or supabase_project)"
+      : "The URL has no password (and PGPASSWORD is not set): pgai mon deploy postgresql://user:password@host:5432/dbname");
     throw err;
   });
   try {
@@ -3228,7 +3265,7 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
     // A server that does not check passwords for this client (trust) accepts a random one too.
     const acceptsAnyPassword = async () =>
       logsIn(loginUrlFor(url, user, me.db, (await resolveMonitoringPassword({ monitoringUser: role })).password)).catch(() => false);
-    const unchecked = (what: string) => `this server accepts any password from this host, so ${what} was not checked; if no data arrives, delete the instance (pgai mon instances delete) and deploy again with the right password`;
+    const unchecked = (what: string) => `this server accepts any password from this host, so ${what} was not checked; if no data arrives, delete the instance (${opts.agent ? "delete_monitoring_instance" : "pgai mon instances delete"}) and deploy again with the right password`;
     if (me.name === role) {
       const v = await verifyInitSetup({ client, database: me.db, monitoringUser: me.name, includeOptionalPermissions: false, provider: pgProvider });
       if (v.ok) {
@@ -3249,7 +3286,12 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
       // The role is cluster-wide: another database here may use its password,
       // so it is never changed, and only a password that logs in is used.
       const exists = `${role} already exists on this server`;
-      const setPassword = custom
+      const setPassword = opts.agent && custom
+        // PostgresAI keeps no password for a custom role, so an agent's reset of it is refused below: only its URL.
+        ? `Pass the ${role} URL (with its password) as database_url: PostgresAI keeps no password for a custom role`
+        : opts.agent
+        ? `Pass the ${role} URL (with its password) as database_url, or, to give it a new one, call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as ${role} then needs the new password)`
+        : custom
         ? `Set PGAI_MON_PASSWORD to the password of ${role}, or give it a new one: PGAI_MON_PASSWORD=<new password> pgai mon deploy <admin-url> --monitoring-user ${role} --reset-password (anything else that logs in as ${role} then needs the new password)`
         : `Set PGAI_MON_PASSWORD to the password of ${role}, or give it a new one: pgai mon deploy <admin-url> --reset-password (anything else that logs in as ${role} then needs the new password)`;
       // The platform fills in the password it keeps for the box (it never sends it here), over TLS only:
@@ -3259,10 +3301,14 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
       const tlsOnly = `PostgresAI sends the password it keeps for ${role} only over TLS`;
       const others = opts.others?.length ? opts.others : undefined;
       // Nobody has the password (the first deploy generated it): only a new one, once nothing uses the old one.
-      const disconnectOthers = others ? disconnectEach(opts.otherRefs ?? others) : "pgai mon instances delete the server's other databases (pgai mon instances list)";
+      const disconnectOthers = others ? `${opts.agent ? "call " : ""}${disconnectEach(opts.otherRefs ?? others, opts.agent)}`
+        : opts.agent ? "call delete_monitoring_instance for the server's other databases (list_monitoring_instances)"
+        : "pgai mon instances delete the server's other databases (pgai mon instances list)";
       const reconnectOthers = `(and deploy ${others ? others.join(", ") : "them"} again with it)`;
       const noTlsWayOut = opts.agent
-        ? `Pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set to its password. If nobody has it, in a terminal: ${disconnectOthers}, then pgai mon deploy <admin-url> --reset-password with PGAI_MON_PASSWORD set to a new one ${reconnectOthers}`
+        // A reset from here generates a password only PostgresAI keeps, and it sends it only over TLS: on this server the
+        // other databases could never be deployed again with it. So the way out is TLS, or a password the user knows.
+        ? `Pass its URL (with its password) as database_url. If nobody has its password, ask the user to turn on TLS on the server (ssl = on), then call deploy_monitoring again with sslmode=require in database_url; or to set a new password they choose from the pgai CLI at a terminal (reset password with PGAI_MON_PASSWORD), which ${others ? others.join(", ") : "the server's other databases"} then need too`
         : `Set PGAI_MON_PASSWORD to its password, or turn on TLS on the server (ssl = on) and put sslmode=require in the URL. If nobody has the password: ${disconnectOthers}, then re-run with --reset-password and PGAI_MON_PASSWORD set to a new one ${reconnectOthers}`;
       const reuse = me.mon_exists && !opts.resetPassword && !!opts.storedPassword && !(opts.agent ? "" : process.env.PGAI_MON_PASSWORD?.trim());
       if (reuse && needs) {
@@ -3277,7 +3323,7 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
         await applyInitPlan({ client, plan });
         return { monitoringUrl: monitoringUrlFor(url, user, me.db, ""), storedPassword: true as const, ...noted() };
       }
-      if (me.mon_exists && opts.agent) return { next: `${exists}. Pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set to its password` };
+      if (me.mon_exists && opts.agent && !opts.resetPassword) return { next: `${exists}. ${setPassword}` };
       // A PGAI_MON_PASSWORD that does not log in, where the platform keeps the password: without it, that one
       // is used (over TLS only).
       const unset = !opts.storedPassword ? setPassword
@@ -3288,7 +3334,7 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
       // PostgresAI keeps no password for a custom role: one it set is the user's (a generated one would be lost).
       if (custom && (!me.mon_exists || reset) && !(opts.agent ? "" : process.env.PGAI_MON_PASSWORD?.trim())) {
         return { next: opts.agent
-          ? `${role} is a custom role, and PostgresAI keeps no password for it: pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set`
+          ? `${role} is a custom role, and PostgresAI keeps no password for it: pass its URL (with its password) as database_url`
           : `Set PGAI_MON_PASSWORD to a password for ${role}: PostgresAI keeps no password for a custom role, so a generated one would be lost` };
       }
       const { password, generated } = await resolveMonitoringPassword({ passwordEnv: opts.agent ? undefined : process.env.PGAI_MON_PASSWORD, monitoringUser: role });
@@ -3325,7 +3371,9 @@ export async function prepareDatabase(url: string, provider: Provider, opts: Pre
     const plan = await buildInitPlan({ database: me.db, monitoringUser: role, monitoringPassword: "<password>", includeOptionalPermissions: true, provider: pgProvider, keepExistingPassword: true });
     return {
       sql: renderInitPlanSql(plan),
-      next: `Run the SQL as an admin, with a password of your choice in place of <redacted> (or re-run with an admin URL), then pgai mon deploy again with the ${role} URL`,
+      next: opts.agent
+        ? `Give the user the SQL to run as an admin, with a password of their choice in place of <redacted> (or call deploy_monitoring again with an admin database_url), then call deploy_monitoring again with the ${role} URL as database_url`
+        : `Run the SQL as an admin, with a password of your choice in place of <redacted> (or re-run with an admin URL), then pgai mon deploy again with the ${role} URL`,
     };
   } finally {
     await client.end();
@@ -3442,7 +3490,7 @@ export function platformDeps(p: { apiKey: string; apiBaseUrl: string; uiBaseUrl:
         });
       } catch (err) {
         if (asked && err instanceof HttpStatusError && err.status === 404 && /cloud_monitoring_connect/.test(err.message)) {
-          throw new Error("This PostgresAI platform does not support --ip-first or --ip-allowed yet: deploy without them");
+          throw new Error(`This PostgresAI platform does not support ${p.agent ? "ip_first or ip_allowed" : "--ip-first or --ip-allowed"} yet: deploy without them`);
         }
         throw err;
       }

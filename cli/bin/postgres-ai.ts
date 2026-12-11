@@ -48,6 +48,7 @@ import {
 import { canOpenBrowser, resolveBaseUrls, requestTimeoutSignal } from "../lib/util";
 import { registerDblabDeployCommands, type DeployCliDeps } from "../lib/deploy-commands";
 import { registerBillingCommands } from "../lib/billing";
+import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "../lib/mon-instances";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
 import { DEPLOY_EXIT, databaseUrlArg, jsonOutput as deployJsonOutput, monitoringStatus, pickInstance, sharedDeployOptions, vcpusArg, waitMinutes } from "../lib/deploy-surface";
 import {
@@ -5736,23 +5737,6 @@ withOrgOptions(program.command("init"))
     await runConnect(url, { clickhouseKey: clickhouseKey || undefined });
   });
 
-/** One live monitoring instance of the org, by id or name (pgai mon instances watch / delete). */
-async function cloudInstance(opts: { debug?: boolean }, ref: string, live = false): Promise<Database> {
-  const rows = (await cloudApi(opts.debug).list()).filter((d) => !live || !disconnecting(d.status));
-  return pickInstance(rows, ref, (d) => d.id, (d) => d.name, "pgai mon instances list");
-}
-
-/** The org's monitoring instances with their console links (Database health, Grafana sign-in), and a PrivateLink box's route. */
-async function linkedDatabases(opts: { debug?: boolean }) {
-  const api = cloudApi(opts.debug);
-  return Promise.all((await api.list()).map(async (d) => {
-    const [linked, pl] = await Promise.all([api.links(d), privateLinkOf(d, api.rdsStatus)]);
-    // The platform's privatelink (platform-all#1058) is said in words, and only for a PrivateLink box.
-    const { privatelink: _route, ...row } = listedDatabase(linked);
-    return pl ? { ...row, privatelink: { region: pl.region, vpce_service_name: pl.vpce_service_name, verified: verifiedWords(pl.verified_status) } } : row;
-  }));
-}
-
 // Tests shorten the poll; people never need to.
 const monPollMs = (): number => {
   const v = Number.parseInt(process.env.PGAI_DEPLOY_POLL_MS ?? "", 10);
@@ -5767,7 +5751,7 @@ withOrgOptions(monInstances.command("list"))
   .option("--debug", "print HTTP requests (secrets masked)")
   .action(async (opts: { json?: boolean; debug?: boolean }) => {
     try {
-      printResult(await linkedDatabases(opts), opts.json);
+      printResult(await listInstances(cloudApi(opts.debug)), opts.json);
     } catch (err) {
       failCloud(err, opts.json);
     }
@@ -5783,23 +5767,17 @@ withOrgOptions(monInstances.command("watch <id-or-name>"))
   .action(async (ref: string, opts: { wait?: string | boolean; json?: boolean; debug?: boolean }) => {
     try {
       const deadline = Date.now() + waitMinutes(opts.wait, 20) * 60_000;
-      let row = await cloudInstance(opts, ref);
+      const api = cloudApi(opts.debug);
+      let row = await findInstance(api, ref);
       const undetach = detachOnCtrlC(`pgai mon instances watch ${row.id}`);
       try {
-        let shown = "";
-        while (stateOf(row.status) === "in_progress" && Date.now() < deadline) {
-          if (row.status !== shown && !jsonOutput(opts.json)) console.error(`Monitoring box: ${boxWords(row.status)}`);
-          shown = row.status ?? "";
-          await new Promise((r) => setTimeout(r, monPollMs()));
-          row = (await cloudApi(opts.debug).list()).find((d) => d.id === row.id) ?? { ...row, status: "deleted" };
-        }
+        row = await waitForInstance(api, row, { deadline, pollMs: monPollMs(),
+          onState: (status) => { if (!jsonOutput(opts.json)) console.error(`Monitoring box: ${boxWords(status)}`); } });
       } finally {
         undetach();
       }
       // A PrivateLink box (postgresai#454): no public IP, and one not ready says why before what to do.
-      const pl = await privateLinkOf(row, cloudApi(opts.debug).rdsStatus);
-      const status = connectStatus(await cloudApi(opts.debug).links(row));
-      emitConnect(pl ? overPrivateLink(status, privateLinkFailure(pl)) : status, opts.json);
+      emitConnect(await instanceResult(api, row), opts.json);
     } catch (err) {
       failCloud(err, opts.json);
     }
@@ -5812,15 +5790,12 @@ withOrgOptions(monInstances.command("delete <id-or-name>"))
   .option("--debug", "print HTTP requests (secrets masked)")
   .action(async (ref: string, opts: { yes?: boolean; json?: boolean; debug?: boolean }) => {
     try {
-      const row = await cloudInstance(opts, ref, true);
+      const api = cloudApi(opts.debug);
+      const row = await findInstance(api, ref, { live: true });
       if (!opts.yes && !(interactive(opts.json) && /^y/i.test(await question(`Stop monitoring ${row.name} and delete its monitoring box? (y/N): `)))) {
-        return emitConnect({ status: "action_required", provider: row.provider as Provider, name: row.name, id: row.id, next: `pgai mon instances delete ${row.id} --yes` }, opts.json);
+        return emitConnect(deleteNotConfirmed(row), opts.json);
       }
-      // Read before the delete: the route goes with the box (postgresai#454).
-      const pl = await privateLinkOf(row, cloudApi(opts.debug).rdsStatus);
-      const billing = disconnectBilling(await cloudApi(opts.debug).disconnect(row.id));
-      emitConnect({ status: "deleting", provider: row.provider as Provider, name: row.name, id: row.id, ...(billing ? { billing } : {}),
-        next: pl ? stackTeardown(pl, row.id) : clickhouseKeyHeld(row) ? "Delete the ClickHouse Cloud API key you gave us" : "none" } as ConnectResult, opts.json);
+      emitConnect(await deleteInstance(api, row), opts.json);
     } catch (err) {
       failCloud(err, opts.json);
     }
@@ -5835,46 +5810,14 @@ withOrgOptions(monInstances.command("set <id-or-name>"))
     const json = deployJsonOutput(opts.json);
     try {
       const vcpus = vcpusArg(opts.vcpus)!;
-      const refused = (next: string): void => {
-        printResult({ status: "action_required", next }, json);
+      const r = await setInstanceVcpus(cloudApi(opts.debug), ref, vcpus);
+      if (r.status === "action_required") {
+        printResult(r, json);
         process.exitCode = DEPLOY_EXIT.action_required;
-      };
-      let rows: Awaited<ReturnType<ReturnType<typeof cloudApi>["list"]>>;
-      try {
-        rows = await cloudApi(opts.debug).list();
-      } catch (err) {
-        // An organization (box) key: the platform says why, and which key to use.
-        if (httpStatus(err) === 403) return refused(errorText(err));
-        throw err;
+        return;
       }
-      // A gone instance is found by its id (and refused here), never by its name.
-      const row = pickInstance(rows, ref, (d) => d.id, (d) => d.name, "pgai mon instances list", (d) => !disconnecting(d.status));
-      if (disconnecting(row.status)) {
-        throw new Error(`${row.name} ${row.status === "deleted" ? "was deleted" : "is being deleted"}: nothing to change`);
-      }
-      let r: { vcpus: number; previous_vcpus: number | null; changed: boolean; aas_status?: string };
-      try {
-        r = await cloudApi(opts.debug).setVcpus(row.id, vcpus);
-      } catch (err) {
-        if (httpStatus(err) === 403) {
-          printResult({ status: "action_required", name: row.name, id: row.id,
-            next: "Only an organization admin can change a monitoring instance: ask an admin to run it, or use an admin's API key." }, json);
-          process.exitCode = DEPLOY_EXIT.action_required;
-          return;
-        }
-        if (httpStatus(err) === 404 && /cloud_monitoring_set_vcpus/.test(errorText(err))) {
-          throw new Error("This platform cannot set vCPUs yet: set them in the console, or redeploy with --vcpus");
-        }
-        throw err;
-      }
-      const next = !r.changed
-        ? `${row.name} already has ${vcpus} vCPUs: nothing changed`
-        : r.aas_status === "no_labels"
-          ? "AAS (database load) is collected once the monitoring box has registered"
-          : "AAS (database load) is collected from the next minute; Database health fills in as data arrives";
-      const result = { status: monitoringStatus(row.status), name: row.name, id: row.id, vcpus: r.vcpus, previous_vcpus: r.previous_vcpus, changed: r.changed, next };
-      if (json) printResult(result, true);
-      else console.log(`${row.name}: ${r.vcpus} vCPUs${r.changed ? ` (was ${r.previous_vcpus ?? "not set"})` : ""}. ${next}.`);
+      if (json || !("vcpus" in r)) printResult(r, true);
+      else console.log(`${r.name}: ${r.vcpus} vCPUs${r.changed ? ` (was ${r.previous_vcpus ?? "not set"})` : ""}. ${r.next}.`);
     } catch (err) {
       failCloud(err, json);
     }

@@ -792,6 +792,11 @@ describe("mon deploy", () => {
       next: "A new password for postgres_ai_mon would cut off the monitoring of abc123.us-east-1.aws.pg.clickhouse.cloud/orders on this server: set PGAI_MON_PASSWORD to its password instead, or pgai mon instances delete abc123.us-east-1.aws.pg.clickhouse.cloud/orders --yes first",
     });
     expect(calls).toEqual(["list"]);
+    // S22 (postgresai#597): an agent's reset_password gets the same guard, in tool words.
+    const agent = fake({ rows: [other] });
+    expect((await connect(CH, { resetPassword: true, waitMs: 0, agent: true }, agent.deps)).next).toBe(
+      "A new password for postgres_ai_mon would cut off the monitoring of abc123.us-east-1.aws.pg.clickhouse.cloud/orders on this server: pass the postgres_ai_mon URL (with its password) as database_url instead, or call delete_monitoring_instance with id_or_name \"abc123.us-east-1.aws.pg.clickhouse.cloud/orders\" (it stops monitoring: ask the user first) first");
+    expect(agent.calls).toEqual(["list"]);
   });
 
   // A custom role's generated password is never shown or kept: --reset-password is its way out.
@@ -1288,7 +1293,7 @@ describe("mon deploy", () => {
           const r = await connect(SM, { waitMs: 0, ...opts }, f.deps);
           expect(f.sets).toEqual([]);
           expect(r.next).toMatch(/no AAS/);
-          expect(r.next).toContain("pgai mon instances set i-1 --vcpus <n>");
+          expect(r.next).toContain("agent" in opts ? 'set_monitoring_instance with id_or_name "i-1" and vcpus: <n>' : "pgai mon instances set i-1 --vcpus <n>");
         }
       });
 
@@ -1509,6 +1514,16 @@ describe("mon deploy on the paid path: the price before the box", () => {
       price: "$512.00/month per database cluster (scale plan)", requires_payment_method: false,
       next: "Re-run with --yes to accept $512.00/month per database cluster (scale plan)",
     });
+    expect(calls).toEqual(["list", "check self-managed", "quote"]);
+  });
+
+  // REV !674 round 2: the MCP tool's reset consent (confirm_reset_password) is not yes, so an agent's reset still
+  // stops at the price first; nothing is reset or created before it is accepted.
+  test("an agent's reset_password without yes: the price first, no reset lock, nothing created", async () => {
+    const { deps, calls } = make();
+    const r = await connect(SH, { waitMs: 0, agent: true, resetPassword: true }, deps);
+    expect(r).toMatchObject({ status: "action_required", price: "$512.00/month per database cluster (scale plan)" });
+    expect(r.next).toContain("yes: true");
     expect(calls).toEqual(["list", "check self-managed", "quote"]);
   });
 
@@ -1841,7 +1856,7 @@ describe("mon deploy on the paid path: the price before the box", () => {
     const agent = make({}, { list: async () => [row("active", FIRST)], create });
     agent.deps.prepare = storedPrepare();
     expect((await connect(SH, { waitMs: 0, yes: true, agent: true }, agent.deps)).next).toBe(
-      "PostgresAI no longer keeps the password of postgres_ai_mon for this server: pass its URL as database_url, or run pgai mon deploy <admin-url> --reset-password in a terminal",
+      "PostgresAI no longer keeps the password of postgres_ai_mon for this server: pass its URL as database_url, or call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)",
     );
   });
 
@@ -1978,7 +1993,7 @@ describe("mon deploy for Supabase: connect the org through the browser (platform
         f.deps.supabaseStart = async () => ({ auth_url: bad, session_id: "sess-1" });
         const result = await connect(SB, o, f.deps);
         expect(result).toEqual({ status: "failed", provider: "supabase", name: SB_NAME,
-          next: "The platform sent a Supabase consent link that is not https://api.supabase.com: not opened. Re-run pgai mon deploy later." });
+          next: `The platform sent a Supabase consent link that is not https://api.supabase.com: not opened. ${"agent" in o ? "Call deploy_monitoring again" : "Re-run pgai mon deploy"} later.` });
         expect(f.calls).toEqual(["list"]);
         expect(events).toEqual([]);
       }
@@ -1992,7 +2007,8 @@ describe("mon deploy for Supabase: connect the org through the browser (platform
     ] as const) {
       const f = make();
       oauth(f);
-      expect(await connect(SB, { waitMs: 0, ...o }, f.deps)).toEqual({ status: "action_required", provider: "supabase", name: SB_NAME, next });
+      // auth_url: the link as a field too, as the CLI's JSON event has it (postgresai#597).
+      expect(await connect(SB, { waitMs: 0, ...o }, f.deps)).toEqual({ status: "action_required", provider: "supabase", name: SB_NAME, auth_url: AUTH, next });
       expect(f.calls).toEqual(["list", `start ${SB_PUBLIC}`]);
     }
   });
@@ -2288,7 +2304,9 @@ describe("mon deploy --provider supabase without a URL: pick the project (postgr
       const f = make();
       expect(await connect("", { provider: "supabase", waitMs: 0, ...opts }, f.deps)).toEqual({
         status: "action_required", provider: "supabase", name: "", ...shown,
-        next: "Choose the Supabase project to monitor, then re-run with --supabase-project <name or project ID>",
+        next: "agent" in opts
+          ? "Ask the user which Supabase project to monitor, then call deploy_monitoring again with supabase_project set to the name or project ID (ref) of one of the projects listed"
+          : "Choose the Supabase project to monitor, then re-run with --supabase-project <name or project ID>",
       });
       expect(f.calls).toEqual(["projects"]);
     }
@@ -2298,7 +2316,7 @@ describe("mon deploy --provider supabase without a URL: pick the project (postgr
   test("an agent, not connected: the consent link (exit 3); the re-run lists", async () => {
     const f = make({ lists: [{ connected: false, auth_url: AUTH, session_id: "sess-1" }] });
     expect(await connect("", { provider: "supabase", waitMs: 60_000, agent: true }, f.deps)).toEqual({
-      status: "action_required", provider: "supabase", name: "",
+      status: "action_required", provider: "supabase", name: "", auth_url: AUTH,
       next: `Open ${AUTH} in a browser and approve PostgresAI's access to Supabase, then call deploy_monitoring again`,
     });
     expect(f.calls).toEqual(["projects"]);
@@ -2603,7 +2621,7 @@ describe("prepareDatabase (a fake pg client)", () => {
   test("--monitoring-user from an agent's admin URL, a new role: refused (an agent sets no password)", async () => {
     const s = server({ mon_exists: false }, ["ok"], "my_mon");
     expect(await s.prepare({ agent: true, monitoringUser: "my_mon" })).toEqual({
-      next: "my_mon is a custom role, and PostgresAI keeps no password for it: pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set",
+      next: "my_mon is a custom role, and PostgresAI keeps no password for it: pass its URL (with its password) as database_url",
     });
     expect(s.ran).toEqual([]);
   });
@@ -2661,10 +2679,19 @@ describe("prepareDatabase (a fake pg client)", () => {
     expect(s.ran.filter((q) => /^drop role/.test(q))).toEqual([]);
   });
 
-  test("--reset-password is not for an agent's URL", async () => {
+  // postgresai#597: an agent resets with a password generated here, which goes only to the platform
+  // (connect's guards decide first: nothing else on the server uses the role, one run at a time).
+  test("reset_password from an agent's admin URL: a new generated password is set, PGAI_MON_PASSWORD is not read", async () => {
     const s = server({ mon_exists: true });
-    expect((await s.prepare({ agent: true, resetPassword: true }) as { next: string }).next).toStartWith("postgres_ai_mon already exists on this server. Pass its URL as database_url");
-    expect(s.sqls).toEqual([]);
+    const result = await withMonPassword("from-the-environment", () => s.prepare({ agent: true, resetPassword: true })) as { monitoringUrl?: string };
+    expect(result.monitoringUrl).toStartWith("postgresql://postgres_ai_mon:");
+    expect(JSON.stringify(result)).not.toContain("from-the-environment");
+    expect(s.sqls.join("\n")).toMatch(/alter user "postgres_ai_mon" with password/);
+    // Without reset_password the role is left alone, and the agent is told both ways out.
+    const kept = server({ mon_exists: true });
+    expect((await kept.prepare({ agent: true }) as { next: string }).next).toBe(
+      "postgres_ai_mon already exists on this server. Pass the postgres_ai_mon URL (with its password) as database_url, or, to give it a new one, call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)");
+    expect(kept.sqls).toEqual([]);
   });
 
   test("--monitoring-user: the role is created and granted under that name, and the box's URL logs in as it", async () => {
@@ -2787,14 +2814,17 @@ describe("prepareDatabase (a fake pg client)", () => {
     expect(s.ran).toEqual([]);
   });
 
+  // REV !674: a reset from an agent generates a password that PostgresAI sends only over TLS, so on a server
+  // without TLS the other databases could never be deployed again: TLS, or a password the user chooses.
   test("an agent's URL on a server without TLS: the agent's way out, also where nobody has the password", async () => {
     const s = server({ mon_exists: true, ssl: "off" });
+    const way = "If nobody has its password, ask the user to turn on TLS on the server (ssl = on), then call deploy_monitoring again with sslmode=require in database_url; or to set a new password they choose from the pgai CLI at a terminal (reset password with PGAI_MON_PASSWORD), which";
     expect(await s.prepare({ ...OTHERS, agent: true }, `${PLAIN}?sslmode=disable`)).toEqual({
-      next: `postgres_ai_mon already exists on this server, but ${NO_TLS}. Pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set to its password. If nobody has it, in a terminal: pgai mon instances delete db.example.com/first --yes, then pgai mon deploy <admin-url> --reset-password with PGAI_MON_PASSWORD set to a new one (and deploy db.example.com/first again with it)`,
+      next: `postgres_ai_mon already exists on this server, but ${NO_TLS}. Pass its URL (with its password) as database_url. ${way} db.example.com/first then need too`,
     });
-    expect(((await s.prepare({ storedPassword: true, agent: true }, `${PLAIN}?sslmode=disable`)) as { next: string }).next).toEndWith(
-      "If nobody has it, in a terminal: pgai mon instances delete the server's other databases (pgai mon instances list), then pgai mon deploy <admin-url> --reset-password with PGAI_MON_PASSWORD set to a new one (and deploy them again with it)",
-    );
+    const stored = ((await s.prepare({ storedPassword: true, agent: true }, `${PLAIN}?sslmode=disable`)) as { next: string }).next;
+    expect(stored).toEndWith(`${way} the server's other databases then need too`);
+    expect(stored).not.toContain("reset_password");
     expect(s.ran).toEqual([]);
   });
 
@@ -2966,7 +2996,7 @@ describe("prepareDatabase (a fake pg client)", () => {
   test("the MCP tool's prepare: PGAI_MON_PASSWORD is not read, and TLS is not given up", async () => {
     const existing = server({ mon_exists: true });
     expect(await withMonPassword("its-password", () => existing.prepare({ agent: true }))).toEqual({
-      next: "postgres_ai_mon already exists on this server. Pass its URL as database_url, or run pgai mon deploy in a terminal with PGAI_MON_PASSWORD set to its password",
+      next: "postgres_ai_mon already exists on this server. Pass the postgres_ai_mon URL (with its password) as database_url, or, to give it a new one, call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)",
     });
     expect(existing.monLogins).toEqual([]);
 
@@ -3175,6 +3205,7 @@ describe("MCP deploy_monitoring", () => {
       expect(reply.isError).toBe(false);
       expect(JSON.parse(reply.content[0].text)).toEqual({
         status: "action_required", provider: "supabase", name: "db.abcdefghijklmnopqrst.supabase.co/postgres",
+        auth_url: "https://api.supabase.com/v1/oauth/authorize?state=s",
         next: "Open https://api.supabase.com/v1/oauth/authorize?state=s in a browser and approve PostgresAI's access to Supabase, then call deploy_monitoring again",
       });
       // The password never leaves this machine.
@@ -3244,7 +3275,7 @@ describe("MCP deploy_monitoring", () => {
       expect(Date.now() - started).toBeLessThan(3000);
       expect(provisioning.isError).toBe(false);
       expect(JSON.parse(provisioning.content[0].text)).toEqual({
-        status: "in_progress", provider: "clickhouse", name: CH_NAME, id: "i-1", dashboard_url: null, host_metrics: true, next: "pgai mon instances watch i-1",
+        status: "in_progress", provider: "clickhouse", name: CH_NAME, id: "i-1", dashboard_url: null, host_metrics: true, next: 'Call monitoring_instance_status with id_or_name "i-1" and wait_seconds: 50 until it is ready',
       });
       status = "failed";
       const failed = await call();
@@ -3278,17 +3309,25 @@ describe("MCP deploy_monitoring", () => {
     }
   });
 
+  // postgresai#597: deploy_monitoring's errors are its JSON result too.
+  const failedText = (next: string) => ({ content: [{ type: "text", text: JSON.stringify({ status: "failed", next }, null, 2) }], isError: true });
+
   test("query parameters pg would obey (host, port, certificate files) are refused before anything is contacted", async () => {
     const opts = { apiKey: "k", apiBaseUrl: "http://127.0.0.1:9", uiBaseUrl: "https://console.example" };
     const result = await handleToolCall({ params: { name: "deploy_monitoring", arguments: { database_url: "postgresql://postgres:pw@db.example.invalid:5432/postgres?host=127.0.0.1&port=32785&sslkey=/home/u/key.pem" } } }, opts);
-    expect(result).toEqual({ content: [{ type: "text", text: "database_url may carry only these query parameters: sslmode, channel_binding, application_name (got: host, port, sslkey)" }], isError: true });
+    expect(result).toEqual(failedText("database_url may carry only these query parameters: sslmode, channel_binding, application_name (got: host, port, sslkey)"));
   });
 
   test("the URL must carry its password: nothing of this machine (PGPASSWORD) is sent to a host an agent chose", async () => {
     const opts = { apiKey: "k", apiBaseUrl: "http://127.0.0.1:9", uiBaseUrl: "https://console.example" };
-    for (const database_url of ["postgresql://postgres@db.example.com:5432/app", "host=db dbname=app", undefined]) {
+    const supabaseHint = "(a Supabase project's URL needs no password: postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres)";
+    for (const [database_url, next] of [
+      ["postgresql://postgres@db.example.com:5432/app", "database_url must be postgresql://user:password@host:5432/dbname, with the password in it"],
+      ["host=db dbname=app", `database_url must be postgresql://user:password@host:5432/dbname ${supabaseHint}`],
+      [undefined, `Pass database_url: postgresql://user:password@host:5432/dbname ${supabaseHint}; or, for a Supabase project, provider: "supabase" (lists the projects) or supabase_project`],
+    ] as const) {
       const result = await handleToolCall({ params: { name: "deploy_monitoring", arguments: { database_url } } }, opts);
-      expect(result).toEqual({ content: [{ type: "text", text: "database_url must be postgresql://user:password@host:5432/dbname, with the password in it" }], isError: true });
+      expect(result).toEqual(failedText(next));
     }
   });
 
@@ -3301,7 +3340,7 @@ describe("MCP deploy_monitoring", () => {
     const connection = spyOn(Client.prototype, "connect").mockImplementation(() => { throw new Error("offline stop"); });
     try {
       const result = await handleToolCall({ params: { name: "deploy_monitoring", arguments: { database_url: `postgresql://postgres@db.example.com/app?${query}` } } }, { apiKey: "k", apiBaseUrl: "https://api.example", uiBaseUrl: "https://console.example" });
-      expect(result).toEqual({ content: [{ type: "text", text: "database_url query parameter password must appear only once" }], isError: true });
+      expect(result).toEqual(failedText("database_url query parameter password must appear only once"));
       expect(requests).toEqual([]);
     } finally {
       fetch.mockRestore();
@@ -3609,7 +3648,7 @@ describe("a box request without an answer", () => {
     expect(slow.now()).toBe(50_000);
     const c = clock();
     const f = fake({ now: c.now, sleep: c.sleep, create: async () => { throw TIMEOUT; } });
-    expect((await connect(CH, { waitMs: 0, agent: true }, f.deps)).next).toBe("PostgresAI did not confirm the monitoring box yet. Call deploy_monitoring again in a minute: it continues with the box if PostgresAI created it. If pgai mon instances list still has no box for this database, ask the user to run pgai mon deploy with --reset-password in a terminal");
+    expect((await connect(CH, { waitMs: 0, agent: true }, f.deps)).next).toBe("PostgresAI did not confirm the monitoring instance yet. Call deploy_monitoring again in a minute: it continues with the instance if PostgresAI created it. If list_monitoring_instances still has no instance for this database, call deploy_monitoring again with an admin database_url and reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)");
     expect(c.naps()).toBe(4);
   });
 
@@ -3729,5 +3768,33 @@ describe("a box request without an answer", () => {
       AbortSignal.timeout = realTimeout;
     }
     expect(seen.cloud_monitoring_connect).toBe(25_000);
+  });
+});
+
+// postgresai#597: an agent's next names the MCP tool that does the step, never a pgai command or
+// a --flag it cannot run; a person's next is unchanged.
+describe("next in an agent's words", () => {
+  const CLI_WORDS = /\bpgai (mon|deploy|instances|auth|orgs)\b|(^|\s|\()--[a-z]/;
+  const states: [string, Partial<Database>][] = [
+    ["launch_requested", {}],
+    ["active", { dashboard_url: null }],
+    ["failed", {}],
+    ["queued", { shared: true }],
+    ["deleting", { billing_error: "card declined" }],
+    ["ip_reserved", { egress_ip: "203.0.113.7", cluster: "db.example.com:5432" }],
+  ];
+  test.each(states)("connectStatus(%s): tools for an agent, commands for a person", (status, extra) => {
+    const agent = connectStatus(row(status, extra), undefined, false, true).next;
+    const person = connectStatus(row(status, extra)).next;
+    expect(agent).not.toMatch(CLI_WORDS);
+    if (/pgai mon instances (watch|delete)/.test(person)) expect(agent).toMatch(/monitoring_instance_status|delete_monitoring_instance/);
+  });
+
+  // The vCPUs notes: see "no --vcpus, none set, nobody to ask" above.
+  test("a reset refused because the database is monitored: tool words", async () => {
+    const reset = await connect(CH, { waitMs: 0, agent: true, resetPassword: true }, fake({ rows: [row("active")] }).deps);
+    expect(reset.next).toBe(`${CH_NAME} is already monitored, and its monitoring uses the current password. To reset it anyway: call delete_monitoring_instance with id_or_name "${CH_NAME}" (it stops monitoring: ask the user first), then call deploy_monitoring again with reset_password: true and confirm_reset_password: true once the user agrees (anything else that logs in as postgres_ai_mon then needs the new password)`);
+    // The delete is never offered with yes: true: the tool's own confirmation applies.
+    expect(reset.next).not.toMatch(/delete_monitoring_instance[^,]*yes: true/);
   });
 });

@@ -19,12 +19,14 @@ import {
   redactTextSecrets,
   requestTimeoutSignal,
 } from "./util";
-import { buildAuthHeaders } from "./org-scope";
+import { buildAuthHeaders, type OrgScope } from "./org-scope";
 
 export interface ApiParams {
   apiKey: string;
   apiBaseUrl: string;
   debug?: boolean;
+  /** The org to act in; default: the invocation's (--org / --org-id). The MCP server passes its own (postgresai#597). */
+  orgScope?: OrgScope;
 }
 
 /** POST {base}/rpc/<fn> with the CLI's access-token; throws HttpStatusError on non-2xx. */
@@ -57,7 +59,7 @@ export async function callDeployRpc<T>(
   if (!params.apiKey) throw new Error("API key is required");
   const base = normalizeBaseUrl(params.apiBaseUrl);
   const url = `${base}/rpc/${fn}`;
-  const headers = buildAuthHeaders(params.apiKey);
+  const headers = buildAuthHeaders(params.apiKey, params.orgScope);
   const payload = JSON.stringify(body);
 
   if (params.debug) {

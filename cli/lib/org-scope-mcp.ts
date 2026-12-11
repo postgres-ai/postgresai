@@ -35,7 +35,7 @@ export interface McpOrgScopeResult {
  */
 /** MCP has no --org and no alias argument, so its errors must not suggest one. */
 const MCP_ORG_REMEDY =
-  "Call the orgs_list RPC (or run 'pgai orgs') to see the available organization ids.";
+  "Call the orgs_list tool to see the available organization ids.";
 
 export function resolveMcpOrgScope(
   args: Record<string, unknown>,
@@ -76,7 +76,7 @@ export function resolveMcpOrgScope(
             text:
               "org_id is required. This credential is a global token, so it can reach every " +
               "organization the user belongs to and will not assume one. " +
-              "Call the orgs_list RPC (or run 'pgai orgs') to see the available organizations, " +
+              "Call the orgs_list tool to see the available organizations, " +
               "then pass org_id explicitly.",
           },
         ],

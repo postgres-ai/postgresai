@@ -10,8 +10,24 @@
   and deleted once the box is created; `PGAI_MON_PASSWORD` + `PGAI_MON_NONCE` still override them
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/595).
 
+- MCP (`pgai mcp start`) and CLI parity (https://gitlab.com/postgres-ai/postgresai/-/work_items/597):
+  - an agent's `next` names the MCP tool that does the step (`monitoring_instance_status`, `delete_monitoring_instance`,
+    `set_monitoring_instance`, `list_monitoring_instances`, `deploy_monitoring` with `reset_password` / `supabase_project`),
+    never a `pgai` command or a `--flag`; a person's output is unchanged;
+  - `deploy_monitoring` errors come back as its JSON result (`{"status":"failed","next":...}`), and `isError` is set for
+    `inactive` too (the CLI exits 1 for it); a Supabase consent result carries `auth_url`;
+  - `pgai mon instances delete` of an instance already being deleted says so instead of "No instance".
+
 ### Added
 
+- MCP tools `list_monitoring_instances`, `monitoring_instance_status` (`wait_seconds` up to 50), `delete_monitoring_instance`
+  (destructive; needs `yes: true`), `set_monitoring_instance`, `list_projects` and `billing_status`: the same JSON as
+  `pgai mon instances list/watch/delete/set`, `pgai projects` and `pgai billing status`. `deploy_monitoring` takes
+  `supabase_project`, `name` and `reset_password`, and works for Supabase without a URL. `list_reports` takes `kind`
+  and the CLI's `limit` / `all` + `before_date` rules; `update_action_item` takes `sql_action`, `configs` and
+  `clear_configs`, and `is_done` must be a boolean. `lib/mcp-parity.ts` lists every `pgai` command with its tool or why
+  it stays CLI-only, and a test keeps it and the README's tool list in step
+  (https://gitlab.com/postgres-ai/postgresai/-/work_items/597).
 - Read-only `mon_sql` MCP tool with lossless SQL results and explicit organization scoping; interactive `pgai init` now signs in inline and continues to setup ([work item](https://gitlab.com/postgres-ai/postgresai/-/work_items/571)).
 
 - `pgai issues update <id> --no-hidden --notify` (MCP `update_issue` with `is_hidden: false, notify: true`) makes
