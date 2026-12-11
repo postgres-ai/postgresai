@@ -153,6 +153,8 @@ def catalog_facts(conn_str: str, *, opener: Callable = a005.open_database,
             out["databases_error"] = out.pop("databases_listed_error")
             listed = []
         for row in listed:
+            if not row["is_current"] and row["datname"] in a005.SKIPPED_INTERNAL_DATABASES:
+                continue
             entry: Dict[str, Any] = {}
             databases[row["datname"]] = entry
             try:

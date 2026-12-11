@@ -2150,6 +2150,14 @@ select
    where contype in ('u', 'p') and condeferrable)::int as deferrable_uniques
 `;
 
+/** Managed-provider internal system databases skipped during multi-database checkup enumeration. */
+export const SKIPPED_INTERNAL_DATABASES = new Set([
+  "rdsadmin",
+  "azure_maintenance",
+  "cloudsqladmin",
+  "ubi_admin",
+]);
+
 /** The databases that accept connections, and the non-superuser roles with CREATE on each (pg_database is shared). */
 const A005_DATABASES_SQL = `
 select d.datname, d.datname = current_database() as is_current,
@@ -2325,6 +2333,7 @@ export async function generateA005(client: Client, nodeName: string = "node-01")
   const listed = (await client.query(A005_DATABASES_SQL)).rows;
   let opened = 0;
   for (const row of listed) {
+    if (!toBool(row.is_current) && SKIPPED_INTERNAL_DATABASES.has(row.datname)) continue;
     const entry: A005Database = { read: false, roles_with_create: Number(row.roles_with_create ?? 0) };
     databases[row.datname] = entry;
     try {
@@ -2712,6 +2721,7 @@ async function d004CatalogFacts(client: Client): Promise<Record<string, unknown>
   let opened = 0;
   try {
     for (const row of listed || []) {
+      if (!toBool(row.is_current) && SKIPPED_INTERNAL_DATABASES.has(row.datname)) continue;
       const entry: { installed?: Record<string, { version: string; schema: string }>; error?: string } = {};
       databases[row.datname] = entry;
       let other: Client | null = null;

@@ -59,6 +59,30 @@ def facts(conns):
     return d004.catalog_facts("postgresql://mon:s3cr3t@db/app", opener=opener(conns))
 
 
+def test_d004_skips_internal_managed_databases_like_ubi_admin():
+    ans = dict(ANSWERS)
+    ans["where d.datallowconn"] = [
+        {"datname": "app", "is_current": True, "can_connect": True},
+        {"datname": "other", "is_current": False, "can_connect": True},
+        {"datname": "ubi_admin", "is_current": False, "can_connect": True},
+        {"datname": "rdsadmin", "is_current": False, "can_connect": True},
+    ]
+    opened = []
+    conns = {"app": Conn(ans), "other": Conn(OTHER)}
+
+    def opener(_dsn, database=None):
+        name = database or "app"
+        opened.append(name)
+        if name == "ubi_admin":
+            raise RuntimeError('FATAL: no pg_hba.conf entry for database "ubi_admin"')
+        return conns[name]
+
+    out = d004.catalog_facts("postgresql://mon:pw@db:5432/app", opener=opener)
+    assert opened == ["app", "other"]
+    assert sorted(out["databases"].keys()) == ["app", "other"]
+    assert "ubi_admin" not in out["databases"]
+
+
 def test_the_node_read_gives_states_per_database_entries_and_rounds():
     out = facts({"app": Conn(ANSWERS), "other": Conn(OTHER)})
     assert out["available"] == {"pg_stat_statements": {"default_version": "1.11"},

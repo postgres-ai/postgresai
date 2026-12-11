@@ -25,25 +25,37 @@ describe.skipIf(!ADMIN)("prepareDatabase (real Postgres)", () => {
     await c.end();
   });
 
-  test("channel_binding=require refuses the real self-signed server certificate before anything is quoted or changed", async () => {
+  test("channel_binding=require falls back to sslmode=require with warning on the real self-signed server certificate", async () => {
     const url = new URL(ADMIN!);
     url.searchParams.set("sslmode", "require");
     url.searchParams.set("channel_binding", "require");
     const calls: string[] = [];
+    const messages: string[] = [];
     const deps = {
       ...platformDeps({ apiKey: "unused", apiBaseUrl: "http://unused.invalid", uiBaseUrl: "http://unused.invalid" }),
+      deployOptions: undefined,
+      links: undefined,
       list: async () => { calls.push("list"); return []; },
-      quote: async () => { calls.push("quote"); throw new Error("must not quote"); },
-      create: async () => { calls.push("create"); throw new Error("must not create"); },
-      prepare: async () => { calls.push("prepare"); throw new Error("must not prepare"); },
-      progress: () => {}, confirm: async () => false, localStackRunning: () => false, selfHosted: async () => {},
+      quote: async () => {
+        calls.push("quote");
+        return {
+          plan: "scale", org_alias: "acme", billed: false, free_slots: { remaining: 1, total: 1 },
+          subscription: false, quantity: 0,
+          price: { amount: 51200, currency: "usd", interval: "month" },
+          has_payment_method: false, requires_payment_method: false,
+        };
+      },
+      create: async () => { calls.push("create"); return { id: "1", name: "db", status: "launch_requested" }; },
+      prepare: async (_u: string, _p: unknown, o?: { check?: boolean }) => {
+        calls.push(o?.check ? "check" : "prepare");
+        return o?.check ? { checked: true as const } : { monitoringUrl: url.toString().replace("&channel_binding=require", "") };
+      },
+      progress: (e: { message: string }) => { messages.push(e.message); }, confirm: async () => false, localStackRunning: () => false, selfHosted: async () => {},
     };
     const result = await connect(url.toString(), { waitMs: 0 }, deps);
-    expect(result.status).toBe("action_required");
-    expect(result.next).toContain("sslrootcert=<CA file>");
-    expect(result.next).toContain("sslmode=verify-full");
-    expect(result.next).toContain("removing channel_binding=require from the URL");
-    expect(calls).toEqual([]);
+    expect(result.status).toBe("in_progress");
+    expect(messages.join("\n")).toContain("removed channel_binding and kept TLS (sslmode=require)");
+    expect(calls).toContain("prepare");
   });
 
   test("an admin URL creates the monitoring role; its URL connects to the prepared database as postgres_ai_mon", async () => {

@@ -162,15 +162,13 @@ test.each(["require", "prefer", "verify-ca", ""])("targets add upgrades channel_
   expect(result.stderr).toBe("Warning: the collector can't do channel binding; it connects with TLS and full certificate verification; upgraded to sslmode=verify-full");
 });
 
-test.each(certErrors)("targets add refuses a TLS verification failure (%s) before saving", async (code) => {
+test.each(certErrors)("targets add falls back to sslmode=require with warning on TLS verification failure (%s)", async (code) => {
   const result = await run(credentials, `${conn}?sslmode=require&channel_binding=require`, async () => { throw Object.assign(new Error("certificate rejected"), { code }); });
-  expect(result.code).toBe(1);
+  expect(result.code).toBe(0);
   expect(result.stderr).toContain("sslrootcert=<CA file>");
   expect(result.stderr).toContain("sslmode=verify-full");
-  expect(result.stderr).toContain("removing channel_binding=require from the URL");
-  expect(result.stdout).not.toContain("added");
-  expect(requests).toEqual([]);
-  expect(readdirSync(dir)).toEqual([]);
+  expect(result.stderr).toContain("removed channel_binding and kept TLS (sslmode=require)");
+  expect(loadInstances(`${dir}/instances.yml`)[0].conn_str).toBe(`${conn}?sslmode=require`);
 });
 
 test("targets add verifies using the supplied CA and notes that the box needs it", async () => {
@@ -203,13 +201,15 @@ test.each(["login", "28P01", "3D000", "post-handshake"])("the real TLS probe acc
   } finally { connect.mockRestore(); end.mockRestore(); }
 });
 
-test("the real TLS probe refuses an unverified handshake and closes the client", async () => {
+test("the real TLS probe falls back to sslmode=require on an unverified handshake and closes the client", async () => {
   const connect = spyOn(Client.prototype, "connect").mockImplementation(async () => { throw Object.assign(new Error("self-signed"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }); });
   const end = spyOn(Client.prototype, "end").mockImplementation(async () => {});
   try {
     const result = await run({}, `${conn}?sslmode=require&channel_binding=require`, null);
+    expect(result.code).toBe(0);
     expect(result.stderr).toContain("sslrootcert=<CA file>");
-    expect(readdirSync(dir)).toEqual([]);
+    expect(result.stderr).toContain("removed channel_binding and kept TLS (sslmode=require)");
+    expect(loadInstances(`${dir}/instances.yml`)[0].conn_str).toBe(`${conn}?sslmode=require`);
     expect(end).toHaveBeenCalledTimes(1);
   } finally { connect.mockRestore(); end.mockRestore(); }
 });
@@ -227,14 +227,14 @@ test("the real TLS probe uses the CA file rather than the default roots", async 
   } finally { connect.mockRestore(); end.mockRestore(); }
 });
 
-test("the real TLS probe refuses a connection failure before the handshake", async () => {
+test("the real TLS probe falls back to sslmode=require on a connection failure before the handshake", async () => {
   const connect = spyOn(Client.prototype, "connect").mockImplementation(async () => { throw Object.assign(new Error("offline"), { code: "ECONNREFUSED" }); });
   const end = spyOn(Client.prototype, "end").mockImplementation(async () => {});
   try {
     const result = await run({}, `${conn}?sslmode=require&channel_binding=require`, null);
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain("removing channel_binding=require from the URL");
-    expect(readdirSync(dir)).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("removed channel_binding and kept TLS (sslmode=require)");
+    expect(loadInstances(`${dir}/instances.yml`)[0].conn_str).toBe(`${conn}?sslmode=require`);
     expect(end).toHaveBeenCalledTimes(1);
   } finally { connect.mockRestore(); end.mockRestore(); }
 });
@@ -248,11 +248,11 @@ test.each(["connection", "stream"])("the TLS probe preserves the connect error w
   const end = spyOn(Client.prototype, "end").mockImplementation(async () => {});
   try {
     const result = await run({}, `${conn}?sslmode=require&channel_binding=require`, null);
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(0);
     expect(result.stderr).toContain("certificate rejected before a stream was available");
     expect(result.stderr).not.toContain("TypeError");
     expect(result.stderr).not.toContain("undefined");
-    expect(readdirSync(dir)).toEqual([]);
+    expect(loadInstances(`${dir}/instances.yml`)[0].conn_str).toBe(`${conn}?sslmode=require`);
     expect(end).toHaveBeenCalledTimes(1);
   } finally { connect.mockRestore(); end.mockRestore(); }
 });

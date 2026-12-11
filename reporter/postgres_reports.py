@@ -308,7 +308,7 @@ def is_system_schema(name: Any) -> bool:
 
 class PostgresReportGenerator:
     # Default databases to always exclude
-    DEFAULT_EXCLUDED_DATABASES = {'template0', 'template1', 'rdsadmin', 'azure_maintenance', 'cloudsqladmin'}
+    DEFAULT_EXCLUDED_DATABASES = {'template0', 'template1', 'rdsadmin', 'azure_maintenance', 'cloudsqladmin', 'ubi_admin'}
 
     # F002 transaction ID / MultiXact wraparound severity policy. Kept in sync
     # with the express-mode implementation in cli/lib/checkup.ts (same-named

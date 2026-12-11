@@ -133,17 +133,17 @@ test("read-only commands work in a project directory they cannot write", () => {
   }
 });
 
-test("local-install refuses an unverified channel_binding=require URL before saving", () => {
+test("local-install falls back to TLS (sslmode=require) when an unverified channel_binding=require URL fails TLS verification", () => {
   const result = localInstall(`postgres://monitor:password@${hostname}:5432/postgres?sslmode=require&channel_binding=require`, { PGAI_TEST_TLS_VERIFY: "DEPTH_ZERO_SELF_SIGNED_CERT" });
-  expect(result.exitCode).toBe(1);
+  expect(result.stdout).toContain(`Monitoring target '${name}' added`);
   expect(result.stderr).toContain("certificate rejected in offline fixture");
   expect(result.stderr).not.toContain("TypeError");
   expect(result.stderr).not.toContain("undefined");
   expect(result.stderr).toContain("sslrootcert=<CA file>");
-  expect(result.stderr).toContain("removing channel_binding=require from the URL");
-  expect(loadInstances(`${projectDir}/instances.yml`)).toEqual([]);
-  expect(existsSync(`${projectDir}/host-metrics/clickhouse-${name}.yml`)).toBe(false);
-  expect(result.stdout).not.toContain("Step 3");
+  expect(result.stderr).toContain("removed channel_binding and kept TLS (sslmode=require)");
+  const saved = loadInstances(`${projectDir}/instances.yml`);
+  expect(saved).toHaveLength(1);
+  expect(saved[0].conn_str).toBe(`postgres://monitor:password@${hostname}:5432/postgres?sslmode=require`);
 });
 
 test("local-install tests the connection with the URL as typed, channel_binding included", () => {

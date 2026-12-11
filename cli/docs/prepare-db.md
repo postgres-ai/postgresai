@@ -102,10 +102,11 @@ The collector cannot do channel binding. `mon targets add`, `mon local-install -
 `sslmode=disable` or `allow`; keep `verify-full` with a warning; and upgrade `require`, `prefer`,
 `verify-ca` or unset to `verify-full` after testing certificate and hostname verification with
 Node's default trust store (or the CA file in `sslrootcert`). Authentication or other errors after
-a verified TLS handshake do not block the upgrade. If verification fails, provide
-`sslrootcert=<CA file>` with `sslmode=verify-full`, or explicitly accept the downgrade by removing
-`channel_binding=require`. Successful upgrades print the collector warning and
-`upgraded to sslmode=verify-full`. `channel_binding=prefer` or `disable` is removed with a note.
+a verified TLS handshake do not block the upgrade. If verification fails, the CLI warns, removes
+`channel_binding`, and keeps TLS (`sslmode=require` or the given `sslmode=verify-ca`); pass
+`sslrootcert=<CA file>` with `sslmode=verify-full` to verify the server certificate. Successful upgrades
+print the collector warning and `upgraded to sslmode=verify-full`. `channel_binding=prefer` or `disable`
+is removed with a note.
 
 Without `channel_binding=require`, `mon targets add` and `mon local-install --db-url` check a new
 URL that has no TLS parameters with a TLS handshake only. They save it with `sslmode=verify-full` when

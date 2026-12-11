@@ -506,7 +506,8 @@ export async function verifyCollectorTls(url: string): Promise<void> {
 export async function collectorConnection(url: string, verifyTls = verifyCollectorTls): Promise<{ url: string; note?: string }> {
   const binding = splitChannelBinding(url);
   const sslmode = extractSslmode(url);
-  if (binding.value === "require") {
+  const bindingMode = binding.value?.toLowerCase() ?? null;
+  if (bindingMode === "require") {
     if (sslmode === "disable" || sslmode === "allow") {
       throw new Error(`channel_binding=require needs TLS, but sslmode=${sslmode} is set`);
     }
@@ -514,12 +515,21 @@ export async function collectorConnection(url: string, verifyTls = verifyCollect
     if (sslmode !== "verify-full") {
       const u = new URL(collectorUrl);
       u.searchParams.set("sslmode", "verify-full");
-      collectorUrl = u.toString();
+      const upgradedUrl = u.toString();
       try {
-        await verifyTls(collectorUrl);
+        await verifyTls(upgradedUrl);
+        collectorUrl = upgradedUrl;
       } catch (err) {
         const why = err instanceof Error && err.message ? ` (${err.message})` : "";
-        throw new Error(`Could not verify the TLS certificate for channel_binding=require${why}. Provide sslrootcert=<CA file> with sslmode=verify-full, or explicitly accept the downgrade by removing channel_binding=require from the URL`);
+        const keptMode = sslmode === "verify-ca" ? "verify-ca" : "require";
+        const fallback = new URL(binding.uri);
+        if (sslmode !== "require" && sslmode !== "verify-ca") {
+          fallback.searchParams.set("sslmode", keptMode);
+        }
+        return {
+          url: fallback.toString(),
+          note: `the collector can't do channel binding and the server certificate could not be verified${why}; removed channel_binding and kept TLS (sslmode=${keptMode}). Provide sslrootcert=<CA file> with sslmode=verify-full to verify the certificate`,
+        };
       }
     }
     return { url: collectorUrl, note: "the collector can't do channel binding; it connects with TLS and full certificate verification" + (sslmode !== "verify-full" ? "; upgraded to sslmode=verify-full" : "") };

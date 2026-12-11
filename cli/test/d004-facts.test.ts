@@ -128,6 +128,30 @@ describe("D004 facts (the same as the reporter's D004 file)", () => {
     expect(obs.statements.entries).toBe(4800);
   });
 
+  test("skips internal managed-provider databases like ubi_admin without connecting", async () => {
+    const opened: string[] = [];
+    const previous = setA005OpenDatabase(async (_client, database) => {
+      opened.push(database);
+      if (database === "ubi_admin") throw new Error("FATAL: no pg_hba.conf entry for database \"ubi_admin\"");
+      return { ...d004Client({ "from pg_extension as e": [] }), end: async () => {} } as any;
+    });
+    try {
+      const obs = (await reportOf(d004Client({
+        "where d.datallowconn": [
+          { datname: "app", is_current: true, can_connect: true },
+          { datname: "other", is_current: false, can_connect: true },
+          { datname: "ubi_admin", is_current: false, can_connect: true },
+          { datname: "rdsadmin", is_current: false, can_connect: true },
+        ],
+      }))).observability;
+      expect(opened).toEqual(["other"]);
+      expect(Object.keys(obs.databases).sort()).toEqual(["app", "other"]);
+      expect(obs.databases.ubi_admin).toBeUndefined();
+    } finally {
+      setA005OpenDatabase(previous);
+    }
+  });
+
   test("no pg_stat_statements anywhere is said, never zero entries", async () => {
     const obs = (await reportOf(d004Client({ "from pg_extension as e": [], "where d.datallowconn": [
       { datname: "app", is_current: true, can_connect: true, roles_with_create: 0 }] }))).observability;

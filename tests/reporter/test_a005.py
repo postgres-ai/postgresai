@@ -74,6 +74,19 @@ class FakeConn:
         raise AssertionError(f"unexpected SQL: {sql[:60]}")
 
 
+def test_a005_skips_internal_managed_databases_like_ubi_admin():
+    opened = []
+    opener = fake_opener(
+        [("postgres", True), ("app1", True), ("ubi_admin", True), ("rdsadmin", True)],
+        fail={"ubi_admin": RuntimeError('FATAL: no pg_hba.conf entry for database "ubi_admin"')},
+        opened=opened,
+    )
+    res = a005.node_facts("postgresql://mon:pw@db:5432/postgres", opener=opener)
+    assert opened == ["postgres", "app1"]
+    assert sorted(res["data"]["databases"].keys()) == ["app1", "postgres"]
+    assert not any("Not read:" in c for c in res["data"]["conclusions"])
+
+
 def fake_opener(databases, *, fail=None, hashes=None, opened=None):
     """databases: [(name, can_connect)]; the first one is current. fail: {name: Exception}."""
     answers = {
