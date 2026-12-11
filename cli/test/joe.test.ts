@@ -1,5 +1,7 @@
 import { describe, test, expect, mock, afterEach, beforeEach, spyOn } from "bun:test";
+import { isUnknownRpcSignature } from "../lib/util";
 import {
+  addJoeQuery,
   startCommand,
   getCommandOutput,
   listProjects,
@@ -11,7 +13,9 @@ import {
   clientSidePlanFlags,
   formatProjectsTable,
   formatJoeOutput,
+  formatJoeOutputForLLM,
   formatJoeConsoleLine,
+  withJoePlanInsights,
   DEFAULT_BUDGET_MS,
   JOE_COMMANDS,
   DESCRIBE_VARIANTS,
@@ -1345,5 +1349,505 @@ describe("formatJoeConsoleLine (#1171)", () => {
       "javascript:alert(1)",
       "ftp://x/y",
     ]) expect(formatJoeConsoleLine({ console_url: v } as any)).toBeNull();
+  });
+});
+
+describe("pgprism insights integration in joe presentation", () => {
+  const richAnalyzeJson = [
+    {
+      Plan: {
+        "Node Type": "Sort",
+        "Startup Cost": 100.0,
+        "Total Cost": 200.0,
+        "Plan Rows": 10,
+        "Plan Width": 32,
+        "Actual Startup Time": 20.0,
+        "Actual Total Time": 35.0,
+        "Actual Rows": 3000,
+        "Actual Loops": 1,
+        "Sort Method": "external merge",
+        "Sort Space Used": 1024,
+        "Sort Space Type": "Disk",
+        "Shared Hit Blocks": 80,
+        "Shared Read Blocks": 20,
+        "Shared I/O Read Time": 5.0,
+        Plans: [
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "events",
+            "Startup Cost": 0.0,
+            "Total Cost": 50.0,
+            "Plan Rows": 10,
+            "Plan Width": 32,
+            "Actual Startup Time": 0.1,
+            "Actual Total Time": 18.0,
+            "Actual Rows": 3000,
+            "Actual Loops": 1,
+            "Shared Hit Blocks": 80,
+            "Shared Read Blocks": 20,
+            "Shared I/O Read Time": 5.0,
+          },
+        ],
+      },
+      "Planning Time": 0.3,
+      "Execution Time": 36.0,
+    },
+  ];
+
+  test("withJoePlanInsights attaches insights while preserving all JoeCommandOutput fields", () => {
+    const raw: JoeCommandOutput = {
+      command_id: "55",
+      status: "ok",
+      query: "select * from events order by id",
+      queryid: "9007199254740993",
+      plan_text: "Seq Scan on events",
+      plan_execution_text: "Sort ...",
+      plan_execution_json: richAnalyzeJson,
+      stats: "Time: 36 ms",
+      console_url: "https://console.example.com/c/55",
+      error: null,
+    };
+    const enriched = withJoePlanInsights(raw);
+    expect(enriched.command_id).toBe("55");
+    expect(enriched.queryid).toBe("9007199254740993");
+    expect(enriched.console_url).toBe("https://console.example.com/c/55");
+    expect(enriched.insights).toBeDefined();
+    expect(enriched.insights!.is_analyze).toBe(true);
+    expect(enriched.insights!.timing.execution_time_ms).toBe(36.0);
+    expect(enriched.insights!.timing.io_ms).toBeCloseTo(5.0, 2);
+    expect(enriched.insights!.buffers.total_blocks).toBe(100);
+    expect(enriched.insights!.buffers.hit_percent).toBeCloseTo(80, 1);
+    expect(enriched.insights!.hot_path_ids.length).toBeGreaterThan(0);
+    expect(enriched.insights!.by_relation[0]?.name).toBe("events");
+    expect(enriched.insights!.diagnostics.map((d) => d.code)).toContain("disk-spill");
+    expect(enriched.insights!.diagnostics.map((d) => d.code)).toContain("row-misestimate");
+  });
+
+  test("withJoePlanInsights leaves non-plan rows untouched", () => {
+    const raw: JoeCommandOutput = { command_id: "56", status: "ok", response: "CREATE INDEX", error: null };
+    const res = withJoePlanInsights(raw);
+    expect(res.insights).toBeUndefined();
+    expect(res).toEqual(raw);
+  });
+
+  test("formatJoeOutput includes Findings and timing/buffer insights", () => {
+    const text = formatJoeOutput({
+      command_id: "57",
+      status: "ok",
+      plan_execution_json: richAnalyzeJson,
+      error: null,
+    });
+    expect(text).toContain("insights:");
+    expect(text).toContain("Findings (");
+    expect(text).toContain("Spilled to temporary disk");
+    expect(text).toContain("80.0% hit");
+  });
+
+  test("formatJoeOutputForLLM renders Markdown summary for plans and null otherwise", () => {
+    const md = formatJoeOutputForLLM({
+      command_id: "58",
+      status: "ok",
+      plan_execution_json: richAnalyzeJson,
+      error: null,
+    });
+    expect(md).toContain("# PostgreSQL execution plan summary");
+    expect(md).toContain("Spilled to temporary disk");
+    expect(formatJoeOutputForLLM({ command_id: "59", status: "ok", response: "ok" })).toBeNull();
+  });
+});
+
+describe("addJoeQuery (joe_session_command_post)", () => {
+  const projectsPayload = [
+    { project_id: 12, alias: "main-db", name: "Main DB", joe_ready: false, tunnel: false, instance_id: null },
+  ];
+
+  test("uploads query + auto-detected EXPLAIN ANALYZE JSON with jsonToText conversion", async () => {
+    const planJson = JSON.stringify([
+      {
+        Plan: {
+          "Node Type": "Seq Scan",
+          "Relation Name": "users",
+          "Startup Cost": 0.0,
+          "Total Cost": 15.0,
+          "Plan Rows": 100,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 1.25,
+          "Actual Rows": 100,
+          "Actual Loops": 1,
+        },
+        "Planning Time": 0.1,
+        "Execution Time": 1.4,
+      },
+    ]);
+
+    const captured = installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json({ command_id: 901, command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/901" }),
+    });
+
+    const res = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT * FROM users",
+      plan: planJson,
+      comment: "baseline",
+    });
+
+    expect(res).toEqual({
+      command_id: "901",
+      command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/901",
+    });
+    const post = captured.find((c) => c.url.endsWith("/rpc/joe_session_command_post"));
+    expect(post).toBeDefined();
+    expect(post!.body.command).toBe("explain");
+    expect(post!.body.query).toBe("SELECT * FROM users");
+    expect(post!.body.plan_execution_json).toBe(planJson);
+    expect(String(post!.body.plan_execution_text)).toContain("Seq Scan on users");
+    expect(post!.body.plan_json).toBe("");
+    expect(post!.body.cmd_project_id).toBe("12");
+    expect(post!.body.comment).toBe("baseline");
+    expect(post!.body.context).toEqual({ source: "cli" });
+  });
+
+  test("auto-detects estimate-only JSON as plan_json + plan_text with command=plan", async () => {
+    const estimateJson = JSON.stringify([
+      { Plan: { "Node Type": "Seq Scan", "Relation Name": "orders", "Startup Cost": 0, "Total Cost": 40, "Plan Rows": 200, "Plan Width": 16 } },
+    ]);
+    const captured = installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () => json({ command_id: "902", command_link: "https://console.example.com/c/902" }),
+    });
+
+    await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "12",
+      query: "SELECT * FROM orders",
+      plan: estimateJson,
+    });
+
+    const post = captured.find((c) => c.url.endsWith("/rpc/joe_session_command_post"))!;
+    expect(post.body.command).toBe("plan");
+    expect(post.body.plan_json).toBe(estimateJson);
+    expect(String(post.body.plan_text)).toContain("Seq Scan on orders");
+    expect(post.body.plan_execution_json).toBe("");
+  });
+
+  test("sends pg_version and tables context in a single call", async () => {
+    const captured = installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () => json({ command_id: "903", command_link: "https://console.example.com/c/903" }),
+    });
+
+    const res = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT count(*) FROM users",
+      stats: "custom stats",
+      pgVersion: "16.4",
+      tables: [{ name: "public.users", reltuples: 100000, size: "16 MB" }],
+    });
+
+    expect(res.command_id).toBe("903");
+    const posts = captured.filter((c) => c.url.endsWith("/rpc/joe_session_command_post"));
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.pg_version).toBe("16.4");
+    expect(posts[0].body.context).toEqual({
+      source: "cli",
+      tables: [{ name: "public.users", reltuples: 100000, size: "16 MB" }],
+    });
+    expect(posts[0].body.stats).toBe("custom stats");
+  });
+
+  test("throws actionable upgrade error on 404/PGRST202 and 403/28000 (Either session_id or project context) without masking genuine 404/403 errors", async () => {
+    const unsupportedMsg =
+      "This Console API does not support 'joe add-query' yet. Deploy platform-all migration 20261207_joe_command_context (api/ release) first.";
+
+    const pgrstCaptured = installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json(
+          {
+            code: "PGRST202",
+            message:
+              "Could not find the v1.joe_session_command_post(cmd_org_id, cmd_project_id, command, comment, context, error, pg_version, ...) function in the schema cache",
+          },
+          404
+        ),
+    });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+        pgVersion: "16.4",
+      })
+    ).rejects.toThrow(unsupportedMsg);
+    expect(pgrstCaptured.filter((c) => c.url.endsWith("/rpc/joe_session_command_post"))).toHaveLength(1);
+
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json(
+          {
+            code: "PGRST202",
+            message: "Searched for the function v1.joe_session_command_post with parameters (cmd_project_id, ...)",
+          },
+          404
+        ),
+    });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+      })
+    ).rejects.toThrow(unsupportedMsg);
+
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json(
+          {
+            code: "28000",
+            message: "Either session_id or project context (cmd_project_id) must be provided.",
+          },
+          403
+        ),
+    });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+      })
+    ).rejects.toThrow(unsupportedMsg);
+
+    // Genuine PT404 and unrelated 403/28000 project errors must preserve original message.
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () => json({ code: "PT404", message: "Project not found" }, 404),
+    });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+      })
+    ).rejects.toThrow(/Project not found/);
+
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json(
+          {
+            code: "28000",
+            message: "Project does not exist or does not belong to the specified organization.",
+          },
+          403
+        ),
+    });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+      })
+    ).rejects.toThrow(/does not belong to the specified organization/);
+  });
+
+  test("packs raw \\d+ string into context.raw_context and constructs command_link from uiBaseUrl when server omits it", async () => {
+    const captured = installFetch({
+      projects_list: () => json(projectsPayload),
+      orgs_list: () => json([{ org_id: 7, alias: "acme", name: "Acme", is_active: true }]),
+      joe_session_command_post: () => json({ command_id: 904, command_link: "" }),
+    });
+
+    const res = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      uiBaseUrl: "https://console.example.com/",
+      project: "main-db",
+      query: "SELECT * FROM users",
+      tables: 'Table "public.users"\n Column | Type',
+    });
+
+    const post = captured.find((c) => c.url.endsWith("/rpc/joe_session_command_post"))!;
+    expect(post.body.context).toEqual({
+      source: "cli",
+      tables: [],
+      raw_context: 'Table "public.users"\n Column | Type',
+    });
+    expect(res).toEqual({
+      command_id: "904",
+      command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/904",
+    });
+  });
+
+  test("normalizes legacy server command_link missing /projects/ and /sessions/", async () => {
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json({ command_id: 905, command_link: "https://console.example.com/acme/Main DB/manual/commands/905" }),
+    });
+
+    const resNoUi = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT 1",
+    });
+    expect(resNoUi).toEqual({
+      command_id: "905",
+      command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/905",
+    });
+
+    const resWithUi = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      uiBaseUrl: "https://console.example.com/",
+      project: "main-db",
+      query: "SELECT 1",
+    });
+    expect(resWithUi).toEqual({
+      command_id: "905",
+      command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/905",
+    });
+
+    // Relative legacy path and 1-segment legacy path (missing project name) also normalize.
+    installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () =>
+        json({ command_id: 906, command_link: "/acme/manual/commands/906" }),
+    });
+    const resOneSeg = await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      uiBaseUrl: "https://console.example.com",
+      project: "main-db",
+      query: "SELECT 1",
+    });
+    expect(resOneSeg).toEqual({
+      command_id: "906",
+      command_link: "https://console.example.com/acme/projects/main-db/sessions/manual/commands/906",
+    });
+  });
+
+  test("rejects invalid JSON/text/psql-framed plans or missing query before any network call", async () => {
+    const captured = installFetch({ projects_list: () => json(projectsPayload) });
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+        plan: "{broken json",
+      })
+    ).rejects.toThrow(/Invalid plan JSON/);
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+        plan: "hello world",
+      })
+    ).rejects.toThrow(/Invalid EXPLAIN plan/);
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+        plan: [
+          "+----------------------------------------------------------+",
+          "|                        QUERY PLAN                        |",
+          "+----------------------------------------------------------+",
+          "| Seq Scan on users  (cost=0.00..15.00 rows=100 width=32)  |",
+          "+----------------------------------------------------------+",
+          "(1 row)",
+        ].join("\n"),
+      })
+    ).rejects.toThrow(/Invalid EXPLAIN plan/);
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "SELECT 1",
+        plan: [
+          " QUERY PLAN",
+          "------------",
+          " [ +",
+          '   {"Plan": {"Node Type": "Result"}}',
+          " ]",
+          "(1 row)",
+        ].join("\n"),
+      })
+    ).rejects.toThrow(/Invalid EXPLAIN plan/);
+    await expect(
+      addJoeQuery({
+        apiKey: "k",
+        apiBaseUrl: BASE,
+        project: "main-db",
+        query: "   ",
+      })
+    ).rejects.toThrow(/query is required/);
+    expect(captured).toHaveLength(0);
+  });
+
+  test("tags context.source with default 'cli' or explicit source even when tables/raw_context are omitted", async () => {
+    const captured = installFetch({
+      projects_list: () => json(projectsPayload),
+      joe_session_command_post: () => json({ command_id: "907", command_link: "https://console.example.com/c/907" }),
+    });
+
+    await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT 1",
+    });
+    await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT 2",
+      source: "agent",
+    });
+    await addJoeQuery({
+      apiKey: "k",
+      apiBaseUrl: BASE,
+      project: "main-db",
+      query: "SELECT 3",
+      source: "console",
+    });
+
+    const posts = captured.filter((c) => c.url.endsWith("/rpc/joe_session_command_post"));
+    expect(posts).toHaveLength(3);
+    expect(posts[0].body.context).toEqual({ source: "cli" });
+    expect(posts[1].body.context).toEqual({ source: "agent" });
+    expect(posts[2].body.context).toEqual({ source: "console" });
+  });
+});
+
+describe("isUnknownRpcSignature", () => {
+  test("matches PGRST202 signature errors even when message omits 'Could not find ... function'", () => {
+    const body = JSON.stringify({
+      code: "PGRST202",
+      message: "Searched for the function v1.joe_command_run with parameters (command_id, session_id)",
+    });
+    expect(isUnknownRpcSignature(404, body, "joe_command_run")).toBe(true);
+    expect(isUnknownRpcSignature(404, body, "joe_session_command_post")).toBe(false);
+    expect(isUnknownRpcSignature(403, body, "joe_command_run")).toBe(false);
   });
 });

@@ -21,16 +21,25 @@ import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PE
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, renderMarkdownForTerminal, parseFlexibleDate, formatReportsForTerminal, type ReportKind } from "../lib/reports";
 import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, planArg, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
 import {
+  addJoeQuery,
   executeJoeCommand,
   listProjects,
   getCommandOutput,
   formatJoeOutput,
+  formatJoeOutputForLLM,
   formatJoeConsoleLine,
   formatProjectsTable,
+  withJoePlanInsights,
   DEFAULT_BUDGET_MS,
   type JoeCommand,
+  type JoeCommandOutput,
   type ExecuteJoeOutcome,
 } from "../lib/joe";
+import {
+  analyzeExplainPlan,
+  formatPlanForLLM,
+  formatPlanInsightsText,
+} from "../lib/plan-analysis";
 import { registerMcpInstall } from "../lib/mcp-install";
 import {
   resolveDblabInstanceId,
@@ -9837,6 +9846,7 @@ interface JoeCliOpts {
   variant?: string;
   debug?: boolean;
   json?: boolean;
+  llm?: boolean;
   // DBLab 5 embedded-Joe route (lib/dblab-v5-commands): any of these sends the
   // verb to the engine API instead of the Platform Joe rpcs.
   engineUrl?: string;
@@ -9847,7 +9857,41 @@ interface JoeCliOpts {
   nonInteractive?: boolean;
 }
 
-function printJoeOutcome(outcome: ExecuteJoeOutcome, json: boolean, budgetMs?: number): void {
+async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    if (typeof chunk === "string") {
+      chunks.push(Buffer.from(chunk, "utf8"));
+    } else if (Buffer.isBuffer(chunk)) {
+      chunks.push(chunk);
+    } else {
+      chunks.push(Buffer.from(chunk as Uint8Array));
+    }
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function readArgOrFile(value: string, label: string): string {
+  if (value.startsWith("@")) {
+    const filePath = value.slice(1);
+    if (!filePath) {
+      throw new Error(`${label}: expected file path after '@'`);
+    }
+    if (filePath === "-") {
+      throw new Error(`${label}: '-' stdin is not supported for @file; pass a file path`);
+    }
+    return fs.readFileSync(filePath, "utf8");
+  }
+  return value;
+}
+
+function printJoeOutcome(
+  outcome: ExecuteJoeOutcome,
+  opts: { json?: boolean; llm?: boolean },
+  budgetMs?: number
+): void {
+  const json = !!opts.json;
+  const llm = !!opts.llm;
   // The expiry hint reports the ACTUAL effective budget, which the run reports
   // because it is not always the caller's: an enqueued command gets the window
   // the platform holds its slot for. `budgetMs` is the fallback for a caller
@@ -9889,8 +9933,12 @@ function printJoeOutcome(outcome: ExecuteJoeOutcome, json: boolean, budgetMs?: n
       process.exitCode = 1;
       return;
     }
-    if (json) console.log(JSON.stringify(output, null, 2));
-    else {
+    if (json) {
+      console.log(JSON.stringify(withJoePlanInsights(output), null, 2));
+    } else if (llm) {
+      const markdown = formatJoeOutputForLLM(output);
+      console.log(markdown ?? formatJoeOutput(output));
+    } else {
       console.log(`command ${outcome.commandId} · ok`);
       // The Console permalink sits right under the header (#1171).
       const link = formatJoeConsoleLine(output);
@@ -9902,7 +9950,7 @@ function printJoeOutcome(outcome: ExecuteJoeOutcome, json: boolean, budgetMs?: n
   }
 
   // Terminal error.
-  if (json && output) console.log(JSON.stringify(output, null, 2));
+  if (json && output) console.log(JSON.stringify(withJoePlanInsights(output), null, 2));
   console.error(`command ${outcome.commandId} error: ${output?.error ?? "command failed"}`);
   // On the error's own stream, so stdout stays results-only. With --json the
   // link is already in the object on stdout.
@@ -9921,6 +9969,9 @@ async function runJoeCli(
     return;
   }
   try {
+    if (opts.json && opts.llm) {
+      throw new Error("Choose either --json or --llm, not both.");
+    }
     const rootOpts = program.opts<CliOptions>();
     const cfg = config.readConfig();
     const { apiKey } = getConfig(rootOpts);
@@ -9956,7 +10007,7 @@ async function runJoeCli(
       debug: !!opts.debug,
     });
 
-    printJoeOutcome(outcome, !!opts.json, budgetMs);
+    printJoeOutcome(outcome, { json: !!opts.json, llm: !!opts.llm }, budgetMs);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(message);
@@ -9977,6 +10028,48 @@ function withJoeOptions(cmd: import("commander").Command): import("commander").C
     .option("--json", "output raw JSON");
 }
 
+// Offline local EXPLAIN plan analyzer (no auth, no network calls).
+const planCmd = program
+  .command("plan")
+  .description("offline PostgreSQL EXPLAIN plan analysis (pgprism — no login or network)");
+
+planCmd
+  .command("analyze [file]")
+  .description("analyze a PostgreSQL EXPLAIN or EXPLAIN ANALYZE plan from a file or stdin (offline)")
+  .option("--json", "output structured JSON insights")
+  .option("--llm", "output LLM-friendly Markdown summary")
+  .action(async (file: string | undefined, opts: { json?: boolean; llm?: boolean }) => {
+    try {
+      if (opts.json && opts.llm) {
+        throw new Error("Choose either --json or --llm, not both.");
+      }
+      let raw: string;
+      if (file !== undefined && file !== "-") {
+        raw = fs.readFileSync(file, "utf8");
+      } else if (file === undefined && process.stdin.isTTY) {
+        throw new Error(
+          "Provide a plan file path or pipe EXPLAIN output on stdin (e.g. pgai plan analyze plan.json, or psql ... | pgai plan analyze -)."
+        );
+      } else {
+        raw = await readStdinText();
+      }
+      if (!raw.trim()) {
+        throw new Error("Plan input is empty");
+      }
+      if (opts.json) {
+        console.log(JSON.stringify(analyzeExplainPlan(raw), null, 2));
+      } else if (opts.llm) {
+        console.log(formatPlanForLLM(raw));
+      } else {
+        console.log(formatPlanInsightsText(raw));
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(message);
+      process.exitCode = 1;
+    }
+  });
+
 /** DBLab 5 engine route for plan/explain/exec/reset (embedded Joe; lib/dblab-v5-commands). */
 function withJoeV5Options(cmd: import("commander").Command): import("commander").Command {
   return cmd
@@ -9991,7 +10084,8 @@ const joe = program
   .command("joe")
   .description(
     "Joe — plan/EXPLAIN/exec queries on ephemeral DBLab clones. " +
-      "All subcommands except 'result' require --project <id|alias> or --instance-id <id>. " +
+      "All subcommands except 'result' and 'add-query' require --project <id|alias> or --instance-id <id>; " +
+      "'add-query' requires --project; 'result' requires neither. " +
       "DBLab 5 embedded Joe: --engine-url <url> (or DBLAB_ENGINE_URL) on plan/explain/exec/reset, plus sessions, " +
       "switch, history; 'format' works offline."
   );
@@ -9999,14 +10093,18 @@ const joe = program
 withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("plan <sql>"))
     .description("plan a query (EXPLAIN, plan-only — no execution; the fast/safe default)")
-).option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")).action(async (sql: string, opts: JoeCliOpts) => {
+    .option("--llm", "output LLM-friendly Markdown summary (pgprism)")
+    .option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")
+)).action(async (sql: string, opts: JoeCliOpts) => {
   await runJoeCli("plan", sql, opts);
 });
 
 withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("explain <sql>"))
     .description("EXPLAIN + EXPLAIN ANALYZE a query (EXECUTES on the ephemeral clone)")
-).option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")).action(async (sql: string, opts: JoeCliOpts) => {
+    .option("--llm", "output LLM-friendly Markdown summary (pgprism)")
+    .option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")
+)).action(async (sql: string, opts: JoeCliOpts) => {
   await runJoeCli("explain", sql, opts);
 });
 
@@ -10061,8 +10159,12 @@ withOrgOptions(joe.command("result <commandId>"))
   .description("fetch a Joe command's output by id (resume a budget-expired one-shot)")
   .option("--debug", "enable debug output")
   .option("--json", "output raw JSON")
-  .action(async (commandId: string, opts: { debug?: boolean; json?: boolean }) => {
+  .option("--llm", "output LLM-friendly Markdown summary (pgprism)")
+  .action(async (commandId: string, opts: { debug?: boolean; json?: boolean; llm?: boolean }) => {
     try {
+      if (opts.json && opts.llm) {
+        throw new Error("Choose either --json or --llm, not both.");
+      }
       const rootOpts = program.opts<CliOptions>();
       const cfg = config.readConfig();
       const { apiKey } = getConfig(rootOpts);
@@ -10074,7 +10176,7 @@ withOrgOptions(joe.command("result <commandId>"))
       const { apiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
       const output = await getCommandOutput({ apiKey, apiBaseUrl, commandId, debug: !!opts.debug });
       if (opts.json) {
-        console.log(JSON.stringify(output, null, 2));
+        console.log(JSON.stringify(withJoePlanInsights(output), null, 2));
         // Same exit contract as the human output and the one-shot path
         // (printJoeOutcome): only `ok` is a result — scripts consuming --json
         // must not proceed on `pending`/`error`.
@@ -10084,6 +10186,11 @@ withOrgOptions(joe.command("result <commandId>"))
         return;
       }
       if (output.status === "ok") {
+        if (opts.llm) {
+          const markdown = formatJoeOutputForLLM(output);
+          console.log(markdown ?? formatJoeOutput(output));
+          return;
+        }
         console.log(`command ${output.command_id} · ok`);
         const link = formatJoeConsoleLine(output);
         if (link) console.log(link);
@@ -10104,6 +10211,83 @@ withOrgOptions(joe.command("result <commandId>"))
       process.exitCode = 1;
     }
   });
+
+withOrgOptions(joe.command("add-query"))
+  .description("upload a query, optional EXPLAIN/ANALYZE plan, stats, and table context to Console")
+  .requiredOption("--query <sql|@file>", "SQL query text or @file path")
+  .option("--plan <plan|@file>", "EXPLAIN / EXPLAIN ANALYZE output (JSON or text) or @file path")
+  .option("--stats <text|@file>", "optional execution stats or context text, or @file path")
+  .option("--pg-version <ver>", "optional PostgreSQL version (e.g. 16.4)")
+  .option("--tables-json <json|@file>", "table metadata JSON array or raw \\d+ output, or @file path")
+  .option("--comment <text>", "optional comment")
+  .option("--project <id|alias>", "target project by numeric id or alias/name")
+  .option("--debug", "enable debug output")
+  .option("--json", "output raw JSON")
+  .action(
+    async (opts: {
+      query: string;
+      plan?: string;
+      stats?: string;
+      pgVersion?: string;
+      tablesJson?: string;
+      comment?: string;
+      project?: string;
+      debug?: boolean;
+      json?: boolean;
+    }) => {
+      try {
+        const rootOpts = program.opts<CliOptions>();
+        const cfg = config.readConfig();
+        const { apiKey } = getConfig(rootOpts);
+        if (!apiKey) {
+          console.error("API key is required. Run 'pgai auth' first or set --api-key.");
+          process.exitCode = 1;
+          return;
+        }
+        const projectRef = (opts.project ?? cfg.defaultProject ?? "").toString().trim();
+        if (!projectRef) {
+          console.error("Specify --project <id|alias>.");
+          process.exitCode = 1;
+          return;
+        }
+        const query = readArgOrFile(opts.query, "--query");
+        const plan = opts.plan !== undefined ? readArgOrFile(opts.plan, "--plan") : undefined;
+        const stats = opts.stats !== undefined ? readArgOrFile(opts.stats, "--stats") : undefined;
+        const tables = opts.tablesJson !== undefined ? readArgOrFile(opts.tablesJson, "--tables-json") : undefined;
+        const { apiBaseUrl, uiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+
+        const result = await addJoeQuery({
+          apiKey,
+          apiBaseUrl,
+          uiBaseUrl,
+          project: projectRef,
+          query,
+          plan,
+          stats,
+          comment: opts.comment,
+          pgVersion: opts.pgVersion,
+          tables,
+          orgId: configOrgIdForBody(apiKey, cfg.orgId),
+          orgScope: getActiveOrgScope(),
+          debug: !!opts.debug,
+        });
+
+        if (opts.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(`added command ${result.command_id}`);
+          const linkLine = result.command_link
+            ? formatJoeConsoleLine({ console_url: result.command_link } as JoeCommandOutput)
+            : null;
+          if (linkLine) console.log(linkLine);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(message);
+        process.exitCode = 1;
+      }
+    }
+  );
 
 // Org-level discovery — a general postgresai command, NOT a Joe endpoint.
 withOrgOptions(program.command("projects"))

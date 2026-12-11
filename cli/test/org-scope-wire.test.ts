@@ -29,7 +29,7 @@ import {
 } from "../lib/org-scope";
 import { GLOBAL_TOKEN_PREFIX } from "../lib/config";
 import { fetchReports } from "../lib/reports";
-import { listProjects, startCommand } from "../lib/joe";
+import { listProjects, startCommand, addJoeQuery } from "../lib/joe";
 import { listClones, createClone } from "../lib/dblab";
 import { verifyApiKey, createCheckupReport } from "../lib/checkup-api";
 import { uploadFile } from "../lib/storage";
@@ -86,6 +86,7 @@ const ORG_AGNOSTIC_COMMANDS = [
   "mon update",
   "mon update-config",
   "orgs create",
+  "plan analyze",
   "prepare-db",
   "promql",
   "set-default-project",
@@ -163,6 +164,30 @@ describe("the org header reaches the wire", () => {
     const cap = captureFetch(JSON.stringify("12345"));
     await startCommand({ apiKey: GLOBAL_TOKEN, apiBaseUrl: API_BASE, instanceId: "7", command: "plan select 1" });
     expect(cap.headers()[ORG_ALIAS_HEADER]).toBe("acme");
+  });
+
+  test("joe: addJoeQuery emits the org header on projects_list and joe_session_command_post", async () => {
+    const seenHeaders: Array<{ url: string; headers: Record<string, string> }> = [];
+    globalThis.fetch = mock((url: string, options: RequestInit) => {
+      seenHeaders.push({ url: String(url), headers: (options.headers as Record<string, string>) ?? {} });
+      if (String(url).endsWith("/rpc/projects_list")) {
+        return Promise.resolve(new Response(JSON.stringify([{ project_id: 12, alias: "app", name: "App" }]), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ command_id: "99", command_link: "https://console.example/99" }), { status: 200 }));
+    }) as unknown as typeof fetch;
+
+    await addJoeQuery({
+      apiKey: GLOBAL_TOKEN,
+      apiBaseUrl: API_BASE,
+      project: "app",
+      query: "SELECT 1",
+      orgScope: { id: 5225, source: "--org-id" },
+    });
+
+    expect(seenHeaders).toHaveLength(2);
+    for (const req of seenHeaders) {
+      expect(req.headers[ORG_ID_HEADER]).toBe("5225");
+    }
   });
 
   test("dblab: a dblab_api_call carries the org header", async () => {

@@ -243,12 +243,12 @@ export function isRetryableHttpStatus(status: number): boolean {
 export function isUnknownRpcSignature(status: number, text: string, rpc: string): boolean {
   if (status !== 404) return false;
   try {
-    const parsed = JSON.parse(text) as { message?: unknown };
-    return (
-      typeof parsed.message === "string" &&
-      /Could not find the .* function/.test(parsed.message) &&
-      parsed.message.includes(`${rpc}(`)
-    );
+    const parsed = JSON.parse(text) as { code?: unknown; message?: unknown };
+    if (typeof parsed.message !== "string") return false;
+    if (/Could not find the .* function/.test(parsed.message) && parsed.message.includes(`${rpc}(`)) {
+      return true;
+    }
+    return parsed.code === "PGRST202" && parsed.message.includes(rpc);
   } catch {
     return false;
   }

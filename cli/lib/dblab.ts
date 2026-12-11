@@ -47,7 +47,7 @@ import {
   SLOW_ANSWER_MS,
 } from "./util";
 import { listProjects, isNumericProjectRef, type ProjectListItem } from "./joe";
-import { buildAuthHeaders } from "./org-scope";
+import { buildAuthHeaders, type OrgScope } from "./org-scope";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -58,6 +58,7 @@ interface DblabCommon {
   apiBaseUrl: string;
   /** Resolved DBLab instance id (see `resolveDblabInstanceId`). */
   instanceId: string;
+  orgScope?: OrgScope;
   debug?: boolean;
 }
 
@@ -77,6 +78,7 @@ export interface ResolveDblabInstanceParams {
   project: string;
   /** Optional org scope (narrows the projects listing). */
   orgId?: number;
+  orgScope?: OrgScope;
   debug?: boolean;
 }
 
@@ -90,7 +92,7 @@ export interface ResolveDblabInstanceParams {
  * 64-bit id survives without JS number-precision loss.
  */
 export async function resolveDblabInstanceId(params: ResolveDblabInstanceParams): Promise<string> {
-  const { apiKey, apiBaseUrl, orgId, debug } = params;
+  const { apiKey, apiBaseUrl, orgId, orgScope, debug } = params;
   if (!apiKey) {
     throw new Error("API key is required");
   }
@@ -101,7 +103,7 @@ export async function resolveDblabInstanceId(params: ResolveDblabInstanceParams)
 
   let projects: ProjectListItem[];
   try {
-    projects = await listProjects({ apiKey, apiBaseUrl, orgId, debug });
+    projects = await listProjects({ apiKey, apiBaseUrl, orgId, orgScope, debug });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to resolve project's DBLab instance: ${message}`);
@@ -147,6 +149,7 @@ interface DblabApiCallParams {
   /** Optional request body (mutations only), forwarded as a nested JSON object. */
   data?: Record<string, unknown>;
   operation: string;
+  orgScope?: OrgScope;
   debug?: boolean;
   /** Every engine 4xx for this call is pre-change validation (clone create), so it may say nothing changed. */
   refusalChangesNothing?: boolean;
@@ -162,17 +165,17 @@ interface DblabApiCallParams {
 async function postDblabRpc(
   rpc: string,
   bodyObj: Record<string, unknown>,
-  params: { apiKey: string; apiBaseUrl: string; operation: string; debug?: boolean }
+  params: { apiKey: string; apiBaseUrl: string; operation: string; orgScope?: OrgScope; debug?: boolean }
 ): Promise<{ response: Response; text: string }> {
-  const { apiKey, apiBaseUrl, operation, debug } = params;
+  const { apiKey, apiBaseUrl, operation, orgScope, debug } = params;
   const base = normalizeBaseUrl(apiBaseUrl);
   const url = new URL(`${base}/rpc/${rpc}`);
   const body = JSON.stringify(bodyObj);
 
-  // Org selector rides via buildAuthHeaders' activeOrgScope fallback (resolved
-  // once in the CLI preAction hook), so every call — including the role-gated
-  // DELETEs and every poll below — carries x-pgai-org under a global token.
-  const headers: Record<string, string> = buildAuthHeaders(apiKey);
+  // Org selector rides via buildAuthHeaders (explicit orgScope first, else
+  // activeOrgScope fallback resolved in the CLI preAction hook), so every call
+  // — including the role-gated DELETEs and every poll below — carries x-pgai-org.
+  const headers: Record<string, string> = buildAuthHeaders(apiKey, orgScope);
 
   if (debug) {
     const tokenDigest = apiKey ? `sha256:${createHash("sha256").update(apiKey).digest("hex").slice(0, 8)}` : "";
@@ -359,7 +362,7 @@ type DblabPollOutcome =
 async function pollDblabCallOnce(
   jobIdRaw: string,
   jobId: string,
-  params: { apiKey: string; apiBaseUrl: string; operation: string; debug?: boolean }
+  params: { apiKey: string; apiBaseUrl: string; operation: string; orgScope?: OrgScope; debug?: boolean }
 ): Promise<DblabPollOutcome> {
   const { operation } = params;
   const advice = dblabNotResentAdvice(jobId);
@@ -412,6 +415,7 @@ export async function awaitDblabCall<T>(
     apiKey: string;
     apiBaseUrl: string;
     operation: string;
+    orgScope?: OrgScope;
     debug?: boolean;
     refusalChangesNothing?: boolean;
     sleep?: (ms: number) => Promise<void>;
@@ -540,7 +544,7 @@ export async function awaitDblabCall<T>(
  */
 async function enqueueDblabCall(
   bodyObj: Record<string, unknown>,
-  params: { apiKey: string; apiBaseUrl: string; operation: string; debug?: boolean },
+  params: { apiKey: string; apiBaseUrl: string; operation: string; orgScope?: OrgScope; debug?: boolean },
   isWrite: boolean
 ): Promise<{ response: Response; text: string }> {
   try {
@@ -568,7 +572,7 @@ async function enqueueDblabCall(
  * answers synchronously as before.
  */
 async function callDblabApi<T>(params: DblabApiCallParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, action, method, data, operation, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, action, method, data, operation, orgScope, debug } = params;
   if (!apiKey) {
     throw new Error("API key is required");
   }
@@ -589,7 +593,7 @@ async function callDblabApi<T>(params: DblabApiCallParams): Promise<T> {
   // platform refuses a job-backed instance with PT426 rather than returning one,
   // because a client that treats any 2xx as the engine's reply would render the
   // handle as a successful result.
-  const rpcParams = { apiKey, apiBaseUrl, operation, debug, refusalChangesNothing: params.refusalChangesNothing };
+  const rpcParams = { apiKey, apiBaseUrl, operation, orgScope, debug, refusalChangesNothing: params.refusalChangesNothing };
   // A GET changes nothing, so only a write needs the "it may have landed" line.
   const isWrite = method.toLowerCase() !== "get";
   let { response, text } = await enqueueDblabCall(
@@ -703,7 +707,7 @@ export interface CreateCloneParams extends DblabCommon {
 
 /** Create a thin clone — `/clone` POST (Console `createClone`). */
 export async function createClone<T = unknown>(params: CreateCloneParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, cloneId, branch, snapshotId, dbUser, dbPassword, isProtected, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, cloneId, branch, snapshotId, dbUser, dbPassword, isProtected, orgScope, debug } = params;
   const data: Record<string, unknown> = { protected: Boolean(isProtected) };
   if (cloneId) data.id = cloneId;
   if (branch) data.branch = branch;
@@ -712,7 +716,7 @@ export async function createClone<T = unknown>(params: CreateCloneParams): Promi
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: "/clone", method: "post", data,
-    operation: "Failed to create clone", debug,
+    operation: "Failed to create clone", orgScope, debug,
     // Every DLE createClone 4xx is request validation, before anything is made.
     refusalChangesNothing: true,
   });
@@ -720,11 +724,11 @@ export async function createClone<T = unknown>(params: CreateCloneParams): Promi
 
 /** List clones — `/clones` GET. */
 export async function listClones<T = unknown>(params: DblabCommon): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, orgScope, debug } = params;
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: "/clones", method: "get",
-    operation: "Failed to list clones", debug,
+    operation: "Failed to list clones", orgScope, debug,
   });
 }
 
@@ -734,12 +738,12 @@ export interface CloneIdParams extends DblabCommon {
 
 /** Get a clone's status — `/clone/<id>` GET (Console `getClone`). */
 export async function getClone<T = unknown>(params: CloneIdParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, cloneId, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, cloneId, orgScope, debug } = params;
   if (!cloneId) throw new Error("cloneId is required");
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: `/clone/${encodeURIComponent(cloneId)}`, method: "get",
-    operation: "Failed to get clone", debug,
+    operation: "Failed to get clone", orgScope, debug,
   });
 }
 
@@ -752,25 +756,25 @@ export interface ResetCloneParams extends CloneIdParams {
 
 /** Reset a clone to a pristine snapshot — `/clone/<id>/reset` POST (Console `resetClone`). */
 export async function resetClone<T = unknown>(params: ResetCloneParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, cloneId, snapshotId, latest, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, cloneId, snapshotId, latest, orgScope, debug } = params;
   if (!cloneId) throw new Error("cloneId is required");
   const data: Record<string, unknown> = { latest: latest ?? !snapshotId };
   if (snapshotId) data.snapshotID = snapshotId;
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: `/clone/${encodeURIComponent(cloneId)}/reset`, method: "post", data,
-    operation: "Failed to reset clone", debug,
+    operation: "Failed to reset clone", orgScope, debug,
   });
 }
 
 /** Destroy a clone — `/clone/<id>` DELETE (Console `destroyClone`). */
 export async function destroyClone<T = unknown>(params: CloneIdParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, cloneId, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, cloneId, orgScope, debug } = params;
   if (!cloneId) throw new Error("cloneId is required");
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: `/clone/${encodeURIComponent(cloneId)}`, method: "delete",
-    operation: "Failed to destroy clone", debug,
+    operation: "Failed to destroy clone", orgScope, debug,
   });
 }
 
@@ -780,11 +784,11 @@ export async function destroyClone<T = unknown>(params: CloneIdParams): Promise<
 
 /** List branches — `/branches` GET (Console `getBranches`). */
 export async function listBranches<T = unknown>(params: DblabCommon): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, orgScope, debug } = params;
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: "/branches", method: "get",
-    operation: "Failed to list branches", debug,
+    operation: "Failed to list branches", orgScope, debug,
   });
 }
 
@@ -798,7 +802,7 @@ export interface CreateBranchParams extends DblabCommon {
 
 /** Create a branch — `/branch` POST (Console `createBranch`). */
 export async function createBranch<T = unknown>(params: CreateBranchParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, branchName, baseBranch, snapshotId, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, branchName, baseBranch, snapshotId, orgScope, debug } = params;
   if (!branchName) throw new Error("branchName is required");
   const data: Record<string, unknown> = { branchName };
   if (baseBranch) data.baseBranch = baseBranch;
@@ -806,7 +810,7 @@ export async function createBranch<T = unknown>(params: CreateBranchParams): Pro
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: "/branch", method: "post", data,
-    operation: "Failed to create branch", debug,
+    operation: "Failed to create branch", orgScope, debug,
   });
 }
 
@@ -816,23 +820,23 @@ export interface BranchNameParams extends DblabCommon {
 
 /** Delete a branch — `/branch/<name>` DELETE (Console `deleteBranch`). */
 export async function deleteBranch<T = unknown>(params: BranchNameParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, branchName, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, branchName, orgScope, debug } = params;
   if (!branchName) throw new Error("branchName is required");
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: `/branch/${encodeURIComponent(branchName)}`, method: "delete",
-    operation: "Failed to delete branch", debug,
+    operation: "Failed to delete branch", orgScope, debug,
   });
 }
 
 /** List a branch's snapshot log — `/branch/<name>/log` GET (Console `getSnapshotList`). */
 export async function branchLog<T = unknown>(params: BranchNameParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, branchName, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, branchName, orgScope, debug } = params;
   if (!branchName) throw new Error("branchName is required");
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: `/branch/${encodeURIComponent(branchName)}/log`, method: "get",
-    operation: "Failed to fetch branch log", debug,
+    operation: "Failed to fetch branch log", orgScope, debug,
   });
 }
 
@@ -849,7 +853,7 @@ export interface ListSnapshotsParams extends DblabCommon {
 
 /** List snapshots — `/snapshots[?branch=&dataset=]` GET (Console `getSnapshots`). */
 export async function listSnapshots<T = unknown>(params: ListSnapshotsParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, branchName, dataset, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, branchName, dataset, orgScope, debug } = params;
   const qs = new URLSearchParams();
   const branch = branchName?.trim();
   if (branch) qs.append("branch", branch);
@@ -858,7 +862,7 @@ export async function listSnapshots<T = unknown>(params: ListSnapshotsParams): P
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action, method: "get",
-    operation: "Failed to list snapshots", debug,
+    operation: "Failed to list snapshots", orgScope, debug,
   });
 }
 
@@ -871,14 +875,14 @@ export interface CreateSnapshotParams extends DblabCommon {
 
 /** Create a snapshot from a clone — `/branch/snapshot` POST (Console `createSnapshot`). */
 export async function createSnapshot<T = unknown>(params: CreateSnapshotParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, cloneId, message, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, cloneId, message, orgScope, debug } = params;
   if (!cloneId) throw new Error("cloneId is required");
   const data: Record<string, unknown> = { cloneID: cloneId };
   if (message) data.message = message;
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action: "/branch/snapshot", method: "post", data,
-    operation: "Failed to create snapshot", debug,
+    operation: "Failed to create snapshot", orgScope, debug,
   });
 }
 
@@ -896,7 +900,7 @@ export interface DestroySnapshotParams extends DblabCommon {
  * `@`→`%40`, which the engine rejects with 400 `invalid snapshot name given`
  * (verified live against DBLab CE 4.1.3). */
 export async function destroySnapshot<T = unknown>(params: DestroySnapshotParams): Promise<T> {
-  const { apiKey, apiBaseUrl, instanceId, snapshotId, force, debug } = params;
+  const { apiKey, apiBaseUrl, instanceId, snapshotId, force, orgScope, debug } = params;
   if (!snapshotId) throw new Error("snapshotId is required");
   // DBLab expects the multi-segment ZFS snapshot name verbatim, but it is also
   // part of a URL. Restrict it to ZFS/path characters so a CLI caller cannot
@@ -914,7 +918,7 @@ export async function destroySnapshot<T = unknown>(params: DestroySnapshotParams
   return callDblabApi<T>({
     apiKey, apiBaseUrl, instanceId,
     action, method: "delete",
-    operation: "Failed to destroy snapshot", debug,
+    operation: "Failed to destroy snapshot", orgScope, debug,
   });
 }
 

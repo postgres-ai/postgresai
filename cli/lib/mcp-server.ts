@@ -40,7 +40,17 @@ import { connect, detectCloudProvider, errorText, parseUrl, platformDeps, provid
 import { vcpusArg } from "./deploy-surface";
 import { DBLAB_MCP_TOOLS, isDblabMcpTool, handleDblabToolCall, createPlatformBackend, createDirectEngineBackend, type DblabMcpBackend } from "./dblab-mcp";
 import { billingStatus } from "./billing";
-import { listProjects } from "./joe";
+import {
+  addJoeQuery,
+  executeJoeCommand,
+  formatJoeOutput,
+  formatJoeOutputForLLM,
+  getCommandOutput,
+  listProjects,
+  withJoePlanInsights,
+  type JoeTableContext,
+} from "./joe";
+import { analyzeExplainPlan, formatPlanForLLM } from "./plan-analysis";
 import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "./mon-instances";
 import {
   collectMonitoringCliffsReport,
@@ -144,6 +154,30 @@ export async function handleToolCall(
 ): Promise<McpToolResponse> {
   const toolName = req.params.name;
   const args = (req.params.arguments as Record<string, unknown>) || {};
+
+  // Offline local EXPLAIN plan analyzer — must work without an API key or network.
+  if (toolName === "analyze_explain_plan") {
+    try {
+      const plan = typeof args.plan === "string" ? args.plan : "";
+      if (!plan.trim()) {
+        return {
+          content: [{ type: "text", text: "plan must be a non-empty EXPLAIN or EXPLAIN ANALYZE output (JSON or text)." }],
+          isError: true,
+        };
+      }
+      const format = args.format === undefined || args.format === null ? "json" : String(args.format);
+      if (format !== "json" && format !== "llm") {
+        return { content: [{ type: "text", text: "format must be 'json' or 'llm'." }], isError: true };
+      }
+      if (format === "llm") {
+        return { content: [{ type: "text", text: formatPlanForLLM(plan) }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(analyzeExplainPlan(plan), null, 2) }] };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { content: [{ type: "text", text: message }], isError: true };
+    }
+  }
 
   const cfg = config.readConfig();
   const apiKey = (rootOpts?.apiKey || process.env.PGAI_API_KEY || cfg.apiKey || "").toString();
@@ -903,6 +937,182 @@ export async function handleToolCall(
       return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
     }
 
+    if (toolName === "joe_add_query") {
+      for (const key of ["project", "plan", "stats", "pg_version", "tables", "raw_context", "comment"]) {
+        if (args[key] === null) delete args[key];
+      }
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      if (typeof args.query !== "string" || !args.query.trim()) {
+        throw new Error("query must be a non-empty SQL string.");
+      }
+      const projectRaw =
+        args.project !== undefined
+          ? String(args.project).trim()
+          : !config.isGlobalTokenValue(apiKey) && cfg.defaultProject
+            ? cfg.defaultProject.trim()
+            : "";
+      if (!projectRaw) {
+        throw new Error("project is required.");
+      }
+      let tables: JoeTableContext[] | string | undefined;
+      if (args.tables !== undefined) {
+        if (Array.isArray(args.tables)) {
+          tables = args.tables as JoeTableContext[];
+        } else if (typeof args.tables === "string") {
+          tables = args.tables;
+        } else {
+          throw new Error("tables must be an array of table metadata objects or a raw context string.");
+        }
+      }
+      const planArg =
+        args.plan === undefined
+          ? undefined
+          : typeof args.plan === "string"
+            ? args.plan
+            : typeof args.plan === "object"
+              ? JSON.stringify(args.plan)
+              : String(args.plan);
+      const result = await addJoeQuery({
+        apiKey,
+        apiBaseUrl,
+        uiBaseUrl,
+        project: projectRaw,
+        query: args.query,
+        plan: planArg,
+        stats: args.stats !== undefined ? String(args.stats) : undefined,
+        comment: args.comment !== undefined ? String(args.comment) : undefined,
+        pgVersion: args.pg_version !== undefined ? String(args.pg_version) : undefined,
+        tables,
+        rawContext: args.raw_context !== undefined ? String(args.raw_context) : undefined,
+        source: "agent",
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        debug,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    }
+
+    if (toolName === "joe_explain") {
+      for (const key of ["mode", "project", "instance_id", "budget_seconds"]) {
+        if (args[key] === null) delete args[key];
+      }
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      if (typeof args.query !== "string" || !args.query.trim()) {
+        throw new Error("query must be a non-empty SQL statement.");
+      }
+      const mode = args.mode === undefined ? "explain" : String(args.mode);
+      if (mode !== "explain" && mode !== "plan") {
+        throw new Error("mode must be 'explain' or 'plan'.");
+      }
+      const project =
+        args.project !== undefined
+          ? (() => {
+              if (typeof args.project !== "string" || !args.project.trim()) {
+                throw new Error("project must be a non-empty string.");
+              }
+              return args.project.trim();
+            })()
+          : undefined;
+      const instanceId =
+        args.instance_id !== undefined
+          ? (() => {
+              if (typeof args.instance_id === "string") {
+                if (!args.instance_id.trim()) throw new Error("instance_id must be a non-empty string.");
+                return args.instance_id.trim();
+              }
+              if (typeof args.instance_id === "number" && Number.isSafeInteger(args.instance_id)) {
+                return String(args.instance_id);
+              }
+              throw new Error("instance_id must be a numeric string.");
+            })()
+          : undefined;
+      if (!!project === !!instanceId) {
+        throw new Error("Pass exactly one of project or instance_id.");
+      }
+      let budgetMs: number | undefined;
+      if (args.budget_seconds !== undefined) {
+        const s = Number(args.budget_seconds);
+        if (!Number.isFinite(s) || s < 0 || s > 3600) {
+          throw new Error("budget_seconds must be a finite number between 0 and 3600.");
+        }
+        budgetMs = s * 1000;
+      }
+      const outcome = await executeJoeCommand({
+        apiKey,
+        apiBaseUrl,
+        command: mode,
+        project,
+        instanceId,
+        input: { arg: args.query },
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        budgetMs,
+        debug,
+      });
+      if (outcome.budgetExpired) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  command_id: outcome.commandId,
+                  status: outcome.status,
+                  budget_expired: true,
+                  resume: `pgai joe result ${outcome.commandId}`,
+                  message: "Command still running; call joe_result with this command_id.",
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+      if (outcome.status === "error") {
+        const payload = withJoePlanInsights(
+          outcome.output ?? { command_id: outcome.commandId, status: "error" as const, error: "command failed" }
+        );
+        return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: true };
+      }
+      if (!outcome.output) {
+        return { content: [{ type: "text", text: `command ${outcome.commandId} ok but output is empty` }], isError: true };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(withJoePlanInsights(outcome.output), null, 2) }] };
+    }
+
+    if (toolName === "joe_result") {
+      for (const key of ["format"]) {
+        if (args[key] === null) delete args[key];
+      }
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return scope.error;
+      if (typeof args.command_id !== "string" || !args.command_id.trim()) {
+        throw new Error("command_id must be a non-empty string.");
+      }
+      const format = args.format === undefined ? "json" : String(args.format);
+      if (format !== "json" && format !== "llm") {
+        throw new Error("format must be 'json' or 'llm'.");
+      }
+      const output = await getCommandOutput({
+        apiKey,
+        apiBaseUrl,
+        commandId: args.command_id.trim(),
+        orgScope: scope.orgScope,
+        debug,
+      });
+      if (output.status === "error") {
+        return { content: [{ type: "text", text: JSON.stringify(withJoePlanInsights(output), null, 2) }], isError: true };
+      }
+      if (output.status === "ok" && format === "llm") {
+        const markdown = formatJoeOutputForLLM(output);
+        return { content: [{ type: "text", text: markdown ?? formatJoeOutput(output) }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(withJoePlanInsights(output), null, 2) }] };
+    }
+
     // Cliffs & Walls + unified monitoring query tools
     const VALID_CLOUD_PLATFORMS = new Set<CloudPlatform>([
       "aws_rds",
@@ -1152,8 +1362,30 @@ export async function handleDblabMcpToolCall(
   rootOpts?: RootOptsLike,
   extra?: { debug?: boolean; backend?: DblabMcpBackend }
 ): Promise<McpToolResponse> {
+  const reqArgs = (req.params.arguments ?? {}) as Record<string, unknown>;
+  if (
+    req.params.name === "joe_explain" &&
+    reqArgs.mode !== undefined &&
+    reqArgs.mode !== null &&
+    reqArgs.mode !== "explain"
+  ) {
+    const modeStr = String(reqArgs.mode);
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            modeStr === "plan"
+              ? "mode='plan' (estimate-only EXPLAIN) cannot be combined with DBLab clone/DSN pass options (clone_id, dsn, cold_passes, warm_passes, jwt_claims, role, include_plan). Omit those DBLab options for estimate-only mode='plan', or use mode='explain'."
+              : "mode must be 'explain' or 'plan'.",
+        },
+      ],
+      isError: true,
+    };
+  }
   const cfg = config.readConfig();
   const { apiBaseUrl, uiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+  const debug = Boolean(reqArgs.debug ?? extra?.debug);
   let backend = extra?.backend;
   if (!backend) {
     const explicitApiKey = (rootOpts?.apiKey || process.env.PGAI_API_KEY || "").toString().trim();
@@ -1161,17 +1393,17 @@ export async function handleDblabMcpToolCall(
     const directEngineUrl = (process.env.DBLAB_ENGINE_URL || "").trim();
     const directToken = (process.env.DBLAB_TOKEN || "").trim() || null;
     // joe_optimize format is pure; unbound local-DSN joe_explain/joe_exec requires explicit PGAI_ALLOW_UNBOUND_DSN=1.
-    const pure = req.params.name === "joe_optimize" && req.params.arguments?.action === "format";
+    const pure = req.params.name === "joe_optimize" && reqArgs.action === "format";
     const localDsnJoe =
       process.env.PGAI_ALLOW_UNBOUND_DSN === "1" &&
       (req.params.name === "joe_explain" || req.params.name === "joe_exec") &&
-      typeof req.params.arguments?.dsn === "string" &&
-      req.params.arguments.dsn.trim() !== "" &&
-      !req.params.arguments?.clone_id;
+      typeof reqArgs.dsn === "string" &&
+      reqArgs.dsn.trim() !== "" &&
+      !reqArgs.clone_id;
     // Explicit DBLAB_ENGINE_URL takes precedence over saved config apiKey unless --api-key / PGAI_API_KEY is explicitly provided.
     if (directEngineUrl && !explicitApiKey) {
       try {
-        backend = createDirectEngineBackend({ engineUrl: directEngineUrl, token: directToken, debug: extra?.debug });
+        backend = createDirectEngineBackend({ engineUrl: directEngineUrl, token: directToken, debug });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {
@@ -1184,8 +1416,18 @@ export async function handleDblabMcpToolCall(
         content: [{ type: "text", text: JSON.stringify({ ok: false, error: "API key is required", hint: "pgai auth, set PGAI_API_KEY, or set DBLAB_ENGINE_URL + DBLAB_TOKEN for a direct engine" }) }],
         isError: true,
       };
+    } else if (apiKey) {
+      const scope = resolveMcpOrgScope(reqArgs, apiKey, cfg);
+      if (scope.error) return scope.error;
+      backend = createPlatformBackend({
+        apiKey,
+        apiBaseUrl,
+        orgId: scope.orgId,
+        orgScope: scope.orgScope,
+        debug,
+      });
     } else {
-      backend = createPlatformBackend({ apiKey, apiBaseUrl, orgId: configOrgIdForBody(apiKey, cfg.orgId), debug: extra?.debug });
+      backend = createPlatformBackend({ apiKey, apiBaseUrl, orgId: configOrgIdForBody(apiKey, cfg.orgId), debug });
     }
   }
   return handleDblabToolCall(req, { backend, uiBaseUrl });
@@ -1870,10 +2112,115 @@ export function mcpTools() {
         additionalProperties: false,
       },
     },
+    {
+      name: "analyze_explain_plan",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      description: "Analyze a PostgreSQL EXPLAIN or EXPLAIN ANALYZE plan (JSON or text) completely offline using pgprism without an API key or network call. Runs 12 diagnostic rules and returns the findings, CPU/I/O timing split, buffer hit ratio, hot path node IDs, and per-relation/node-type breakdowns as JSON or compact LLM Markdown.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          plan: { type: "string", minLength: 1, description: "PostgreSQL EXPLAIN or EXPLAIN ANALYZE output (JSON or text)." },
+          format: { type: "string", enum: ["json", "llm"], description: "Output format: 'json' (default, structured insights) or 'llm' (compact Markdown summary)." },
+        },
+        required: ["plan"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "joe_add_query",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Upload a SQL query, optional EXPLAIN/EXPLAIN ANALYZE plan (JSON or text, auto-detected), stats, PostgreSQL version, and table context to PostgresAI Console via joe_session_command_post. Returns command_id and command_link.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          project: { type: "string", minLength: 1, description: "Project ID, alias, or name (required)." },
+          query: { type: "string", minLength: 1, description: "SQL query text (required)." },
+          plan: { type: "string", description: "Optional EXPLAIN or EXPLAIN ANALYZE output (JSON or text; auto-detected)." },
+          stats: { type: "string", description: "Optional execution statistics or context text." },
+          pg_version: { type: "string", description: "Optional PostgreSQL version (e.g., '16.4')." },
+          tables: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                reltuples: { type: "number" },
+                relpages: { type: "number" },
+                size: { type: "string" },
+                definition: { type: "string" },
+              },
+              required: ["name"],
+            },
+            description: "Optional table metadata entries ({ name, reltuples?, relpages?, size?, definition? }).",
+          },
+          raw_context: { type: "string", description: "Optional raw \\d+ or schema context text." },
+          comment: { type: "string", description: "Optional comment to attach to the query." },
+          debug: { type: "boolean", description: "Enable verbose debug logs." },
+        },
+        required: ["project", "query"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "joe_explain",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Run EXPLAIN ANALYZE (mode='explain', executes on an ephemeral DBLab thin clone) or estimate-only EXPLAIN (mode='plan', no execution) through Joe. Returns the command result with pgprism insights (diagnostics, CPU/I/O split, buffers, hot_path_ids, by_relation), or a budget_expired handle to poll with joe_result.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          query: { type: "string", minLength: 1, description: "SQL query to plan or EXPLAIN ANALYZE on Joe." },
+          mode: { type: "string", enum: ["explain", "plan"], description: "'explain' (EXPLAIN + EXPLAIN ANALYZE on clone; default) or 'plan' (estimate-only EXPLAIN, no execution)." },
+          project: { type: "string", minLength: 1, description: "Project ID, alias, or name; pass exactly one of project or instance_id." },
+          instance_id: { type: "string", minLength: 1, description: "Direct numeric Joe instance ID; not with project." },
+          budget_seconds: { type: "number", minimum: 0, maximum: 3600, description: "Wait budget in seconds before returning a resume handle." },
+          debug: { type: "boolean", description: "Enable verbose debug logs." },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "joe_result",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Fetch the output of a previously started Joe command by command_id (useful after joe_explain returns budget_expired). Returns the full Joe command row enriched with pgprism plan insights as JSON, or compact Markdown when format='llm'.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          command_id: { type: "string", minLength: 1, description: "Joe command ID returned by joe_explain or `pgai joe plan|explain`." },
+          format: { type: "string", enum: ["json", "llm"], description: "Output format: 'json' (default, structured row with insights) or 'llm' (compact Markdown summary)." },
+          debug: { type: "boolean", description: "Enable verbose debug logs." },
+        },
+        required: ["command_id"],
+        additionalProperties: false,
+      },
+    },
   ];
 }
 
-/** The PostgresAI tools (orgs, issues, reports, files, monitoring, cliffs & walls). */
+/** The PostgresAI tools (orgs, issues, reports, files, monitoring, cliffs & walls, Joe & plan analysis). */
 export const PGAI_TOOLS = mcpTools();
 
 /** `pgai`: PostgresAI tools (default; alias: `monitoring`). `dblab`: the 18 DBLab + Joe tools. `all`: both. */
@@ -1888,15 +2235,51 @@ export function normalizeMcpSurface(raw: string | undefined): McpSurface | null 
   return null;
 }
 
-export function toolsForSurface(surface: McpSurface): Array<{
+type SurfaceToolDef = {
   name: string;
   description: string;
   annotations?: Record<string, boolean>;
   inputSchema: unknown;
-}> {
+};
+
+const DBLAB_EXPLAIN_ONLY_ARGS = new Set([
+  "clone_id",
+  "dsn",
+  "cold_passes",
+  "warm_passes",
+  "jwt_claims",
+  "role",
+  "include_plan",
+]);
+
+function mergeJoeExplainForAll(pgaiTool: SurfaceToolDef, dblabTool: SurfaceToolDef): SurfaceToolDef {
+  const pgaiSchema = pgaiTool.inputSchema as { properties?: Record<string, unknown> };
+  const dblabSchema = dblabTool.inputSchema as { properties?: Record<string, unknown> };
+  return {
+    ...pgaiTool,
+    description: `${pgaiTool.description} Also accepts DBLab clone/DSN pass options (clone_id, dsn, cold_passes, warm_passes, jwt_claims, role, include_plan).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...(dblabSchema.properties ?? {}),
+        ...(pgaiSchema.properties ?? {}),
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  };
+}
+
+export function toolsForSurface(surface: McpSurface): SurfaceToolDef[] {
+  if (surface === "pgai") return PGAI_TOOLS;
+  if (surface === "dblab") return DBLAB_MCP_TOOLS;
+  const dblabExplain = DBLAB_MCP_TOOLS.find((t) => t.name === "joe_explain");
+  const pgaiList: SurfaceToolDef[] = dblabExplain
+    ? PGAI_TOOLS.map((t) => (t.name === "joe_explain" ? mergeJoeExplainForAll(t, dblabExplain) : t))
+    : PGAI_TOOLS;
   return [
-    ...(surface === "dblab" ? [] : PGAI_TOOLS),
-    ...(surface === "pgai" ? [] : DBLAB_MCP_TOOLS),
+    ...pgaiList,
+    ...DBLAB_MCP_TOOLS.filter((t) => t.name !== "joe_explain"),
   ];
 }
 
@@ -1924,7 +2307,18 @@ export async function startMcpServer(
     if (!tools.some((t) => t.name === name)) {
       return { content: [{ type: "text", text: `Unknown tool: ${name} (surface ${surface})` }], isError: true };
     }
-    if (isDblabMcpTool(name)) return handleDblabMcpToolCall(req, rootOpts, extra);
+    if (name === "joe_explain") {
+      if (surface === "pgai") return handleToolCall(req, rootOpts, extra);
+      if (surface === "dblab") return handleDblabMcpToolCall(req, rootOpts, extra);
+      const reqArgs = (req?.params?.arguments ?? {}) as Record<string, unknown>;
+      const useDblab = Object.keys(reqArgs).some(
+        (k) => DBLAB_EXPLAIN_ONLY_ARGS.has(k) && reqArgs[k] !== undefined && reqArgs[k] !== null
+      );
+      return useDblab
+        ? handleDblabMcpToolCall(req, rootOpts, extra)
+        : handleToolCall(req, rootOpts, extra);
+    }
+    if (surface !== "pgai" && isDblabMcpTool(name)) return handleDblabMcpToolCall(req, rootOpts, extra);
     return handleToolCall(req, rootOpts, extra);
   });
 

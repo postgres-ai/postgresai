@@ -38,6 +38,7 @@ import {
   MAX_CANDIDATES, PGPRISM_URL, type OptimizeDriver, type Candidate, type PassResult,
 } from "./joe-optimize";
 import { formatPlan } from "./plan-format";
+import type { OrgScope } from "./org-scope";
 import { isRedirectFetchError } from "./util";
 import {
   normalizeEngineUrl,
@@ -2942,8 +2943,14 @@ export async function handleDblabToolCall(
 
 const execFileP = promisify(execFile);
 
-export function createPlatformBackend(p: { apiKey: string; apiBaseUrl: string; orgId?: number; debug?: boolean }): DblabMcpBackend {
-  const base = { apiKey: p.apiKey, apiBaseUrl: p.apiBaseUrl, debug: p.debug };
+export function createPlatformBackend(p: {
+  apiKey: string;
+  apiBaseUrl: string;
+  orgId?: number;
+  orgScope?: OrgScope;
+  debug?: boolean;
+}): DblabMcpBackend {
+  const base = { apiKey: p.apiKey, apiBaseUrl: p.apiBaseUrl, orgScope: p.orgScope, debug: p.debug };
   const cache = new Map<string, Promise<string>>();
   return {
     resolveInstance(project) {
