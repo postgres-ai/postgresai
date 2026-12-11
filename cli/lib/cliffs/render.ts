@@ -8,6 +8,7 @@ import type {
   ItemStatus,
   UpgradeSimulationReport,
 } from "./types";
+import { formatUtcTimestamp, type MonitoringCliffsReport } from "./monitoring";
 
 function pad(s: string, width: number): string {
   return s.length >= width ? s : s + " ".repeat(width - s.length);
@@ -59,16 +60,23 @@ function formatRunway(item: CliffAssessmentItem): string {
 }
 
 export function renderCliffsReport(
-  report: CliffsReport,
+  report: CliffsReport | MonitoringCliffsReport,
   opts?: { includeSafe?: boolean },
 ): string {
   const lines: string[] = [];
   const t = report.target;
   const s = report.summary;
+  const monReport = report as MonitoringCliffsReport;
 
   lines.push(
     `Cliffs & Walls  |  Postgres ${t.pg_version}  |  Platform: ${t.platform}  |  Source: ${report.source} (${t.history_days}d history)`,
   );
+  if (monReport.is_historical_snapshot && (monReport.snapshot_note || monReport.data_as_of_ms)) {
+    lines.push(
+      monReport.snapshot_note ??
+        `Historical snapshot · last scrape ${formatUtcTimestamp(monReport.data_as_of_ms!)}`,
+    );
+  }
   lines.push(
     `Summary: ${s.firing} firing · ${s.critical} critical · ${s.armed} armed · ${s.warning} warning · ${s.watch} watch · ${s.safe} safe · ${s.unknown} unknown`,
   );

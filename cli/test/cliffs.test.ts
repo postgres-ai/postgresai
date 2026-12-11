@@ -508,4 +508,33 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     const w5 = rep.items.find((i) => i.id === "W5_multixact_members")!;
     expect(renderCliffInspect(w5)).not.toContain("Upgrade impact:");
   });
+
+  test("emits observed daily peak AAS series without vCPUs and names WALInsert/WALWrite/WALBufMapping in the C13 summary", () => {
+    const rep = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      include_cone_points: true,
+      settings: {},
+      snapshots: {
+        wait_wal_insert_aas: 2.5,
+      },
+      series: {
+        wait_wal_insert_aas_daily_peak: makeDailySeries([0.4, 1.2, 2.5]),
+      },
+    });
+    const c13 = rep.items.find((i) => i.id === "C13_wal_insert_checkpoint")!;
+    expect(c13.status).toBe("firing");
+    expect(c13.summary).toContain("LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=2.50");
+    expect(c13.forecast_unit).toBe("AAS");
+    expect(c13.forecast_current_value).toBe(2.5);
+    expect(c13.forecast_limit_value).toBeNull();
+    expect(c13.forecast_soft_limit_value).toBeNull();
+    expect(c13.forecast).not.toBeNull();
+    expect(c13.forecast!.data_quality).toBe("insufficient");
+    expect(c13.forecast!.days_to_limit_p50).toBeNull();
+    expect(c13.forecast!.observed_points).toHaveLength(3);
+    expect(c13.forecast!.projected_points).toEqual([]);
+    expect(c13.forecast!.confidence_note).toContain("vCPU count unavailable");
+  });
 });

@@ -263,7 +263,54 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     series: TimeSeriesPoint[] | undefined,
     currentAas: number | null,
   ): Pick<CliffAssessmentItem, "forecast" | "forecast_unit" | "forecast_current_value" | "forecast_limit_value" | "forecast_soft_limit_value"> => {
-    if (!series || series.length === 0 || !vcpus) return { forecast: null };
+    if (!series || series.length === 0) return { forecast: null };
+    const latest = series[series.length - 1]?.value ?? currentAas;
+    if (!vcpus) {
+      const sorted = [...series]
+        .filter((p) => Number.isFinite(p.ts) && Number.isFinite(p.value))
+        .sort((a, b) => a.ts - b.ts);
+      if (sorted.length === 0) return { forecast: null };
+      const spanDays = Math.max(
+        0,
+        Math.round((sorted[sorted.length - 1].ts - sorted[0].ts) / 86_400_000),
+      );
+      return {
+        forecast: {
+          history_days: spanDays,
+          regime_days: spanDays,
+          sample_count: sorted.length,
+          min_days_required: 21,
+          granularity: "daily",
+          changepoint_detected: false,
+          changepoint_date: null,
+          seasonal_adjusted: false,
+          data_quality: "insufficient",
+          slope_per_day: null,
+          days_to_limit_p10: null,
+          days_to_limit_p50: null,
+          days_to_limit_p90: null,
+          breach_date_p10: null,
+          breach_date_p50: null,
+          breach_date_p90: null,
+          days_to_soft_limit_p50: null,
+          soft_breach_date_p50: null,
+          confidence_note:
+            "Observed daily peak AAS (vCPU count unavailable — add host metrics or instance vCPU metadata to project saturation)",
+          observed_points: includeCone
+            ? sorted.map((p) => ({
+                date: new Date(p.ts).toISOString().slice(0, 10),
+                ts: p.ts,
+                value: Number(p.value.toFixed(3)),
+              }))
+            : undefined,
+          projected_points: includeCone ? [] : undefined,
+        },
+        forecast_unit: "AAS",
+        forecast_current_value: latest,
+        forecast_limit_value: null,
+        forecast_soft_limit_value: null,
+      };
+    }
     const softLimit = Math.max(0.5, Number((vcpus * 0.5).toFixed(2)));
     const forecast = forecastTimeToLimit(series, {
       limit: vcpus,
@@ -273,7 +320,6 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       minDaysForForecast: 21,
       includeConePoints: includeCone,
     });
-    const latest = series[series.length - 1]?.value ?? currentAas;
     return {
       forecast,
       forecast_unit: "AAS",
@@ -1794,8 +1840,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       utilization_pct: reqRatio !== null ? Number((reqRatio * 100).toFixed(1)) : null,
       summary:
         status === "unknown"
-          ? "WALInsert wait events / checkpointer requested ratio not available."
-          : `Requested checkpoint share=${reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a"}, LWLock:WALInsert AAS=${walAas?.toFixed(2) ?? "n/a"}.`,
+          ? "WALInsert/WALWrite/WALBufMapping wait events / checkpointer requested ratio not available."
+          : `Requested checkpoint share=${reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a"}, LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=${walAas?.toFixed(2) ?? "n/a"}.`,
       ...buildWaitAasForecast(ts.wait_wal_insert_aas_daily_peak, walAas),
       precursors: [],
       evidence: { wait_wal_insert_aas: walAas, checkpoint_requested_ratio: reqRatio },

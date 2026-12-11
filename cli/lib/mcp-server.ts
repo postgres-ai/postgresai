@@ -45,6 +45,7 @@ import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listI
 import {
   collectMonitoringCliffsReport,
   detectMonitoringDialect,
+  parseAsOfTimestamp,
   runMonitoringQuery,
   simulateUpgrade,
   type CloudPlatform,
@@ -921,6 +922,19 @@ export async function handleToolCall(
       return { value: s as CloudPlatform };
     };
 
+    const parseAsOfArg = (raw: unknown): { value?: number; error?: string } => {
+      if (raw === undefined || raw === null) return {};
+      if (typeof raw === "string" && !raw.trim()) return {};
+      const parsed =
+        typeof raw === "number" || typeof raw === "string" ? parseAsOfTimestamp(raw) : null;
+      if (parsed === null) {
+        return {
+          error: `Invalid as_of '${String(raw)}'. Expected a past ISO-8601 time (e.g. 2026-12-09T20:16:00Z; no offset = UTC) or Unix epoch seconds/ms.`,
+        };
+      }
+      return { value: parsed };
+    };
+
     if (toolName === "list_walls_and_cliffs") {
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
@@ -931,6 +945,8 @@ export async function handleToolCall(
       }
       const plat = parsePlatformArg(args.platform);
       if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
+      const asOf = parseAsOfArg(args.as_of);
+      if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -941,6 +957,7 @@ export async function handleToolCall(
         orgId: scope.orgId,
         orgScope: scope.orgScope,
         historyDays,
+        asOf: asOf.value,
         platform: plat.value,
         includeConePoints: Boolean(args.include_cone_points),
       });
@@ -968,6 +985,8 @@ export async function handleToolCall(
       }
       const plat = parsePlatformArg(args.platform);
       if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
+      const asOf = parseAsOfArg(args.as_of);
+      if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
       const report = await collectMonitoringCliffsReport({
@@ -978,6 +997,7 @@ export async function handleToolCall(
         orgId: scope.orgId,
         orgScope: scope.orgScope,
         historyDays,
+        asOf: asOf.value,
         platform: plat.value,
         includeConePoints: true,
       });
@@ -996,7 +1016,18 @@ export async function handleToolCall(
           isError: true,
         };
       }
-      return { content: [{ type: "text", text: JSON.stringify(prefixMatches[0], null, 2) }] };
+      const payload =
+        report.is_historical_snapshot || (report.warnings && report.warnings.length > 0)
+          ? {
+              ...prefixMatches[0],
+              ...(report.data_as_of_ms !== undefined ? { data_as_of_ms: report.data_as_of_ms } : {}),
+              ...(report.is_historical_snapshot
+                ? { is_historical_snapshot: true, snapshot_note: report.snapshot_note }
+                : {}),
+              ...(report.warnings && report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+            }
+          : prefixMatches[0];
+      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
     }
 
     if (toolName === "simulate_upgrade_cliffs") {
@@ -1011,6 +1042,8 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const asOf = parseAsOfArg(args.as_of);
+      if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const report = await collectMonitoringCliffsReport({
         apiKey,
         apiBaseUrl,
@@ -1019,9 +1052,21 @@ export async function handleToolCall(
         orgId: scope.orgId,
         orgScope: scope.orgScope,
         historyDays: 7,
+        asOf: asOf.value,
       });
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
-      return { content: [{ type: "text", text: JSON.stringify(sim, null, 2) }] };
+      const payload =
+        report.is_historical_snapshot || (report.warnings && report.warnings.length > 0)
+          ? {
+              ...sim,
+              ...(report.data_as_of_ms !== undefined ? { data_as_of_ms: report.data_as_of_ms } : {}),
+              ...(report.is_historical_snapshot
+                ? { is_historical_snapshot: true, snapshot_note: report.snapshot_note }
+                : {}),
+              ...(report.warnings && report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+            }
+          : sim;
+      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
     }
 
     if (toolName === "query_monitoring") {
@@ -1742,6 +1787,7 @@ export function mcpTools() {
           project: { type: "string", description: "Project ID, alias, or name" },
           instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
           history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+          as_of: { type: "string", description: "Optional past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms to anchor historical snapshot queries" },
           platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"], description: "Cloud platform ceiling override" },
           include_safe: { type: "boolean", description: "Include SAFE and UNKNOWN items (default: false)" },
           include_cone_points: { type: "boolean", description: "Include projected p10/p50/p90 forecast cone points" },
@@ -1767,6 +1813,7 @@ export function mcpTools() {
           project: { type: "string", description: "Project ID, alias, or name" },
           instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
           history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+          as_of: { type: "string", description: "Optional past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms to anchor historical snapshot queries" },
           platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"] },
         },
         required: ["item_id"],
@@ -1790,6 +1837,7 @@ export function mcpTools() {
           target_pg_version: { type: "number", description: "Target Postgres major version (e.g., 18 or 19)" },
           project: { type: "string", description: "Project ID, alias, or name" },
           instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+          as_of: { type: "string", description: "Optional past ISO-8601 time (no offset = UTC) or Unix epoch seconds/ms to anchor historical snapshot queries" },
         },
         required: ["target_pg_version"],
         additionalProperties: false,

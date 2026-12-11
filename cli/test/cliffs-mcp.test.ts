@@ -480,6 +480,46 @@ describe("Cliffs & Walls MCP handlers", () => {
     });
   });
 
+  describe("as_of on the three cliffs tools", () => {
+    test("rejects a bad value; anchors the SQL, marks the snapshot and carries warnings in the payload", async () => {
+      const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(LEGACY_CFG);
+      const asOfMs = Date.UTC(2026, 0, 2, 3, 4);
+      const tools: Record<string, Record<string, unknown>> = {
+        list_walls_and_cliffs: {},
+        inspect_wall_or_cliff: { item_id: "W1_total_storage" },
+        simulate_upgrade_cliffs: { target_pg_version: 19 },
+      };
+      try {
+        for (const [tool, extra] of Object.entries(tools)) {
+          const calls = installMockMonitoringFetch({
+            sqlResponder: (q) =>
+              q.includes("'db_size'")
+                ? { status: "failed", error: "chunk timeout" }
+                : { result: { columns: ["id", "t", "value"], rows: [], truncated: false } },
+          });
+          const bad = await handleToolCall(createRequest(tool, { instance_id: INSTANCE_ID, ...extra, as_of: "12/9/2026" }));
+          expect(bad.isError).toBe(true);
+          expect(getResponseText(bad)).toContain("Invalid as_of '12/9/2026'");
+          expect(calls).toHaveLength(0);
+
+          const res = await handleToolCall(
+            createRequest(tool, { instance_id: INSTANCE_ID, ...extra, as_of: "2026-01-02T03:04:00Z" }),
+          );
+          expect(res.isError).toBeUndefined();
+          expect(calls.some((c) => String(c.body?.p_query ?? "").includes(`, ${asOfMs}, `))).toBe(true);
+          const payload = JSON.parse(getResponseText(res));
+          expect(payload.data_as_of_ms).toBe(asOfMs);
+          expect(payload.is_historical_snapshot).toBe(true);
+          expect(payload.snapshot_note).toBe("Historical snapshot · as of 2026-01-02 03:04 UTC");
+          expect(payload.warnings).toHaveLength(1);
+          expect(payload.warnings[0]).toContain("chunk timeout");
+        }
+      } finally {
+        readConfigSpy.mockRestore();
+      }
+    });
+  });
+
   describe("query_monitoring", () => {
     test("runs read-only DuckDB SQL query (including leading comments and WITH CTEs)", async () => {
       const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(LEGACY_CFG);
