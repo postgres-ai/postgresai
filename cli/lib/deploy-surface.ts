@@ -64,11 +64,11 @@ export function waitMinutes(wait: string | boolean | undefined, defaultMinutes: 
 }
 
 /** --vcpus: the database server's vCPUs, a whole number from 1 to 1024 (undefined when not given). */
-export function vcpusArg(raw: string | undefined): number | undefined {
+export function vcpusArg(raw: string | undefined, name = "--vcpus"): number | undefined {
   if (raw === undefined) return undefined;
   const n = Number(raw.trim());
   if (!/^\s*\d+\s*$/.test(raw) || !Number.isInteger(n) || n < 1 || n > 1024) {
-    throw new Error("--vcpus must be a whole number from 1 to 1024 (the database server's vCPUs)");
+    throw new Error(`${name} must be a whole number from 1 to 1024 (the database server's vCPUs)`);
   }
   return n;
 }

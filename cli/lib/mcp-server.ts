@@ -32,11 +32,14 @@ import {
   presentIssue,
   type ConfigChange,
 } from "./issues";
-import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, parseFlexibleDate } from "./reports";
+import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, parseFlexibleDate, ReportKindUnsupportedError, type ReportKind } from "./reports";
 import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "./storage";
 import { resolveBaseUrls, type RootOptsLike as BaseUrlOpts } from "./util";
-import { connect, parseUrl, platformDeps } from "./connect";
+import { connect, detectCloudProvider, errorText, parseUrl, platformDeps, providerArg, type ConnectResult } from "./connect";
 import { vcpusArg } from "./deploy-surface";
+import { billingStatus } from "./billing";
+import { listProjects } from "./joe";
+import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "./mon-instances";
 import {
   collectMonitoringCliffsReport,
   detectMonitoringDialect,
@@ -103,6 +106,34 @@ function parseHiddenArg(raw: unknown): { value?: boolean; error?: McpToolRespons
   return { error: { content: [{ type: "text", text: "is_hidden must be a boolean" }], isError: true } };
 }
 
+/**
+ * The tools that do what a `pgai` deploy-surface command does (mon deploy, mon instances, projects,
+ * billing status): every result is the command's JSON, an error included, as `{status: "failed",
+ * next}` (postgresai#597). isError follows the CLI's exit 1 (failed, inactive); action_required is
+ * a normal step for an agent (the CLI's exit 3), so it is not an error.
+ */
+const DEPLOY_SURFACE_TOOLS = new Set([
+  "deploy_monitoring", "list_monitoring_instances", "monitoring_instance_status", "delete_monitoring_instance",
+  "set_monitoring_instance", "list_projects", "billing_status",
+]);
+
+const jsonReply = (value: unknown, isError = false): McpToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }], isError });
+const failedReply = (next: string): McpToolResponse => jsonReply({ status: "failed", next }, true);
+const surfaceReply = (r: { status: string; next?: string }): McpToolResponse => jsonReply(r, r.status === "failed" || r.status === "inactive");
+
+/** A boolean argument: a real boolean, or absent (null counts as absent). Strings such as "false" are refused, never coerced. */
+function boolArg(args: Record<string, unknown>, key: string): boolean | undefined {
+  const v = args[key];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "boolean") throw new Error(`${key} must be a boolean (true or false)`);
+  return v;
+}
+
+/** Monitoring instance tools: how long a status call may follow the instance (seconds), under a 60 s client timeout. */
+export const MAX_STATUS_WAIT_SECONDS = 50;
+/** How often a status call with wait_seconds re-reads the instance. */
+const STATUS_POLL_MS = 5_000;
+
 export async function handleToolCall(
   req: McpToolRequest,
   rootOpts?: RootOptsLike,
@@ -118,15 +149,11 @@ export async function handleToolCall(
   const debug = Boolean(args.debug ?? extra?.debug);
 
   if (!apiKey) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: "API key is required. Run 'pgai auth' or set PGAI_API_KEY.",
-        },
-      ],
-      isError: true,
-    };
+    const text = DEPLOY_SURFACE_TOOLS.has(toolName)
+      ? "This MCP server has no PostgresAI API key: ask the user to sign in with the pgai CLI (auth login) or to set PGAI_API_KEY for this server"
+      : "API key is required. Run 'pgai auth' or set PGAI_API_KEY.";
+    if (DEPLOY_SURFACE_TOOLS.has(toolName)) return failedReply(text);
+    return { content: [{ type: "text", text }], isError: true };
   }
 
   try {
@@ -275,29 +302,105 @@ export async function handleToolCall(
       return { content: [{ type: "text", text }] };
     }
 
+    if (DEPLOY_SURFACE_TOOLS.has(toolName) && toolName !== "deploy_monitoring") {
+      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      if (scope.error) return failedReply(scope.error.content.map((c) => c.text).join(" "));
+      const api = platformDeps({ apiKey, apiBaseUrl, uiBaseUrl, orgScope: scope.orgScope, debug, agent: true });
+      const ref = (): string => {
+        if (typeof args.id_or_name !== "string" || !args.id_or_name.trim()) throw new Error("id_or_name must be a non-empty string: an id or a name from list_monitoring_instances");
+        return args.id_or_name.trim();
+      };
+
+      // `pgai mon instances list --json`
+      if (toolName === "list_monitoring_instances") return jsonReply(await listInstances(api));
+
+      // `pgai mon instances watch <id-or-name> --json` (--wait in seconds, capped under the client timeout).
+      if (toolName === "monitoring_instance_status") {
+        const raw = args.wait_seconds ?? 0;
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_STATUS_WAIT_SECONDS) {
+          throw new Error(`wait_seconds must be a whole number from 0 to ${MAX_STATUS_WAIT_SECONDS}`);
+        }
+        let row = await findInstance(api, ref(), { agent: true });
+        if (raw > 0) row = await waitForInstance(api, row, { deadline: Date.now() + raw * 1000, pollMs: STATUS_POLL_MS });
+        return surfaceReply(await instanceResult(api, row, true));
+      }
+
+      // `pgai mon instances delete <id-or-name> [--yes] --json`: without yes: true nothing is deleted.
+      if (toolName === "delete_monitoring_instance") {
+        const yes = boolArg(args, "yes");
+        const row = await findInstance(api, ref(), { live: true, agent: true });
+        if (yes !== true) return surfaceReply(deleteNotConfirmed(row, true));
+        return surfaceReply(await deleteInstance(api, row, true));
+      }
+
+      // `pgai mon instances set <id-or-name> --vcpus <n> --json`
+      if (toolName === "set_monitoring_instance") {
+        const id = ref();
+        if (typeof args.vcpus !== "number") throw new Error("vcpus must be a whole number from 1 to 1024 (the database server's vCPUs)");
+        const vcpus = vcpusArg(String(args.vcpus), "vcpus")!;
+        // Its status is the instance's state, not the outcome of the set: a refusal throws (failed), so this is never an error.
+        return jsonReply(await setInstanceVcpus(api, id, vcpus, true));
+      }
+
+      // `pgai projects --json`: the org's projects, for mon_sql / mon_dashboard's project.
+      if (toolName === "list_projects") {
+        return jsonReply(await listProjects({ apiKey, apiBaseUrl, orgId: scope.orgId, orgScope: scope.orgScope, debug }));
+      }
+
+      // `pgai billing status --json`: read-only, safe to poll while the user adds a card.
+      if (toolName === "billing_status") {
+        const status = await billingStatus({ apiKey, apiBaseUrl, debug, orgScope: scope.orgScope }, uiBaseUrl);
+        // The CLI's exit codes: 0 a card on file, 3 none (the user's to add), 1 not known.
+        return jsonReply(status, status.has_payment_method === null);
+      }
+    }
+
     // `pgai mon deploy`, same steps and JSON; it does not wait for the box (a tool
     // call must return), so it answers provisioning with the next step.
     if (toolName === "deploy_monitoring") {
       const str = (v: unknown) => (v === undefined || v === null ? undefined : String(v));
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
-      if (scope.error) return scope.error;
+      if (scope.error) return failedReply(scope.error.content.map((c) => c.text).join(" "));
       const url = String(args.database_url ?? "").trim();
       const ipFirst = args.ip_first === true;
+      const provider = args.provider ? String(args.provider) : undefined;
+      const supabaseProject = str(args.supabase_project)?.trim() || undefined;
+      if (args.supabase_project !== undefined && args.supabase_project !== null && !supabaseProject) {
+        throw new Error("supabase_project must be a project's name or project ID (ref), from the projects a previous result listed");
+      }
+      // A Supabase project needs no URL: the connected Supabase organization's projects are listed, or one is picked (postgresai#597).
+      const supabase = providerArg(provider) === "supabase" || (!provider && !!supabaseProject);
+      const urlHelp = "postgresql://user:password@host:5432/dbname (a Supabase project's URL needs no password: postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres)";
       if (url) {
         const u = parseUrl(url);
-        if (!u || !/^postgres(ql)?:$/.test(u.protocol)) {
-          throw new Error("database_url must be postgresql://user:password@host:5432/dbname, with the password in it");
-        }
-      } else if (!ipFirst) {
-        throw new Error("database_url must be postgresql://user:password@host:5432/dbname, with the password in it");
+        if (!u || !/^postgres(ql)?:$/.test(u.protocol)) throw new Error(`database_url must be ${urlHelp}`);
+      } else if (!ipFirst && !supabase) {
+        throw new Error(`Pass database_url: ${urlHelp}; or, for a Supabase project, provider: "supabase" (lists the projects) or supabase_project`);
       }
+      const resetPassword = boolArg(args, "reset_password");
+      // A new password breaks whatever else logs in as postgres_ai_mon (a self-hosted stack, other tools): it waits
+      // for its own confirmation, so no text in a result can make an agent do it alone. Not `yes`, which accepts the
+      // trial, price and place: one consent must not stand for the other (REV !674 rounds 1-2). connect() refuses a
+      // reset for Supabase (also a Supabase URL) and for a custom monitoring_user: the user is not asked for those.
+      const confirmReset = boolArg(args, "confirm_reset_password");
+      const customRole = typeof args.monitoring_user === "string" && args.monitoring_user.trim() !== "" && args.monitoring_user.trim() !== "postgres_ai_mon";
+      const supabaseUrl = !!url && !provider && detectCloudProvider(url) === "supabase";
+      if (resetPassword && confirmReset !== true && !supabase && !supabaseUrl && !customRole) {
+        return surfaceReply({ status: "action_required",
+          next: "reset_password gives postgres_ai_mon a new password: anything else that logs in as postgres_ai_mon (a self-hosted monitoring stack, other tools) stops working until it gets the new one. Ask the user; once they agree, call again with reset_password: true and confirm_reset_password: true (yes: true still only accepts the price)" });
+      }
+      const name = str(args.name)?.trim();
+      if (args.name !== undefined && args.name !== null && !name) throw new Error("name must not be empty");
       const result = await connect(url, {
-        provider: args.provider ? String(args.provider) : undefined,
+        provider,
+        supabaseProject,
+        name,
+        resetPassword,
         plan: str(args.plan),
         clickhouseKey: args.clickhouse_key ? String(args.clickhouse_key) : undefined,
         coupon: args.coupon === undefined || args.coupon === null ? undefined : String(args.coupon),
         yes: args.yes === true,
-        vcpus: args.vcpus === undefined || args.vcpus === null ? undefined : vcpusArg(String(args.vcpus)),
+        vcpus: args.vcpus === undefined || args.vcpus === null ? undefined : vcpusArg(String(args.vcpus), "vcpus"),
         monitoringUser: args.monitoring_user === undefined || args.monitoring_user === null ? undefined : String(args.monitoring_user),
         // Where the box runs (platform-all#972): the user's pick from a previous result's choices.
         cloud: args.cloud === undefined || args.cloud === null ? undefined : String(args.cloud),
@@ -322,13 +425,13 @@ export async function handleToolCall(
         agent: true,
       }, {
         ...platformDeps({ apiKey, apiBaseUrl, uiBaseUrl, orgScope: scope.orgScope, debug, agent: true }),
-        selfHosted: async () => { throw new Error("A self-hosted stack is set up from the CLI: pgai mon deploy <url> --self-hosted"); },
+        selfHosted: async () => { throw new Error("Self-hosted monitoring is set up at a terminal on a machine that reaches the database, not through this tool"); },
         localStackRunning: () => false,
         // An agent accepts a billed box with yes: true, never at a prompt.
         confirm: async () => false,
         progress: () => {},
       });
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], isError: result.status === "failed" };
+      return surfaceReply(result as ConnectResult);
     }
 
     if (toolName === "list_issues") {
@@ -634,14 +737,35 @@ export async function handleToolCall(
       const title = rawTitle !== undefined ? interpretEscapes(rawTitle) : undefined;
       const rawDescription = args.description !== undefined ? String(args.description) : undefined;
       const description = rawDescription !== undefined ? interpretEscapes(rawDescription) : undefined;
-      const isDone = args.is_done !== undefined ? Boolean(args.is_done) : undefined;
+      // A real boolean only: Boolean("false") would mark the item done (postgresai#597).
+      let isDone: boolean | undefined;
+      let clearConfigs: boolean | undefined;
+      try {
+        isDone = boolArg(args, "is_done");
+        clearConfigs = boolArg(args, "clear_configs");
+      } catch (err) {
+        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+      }
       const status = args.status !== undefined ? String(args.status) : undefined;
       const statusReason = args.status_reason !== undefined ? String(args.status_reason) : undefined;
+      // `pgai issues update-action-item --sql-action / --config / --clear-configs`: "" clears the SQL; configs replace all.
+      const sqlAction = args.sql_action !== undefined && args.sql_action !== null ? String(args.sql_action) : undefined;
+      let configs: ConfigChange[] | undefined;
+      if (args.configs !== undefined && args.configs !== null) {
+        const ok = Array.isArray(args.configs) && args.configs.every((c) =>
+          !!c && typeof c === "object" && typeof (c as ConfigChange).parameter === "string" && (c as ConfigChange).parameter.trim() !== "" && typeof (c as ConfigChange).value === "string");
+        if (!ok) return { content: [{ type: "text", text: "configs must be an array of { parameter, value } strings" }], isError: true };
+        configs = (args.configs as ConfigChange[]).map((c) => ({ parameter: c.parameter, value: c.value }));
+      }
+      if (clearConfigs && configs?.length) {
+        return { content: [{ type: "text", text: "Pass configs or clear_configs: true, not both" }], isError: true };
+      }
+      if (clearConfigs) configs = [];
 
       // Validate that at least one update field is provided
       if (title === undefined && description === undefined &&
-          isDone === undefined && status === undefined && statusReason === undefined) {
-        return { content: [{ type: "text", text: "At least one field to update is required (title, description, is_done, status, or status_reason)" }], isError: true };
+          isDone === undefined && status === undefined && statusReason === undefined && sqlAction === undefined && configs === undefined) {
+        return { content: [{ type: "text", text: "At least one field to update is required (title, description, is_done, status, status_reason, sql_action, configs, or clear_configs)" }], isError: true };
       }
 
       // Validate status value if provided
@@ -651,7 +775,7 @@ export async function handleToolCall(
 
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
-      await updateActionItem({ apiKey, apiBaseUrl, actionItemId, title, description, isDone, status, statusReason, orgScope: scope.orgScope, debug });
+      await updateActionItem({ apiKey, apiBaseUrl, actionItemId, title, description, isDone, status, statusReason, sqlAction, configs, orgScope: scope.orgScope, debug });
       return { content: [{ type: "text", text: JSON.stringify({ success: true }, null, 2) }] };
     }
 
@@ -661,14 +785,36 @@ export async function handleToolCall(
       if (scope.error) return scope.error;
       const projectId = args.project_id !== undefined ? Number(args.project_id) : undefined;
       const status = args.status ? String(args.status) : undefined;
-      const limit = args.limit !== undefined ? Number(args.limit) : undefined;
-      const beforeDate = args.before_date ? parseFlexibleDate(String(args.before_date)) : undefined;
+      // As `pgai reports list --limit`: a whole number kept within 1..100 (default 20).
+      let limit: number | undefined;
+      if (args.limit !== undefined && args.limit !== null) {
+        const n = Math.trunc(Number(args.limit));
+        limit = Number.isNaN(n) ? 20 : Math.max(1, Math.min(n, 100));
+      }
+      let kind: ReportKind | undefined;
+      if (args.kind !== undefined && args.kind !== null) {
+        if (args.kind !== "checkup" && args.kind !== "health") {
+          return { content: [{ type: "text", text: "kind must be 'checkup' (checkup reports) or 'health' (Database health collections)" }], isError: true };
+        }
+        kind = args.kind;
+      }
       const all = args.all === true;
+      if (all && args.before_date) {
+        return { content: [{ type: "text", text: "all and before_date cannot be used together" }], isError: true };
+      }
+      const beforeDate = args.before_date ? parseFlexibleDate(String(args.before_date)) : undefined;
       let reports;
-      if (all) {
-        reports = await fetchAllReports({ apiKey, apiBaseUrl, orgScope: scope.orgScope, projectId, status, limit, debug });
-      } else {
-        reports = await fetchReports({ apiKey, apiBaseUrl, orgScope: scope.orgScope, projectId, status, limit, beforeDate, debug });
+      try {
+        if (all) {
+          reports = await fetchAllReports({ apiKey, apiBaseUrl, orgScope: scope.orgScope, projectId, status, kind, limit, debug });
+        } else {
+          reports = await fetchReports({ apiKey, apiBaseUrl, orgScope: scope.orgScope, projectId, status, kind, limit, beforeDate, debug });
+        }
+      } catch (err) {
+        if (err instanceof ReportKindUnsupportedError) {
+          return { content: [{ type: "text", text: "kind needs a newer PostgresAI API: call list_reports without kind to list all reports" }], isError: true };
+        }
+        throw err;
       }
       return { content: [{ type: "text", text: JSON.stringify(reports, null, 2) }] };
     }
@@ -895,8 +1041,688 @@ export async function handleToolCall(
     throw new Error(`Unknown tool: ${toolName}`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // The platform's own words, as the CLI prints them (errorText: no "HTTP 409 - Request failed" prefix).
+    if (DEPLOY_SURFACE_TOOLS.has(toolName)) return failedReply(errorText(err));
     return { content: [{ type: "text", text: message }], isError: true };
   }
+}
+
+/** The tools tools/list returns (also read by the CLI parity test and the README check, postgresai#597). */
+export function mcpTools() {
+  return [
+    {
+      name: "orgs_list",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "List organizations the current PostgresAI API token can reach (same as `pgai orgs --json`). Returns a JSON array with org_id, alias, name, and is_active. Call this first with a global token to discover valid org_id values for organization-scoped tools.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "mon_sql",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Run one read-only DuckDB SELECT against a Monitoring v4 (pgai-mon) telemetry store, not the production database. Discover views with duckdb_views() and metrics with metric_dict; query samples with pgai_samples(...), counter rates with prom_rate/prom_increase_pure, and query names with query_text_names. Returns lossless JSON with columns, rows and truncated; remote results have a 1 MB budget, so aggregate or add SQL LIMIT. Requires exactly one project (from list_projects) or instance_id (from list_monitoring_instances). An unknown_kind failure means the monitoring box still runs Monitoring v3 (VictoriaMetrics), which mon_sql cannot query: tell the user that PostgresAI support upgrades it to v4.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          query: { type: "string", minLength: 1, description: "One read-only DuckDB SELECT or WITH ... SELECT; enforced by pgai-mon." },
+          project: { type: "string", minLength: 1, description: "Project ID, alias or name (list_projects); not with instance_id." },
+          instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID (list_monitoring_instances); not with project." },
+          limit: { type: "integer", minimum: 1, description: "Optional cap on returned rows; absent preserves the CLI result. Does not reduce remote work: use SQL LIMIT for that." },
+          timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds; default matches CLI poll pacing (11 minutes if unavailable)." },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "mon_dashboard",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Inspect a Monitoring v4 dashboard or single panel by Console URL or instance/uid/panel flags (defaults: 6h window, first dashboard, up to 12 panels, top 8 series). Hits the platform result cache when recently viewed, and returns baseline (p50), peak with exact UTC timestamp, server-filled DuckDB SQL for mon_sql follow-ups, plus a downsampled timeline and sibling panel IDs when focused on one panel. Organization: an explicit org_id first, then PGAI_ORG / PGAI_ORG_ID set for this MCP server, then the alias in url, then the stored org. project is from list_projects, instance_id from list_monitoring_instances.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          url: { type: "string", minLength: 1, description: "Console monitoring dashboard URL (carries org, instance UUID, dashboard uid, from/to, var-* filters, and optional panel=<id>)." },
+          project: { type: "string", minLength: 1, description: "Project ID, alias or name (when url and instance_id are omitted)." },
+          instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID (overrides url)." },
+          uid: { type: "string", minLength: 1, description: "Dashboard UID (default: first dashboard; overrides url)." },
+          panel: { type: "integer", minimum: 0, description: "Numeric panel ID to focus on (default: first 12 panels; overrides url)." },
+          from: { type: "string", minLength: 1, description: "Start time: ISO UTC, epoch ms/s, or relative like now-6h (default: now-6h; overrides url)." },
+          to: { type: "string", minLength: 1, description: "End time: ISO UTC, epoch ms/s, or relative like now or now-1h (default: now; overrides url)." },
+          vars: { type: "object", description: "Optional dashboard variable overrides (replaces URL var for each key, e.g. { db_name: 'app' })." },
+          include_sql: { type: "boolean", description: "Include server-filled DuckDB SQL per panel query (default: true)." },
+          raw: { type: "boolean", description: "Include all series, rows, and full un-downsampled points (default: false)." },
+          format: { type: "string", enum: ["markdown", "json"], description: "Output format: compact markdown digest (default) or structured json." },
+          timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds for uncached panels (default: 90)." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "list_issues",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "List issues from PostgresAI API. Returns a JSON array with id, title, status (open/closed), created_at, and is_hidden only when true; a second text block provides pagination guidance when available. Pass a returned id as issue_id to view_issue for details/comments or list_action_items for actions.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          org_id: { type: "number", description: "Organization ID. Optional with a per-organization token (falls back to config); REQUIRED with a global token, which can reach every organization the user belongs to and will not assume one. Use orgs_list / `pgai orgs` to discover valid values." },
+          status: { type: "string", description: "Filter by status: 'open', 'closed', or omit for all (note: the CLI defaults to open). Rows carry status as 'open'/'closed'." },
+          limit: { type: "number", description: `Max number of issues to return (default: ${DEFAULT_ISSUES_LIMIT}; the API returns at most ${MAX_ISSUES_PER_REQUEST}). A second text block says which rows of how many were returned and how to get the rest.` },
+          offset: { type: "number", description: "Number of issues to skip (default: 0)" },
+          hidden_only: { type: "boolean", description: "List only hidden issues (PostgresAI staff; same as CLI --hidden-only)" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "view_issue",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "View a specific issue with its comments and who has seen it (seen_by). Viewing records the token owner in the issue's seen-by list as an AI agent.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Issue ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "post_issue_comment",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Post a new comment to an issue (optionally as a reply). Local files passed via 'attachments' are uploaded to PostgresAI storage and the resulting markdown links are appended to the comment body (image extensions render inline).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Issue ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          content: { type: "string", description: "Comment text (supports \\n as newline)" },
+          parent_comment_id: { type: "string", description: "Parent comment ID (UUID) for replies" },
+          attachments: {
+            type: "array",
+            items: { type: "string" },
+            description: "Local file paths to upload and append as markdown links (images render inline). Either 'content' or 'attachments' must be non-empty.",
+          },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "create_issue",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Create a new issue in PostgresAI. Local files passed via 'attachments' are uploaded to PostgresAI storage and the resulting markdown links are appended to the issue description.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Issue title (required)" },
+          description: { type: "string", description: "Issue description (supports \\n as newline)" },
+          org_id: { type: "number", description: "Organization ID. Optional with a per-organization token (uses the config value); REQUIRED with a global token, which can reach every organization the user belongs to and will not assume one. Use orgs_list / `pgai orgs` to discover valid values." },
+          project_id: { type: "number", description: "Project ID to associate the issue with" },
+          labels: {
+            type: "array",
+            items: { type: "string" },
+            description: "Labels to apply to the issue",
+          },
+          attachments: {
+            type: "array",
+            items: { type: "string" },
+            description: "Local file paths to upload and append as markdown links to the description (images render inline)",
+          },
+          is_hidden: { type: "boolean", description: "Create as a hidden, staff-internal issue (PostgresAI staff only; same as CLI --hidden)" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["title"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "update_issue",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Update an existing issue (title, description, status, labels, is_hidden). Use status=1 to close, status=0 to reopen. Local files passed via 'attachments' are uploaded and appended to 'description'; if 'description' is omitted, the existing description is fetched first and appended to.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Issue ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          title: { type: "string", description: "New title (supports \\n as newline)" },
+          description: { type: "string", description: "New description (supports \\n as newline)" },
+          status: { type: "number", description: "Status: 0=open, 1=closed" },
+          labels: {
+            type: "array",
+            items: { type: "string" },
+            description: "Labels to set on the issue",
+          },
+          attachments: {
+            type: "array",
+            items: { type: "string" },
+            description: "Local file paths to upload and append as markdown links (images render inline). When provided without 'description', the existing description is fetched and appended to.",
+          },
+          is_hidden: { type: "boolean", description: "true hides the issue, false unhides it (PostgresAI staff only; same as CLI --hidden / --no-hidden). Omit (or pass null) to leave unchanged." },
+          notify: { type: "boolean", description: "With is_hidden=false: send the new-issue email and Slack post (same as CLI --notify). Sent only the first time the issue becomes visible; the result says whether it was requested." },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "update_issue_comment",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Update an existing issue comment. Local files passed via 'attachments' are uploaded and appended to 'content' as markdown links.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          comment_id: { type: "string", description: "Comment ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          content: { type: "string", description: "New comment text (supports \\n as newline). Either 'content' or 'attachments' must be non-empty." },
+          attachments: {
+            type: "array",
+            items: { type: "string" },
+            description: "Local file paths to upload and append as markdown links (images render inline)",
+          },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["comment_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "upload_file",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Upload a local file to PostgresAI storage. Returns the storage URL and a ready-to-paste markdown link (image extensions get the inline `![](url)` form, others get `[](url)`). For posting attachments alongside an issue or comment, prefer the 'attachments' parameter on the issue/comment tools — this tool is for ad-hoc uploads or when you need the URL out of band.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Local file path to upload (absolute or relative to CWD)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "download_file",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Download a file from PostgresAI storage by URL (full URL under the storage base, or a relative path like /files/123/foo.png).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "Full URL (must be under the configured storage base) or relative storage path (e.g. /files/123/foo.png)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          output_path: { type: "string", description: "Local destination path (default: derive filename from URL, save in CWD). When omitted, the path-traversal guard restricts the destination to CWD." },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["url"],
+        additionalProperties: false,
+      },
+    },
+    // Action Items Tools
+    {
+      name: "view_action_item",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "View action item(s) with all details. Supports single ID or multiple IDs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action_item_id: { type: "string", description: "Single action item ID (UUID)" },
+          action_item_ids: { type: "array", items: { type: "string" }, description: "Multiple action item IDs (UUIDs)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "list_action_items",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "List action items for an issue_id from list_issues or view_issue. Returns a JSON array with id, issue_id, title, description, severity, is_done, done_by, done_at, status, status_reason, status_changed_by, status_changed_at, sql_action, configs, created_at, and updated_at. Pass a returned id as action_item_id to view_action_item or update_action_item.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Issue ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "create_action_item",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Create an action item for an issue_id from list_issues or view_issue, with a title and optional description, sql_action, and configs. Returns a JSON object with id (the created action item UUID). Pass id as action_item_id to view_action_item for full details or update_action_item to edit it. Stores proposed SQL/configuration changes; does not execute them.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Issue ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          title: { type: "string", description: "Action item title" },
+          description: { type: "string", description: "Detailed description" },
+          sql_action: { type: "string", description: "Proposed SQL, stored for the user to review and run (never executed by PostgresAI), e.g. 'DROP INDEX CONCURRENTLY idx_unused;'" },
+          configs: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                parameter: { type: "string" },
+                value: { type: "string" },
+              },
+              required: ["parameter", "value"],
+            },
+            description: "Proposed configuration parameter changes (stored, never applied by PostgresAI)",
+          },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id", "title"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "update_action_item",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Update an action item: mark as done/not done, approve/reject, or edit title/description, the proposed sql_action or configs (same as `pgai issues update-action-item`). status_reason applies only when status is also supplied. Use an action_item_id from list_action_items, view_action_item, or create_action_item. Returns a JSON object with success: true, not the updated record. Call view_action_item with the same action_item_id to fetch the updated fields. Does not execute the stored SQL/configuration changes.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action_item_id: { type: "string", description: "Action item ID (UUID)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          title: { type: "string", description: "New title" },
+          description: { type: "string", description: "New description" },
+          is_done: { type: "boolean", description: "Mark as done (true) or not done (false); a real boolean, not a string" },
+          status: { type: "string", description: "Approval status: 'waiting_for_approval', 'approved', or 'rejected'" },
+          status_reason: { type: "string", description: "Reason for approval/rejection" },
+          sql_action: { type: "string", description: "New proposed SQL (stored, never executed by PostgresAI); an empty string clears it" },
+          configs: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { parameter: { type: "string" }, value: { type: "string" } },
+              required: ["parameter", "value"],
+            },
+            description: "Proposed configuration changes: replaces all of them (not with clear_configs)",
+          },
+          clear_configs: { type: "boolean", description: "Remove all proposed configuration changes" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["action_item_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "deploy_monitoring",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      description: "Put a Postgres database under PostgresAI Cloud monitoring (same as `pgai mon deploy`): prepares the monitoring role (an admin URL creates it; with another user's URL the result carries the SQL for the user to run as an admin; for a private RDS over AWS PrivateLink the SQL is written to a 0600 file on this machine), starts monitoring (on PostgresAI's shared monitoring machine for Starter/Growth, or on a dedicated monitoring box for Scale — all tiers include a 14-day free trial with no card required), and returns JSON with status (ready | in_progress | deleting | deleted | inactive | action_required | failed), health_url (the project's Database health in the console), console_url (native Console dashboards on the shared machine), dashboard_url (Grafana on dedicated boxes, null on the shared machine) and next (the exact next action). Pass plan: 'starter' (shared machine, 14-day free trial with no card required, then $16/mo), 'growth' (shared machine, 14-day free trial with no card required, then $128/mo), or 'scale' (dedicated box, 14-day free trial with no card required, then $512/mo); plan is not yet supported for AWS PrivateLink deploys. Free trials, billed deploys, and dedicated boxes with cloud choice wait for yes: true (without it the result is action_required with the free-trial confirmation or price and requires_payment_method, so show it to the user first); non-trial, non-billed shared-machine deploys (such as an additional database on an already-monitored cluster or a free slot) proceed without yes: true. It does not wait for the deployment: follow it with monitoring_instance_status (id_or_name: the result's id; wait_seconds up to 50), which needs no database credentials; list_monitoring_instances lists every instance, delete_monitoring_instance stops one (also the way out of status failed), set_monitoring_instance changes its vCPUs. Safe to call again. On the shared monitoring machine, PostgresAI connects over the internet, so TLS is required (use sslmode=require or verify-full; sslmode=disable, allow, and prefer are rejected). Call with ip_first: true (with or without database_url) to get the shared machine's fixed IPv4/IPv6 allowlist (step allow_shared, allowlist: { ipv4, ipv6 }; status ready without database_url, action_required with database_url) without touching the database. For dedicated boxes, when PostgresAI can't reach the database the way an IP allowlist refuses (or with ip_first: true and database_url), the box's IP is reserved first and the result is action_required with step allow_ip (ip, cidr, host, port, reserved_until): give the user the cidr and port to allow on the database, then call again with ip_allowed: true. ClickHouse Managed Postgres, RDS and Supabase are detected from the host. An RDS instance that is not publicly accessible is monitored over AWS PrivateLink (no public IP, nothing opened): the user creates a CloudFormation stack in their AWS account from a link. Until the stack exists the result is action_required with step privatelink_stack and cfn_url: give the user the link to open in the RDS's AWS account (the stack keeps its name); once they say it is created, call again. When this machine's aws CLI can read the RDS (read-only; aws_profile picks the profile, no_aws: true skips it), the link is filled in and the stack is found by itself; otherwise pass vpce_service, the stack's VpceServiceName output. When the URL's user can't create the monitoring role, or this machine can't reach the database (a private RDS seen from outside its VPC), the result is action_required with step prepare_db, sql_file, env_file and nonce (the SQL and the monitoring password are written to 0600 files on this machine and never returned): give the user the sql_file path to run as the master user in that database, never read sql_file or env_file yourself, and once they say it ran, call again without monitoring_password and nonce (env_file is loaded automatically). host_stats: true adds host CPU, memory, disk and IOPS through a read-only role the stack creates (host_stats_role: its HostStatsRoleArn output, when not read from AWS). Aurora and RDS Proxy endpoints are not supported over PrivateLink. Supabase needs no password: pass the project's URL (postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres, or its pooler URL), or no URL at all: provider: \"supabase\" lists the connected Supabase organization's projects (supabase_org, projects: name, region, ref, and why one can't be picked), and supabase_project (its exact name or ref) picks one; ask the user which. It defaults to Supabase Database Token Access (minimal read-only OAuth app; no database role created, requires PG 17.6.1.081+ and project-wide SSL enforcement): the first time, the result is action_required with a consent link in next; give it to the user to open and approve, then call again. If the result is action_required with step confirm_ssl_enforcement, warn the user that enabling Database Token Access turns on project-wide SSL enforcement and closes existing non-SSL/dedicated pooler connections, then call again with confirm_ssl_enforcement: true once confirmed (or pg_monitor: true to keep SSL unchanged and use postgres_ai_mon with full Supabase OAuth access). If step is full_access_required, explain why full access is needed and call again with pg_monitor: true once approved. Elsewhere the URL must carry its password, and only these query parameters: sslmode, channel_binding, application_name. PGAI_MON_PASSWORD, PGPASSWORD and CLICKHOUSE_KEY_ID + CLICKHOUSE_KEY_SECRET of the server process are not used (pass clickhouse_key), and a TLS failure is not retried in plaintext (use sslmode=require or verify-full; sslmode=disable is rejected on the shared machine and only works for a dedicated Scale box against a server without TLS). For another database on a server PostgresAI already monitors for the org, an admin URL with sslmode=require (or verify-*), each query parameter once, is enough: PostgresAI fills in the password of postgres_ai_mon it keeps, over TLS only (on a dedicated Scale box without TLS, pass the postgres_ai_mon URL; if nobody has its password, the user turns on TLS on the server, or sets a new password they choose from the pgai CLI). Where the server takes TLS and nobody has the password, reset_password: true with confirm_reset_password: true (once the user agrees) gives postgres_ai_mon a new generated password that only PostgresAI keeps. name sets the instance's name (default host[:port]/database).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          database_url: { type: "string", description: "postgresql:// URL with the password in it (admin, or the postgres_ai_mon role); a Supabase project's URL needs no password. Use sslmode=require or verify-full on the shared machine. Not needed for a Supabase project picked with provider: \"supabase\" / supabase_project, nor with ip_first: true on the shared machine." },
+          supabase_project: { type: "string", description: "Supabase: the project to monitor, by its exact name or project ID (ref), instead of a URL; from the projects a previous result listed. Implies provider supabase." },
+          confirm_reset_password: { type: "boolean", description: "The user agreed to reset_password (anything else that logs in as postgres_ai_mon then needs the new password). Separate from yes, which accepts the trial, price and place." },
+          name: { type: "string", description: "The monitoring instance's name (default: host[:port]/database); ignored for a database already monitored; not over AWS PrivateLink." },
+          reset_password: { type: "boolean", description: "postgres_ai_mon exists and nobody has its password: with an admin database_url, give it a new generated password that only PostgresAI keeps (never returned). Anything else that logs in as postgres_ai_mon stops working, so it needs confirm_reset_password: true, given once the user agrees (yes: true accepts only the price). Refused while another database on the server is monitored (delete those first), for Supabase, for a custom monitoring_user, and over AWS PrivateLink." },
+          plan: { type: "string", enum: ["starter", "growth", "scale"], description: "Monitoring plan: starter (shared machine, $16/mo), growth (shared machine, $128/mo), or scale (dedicated box, $512/mo) — all include a 14-day free trial with no card required. Not yet supported for AWS PrivateLink deploys." },
+          provider: { type: "string", description: "generic (direct PostgreSQL URL; alias: self-managed) | clickhouse | rds | supabase (default: detected from the host)" },
+          clickhouse_key: { type: "string", description: "ClickHouse Cloud API key as <key-id>:<key-secret> (Basic Service API Reader), for CPU, memory and disk" },
+          yes: { type: "boolean", description: "Deploy: accept the free trial or where the box runs and its price. Without it, free trials, billed deploys, and dedicated boxes with cloud choice are not provisioned: the result has status action_required with the trial or price (and choices for dedicated boxes); show them to the user, then call again with yes: true (and cloud/location if they chose another place). Non-trial, non-billed shared-machine deploys proceed without yes: true." },
+          cloud: { type: "string", description: "Where a dedicated monitoring box runs: aws or hetzner (default: the database's cloud, else the platform's default). Ignored on the shared machine." },
+          location: { type: "string", description: "A location of that cloud, from the result's choices (default: the database's region, else the cloud's default). Ignored on the shared machine." },
+          coupon: { type: "string", description: "Stripe promotion code for the organization's monitoring subscription (applies when it is first created)" },
+          vcpus: { type: "integer", minimum: 1, maximum: 1024, description: "vCPUs of the database server. Without it there is no AAS (database load) data for this database: ask the user for it" },
+          monitoring_user: { type: "string", description: "Monitoring role to create or use (default postgres_ai_mon). A custom role always carries its own password: PostgresAI keeps only postgres_ai_mon's, so pass the role's own URL as database_url (an admin URL creates only postgres_ai_mon). Not for Supabase (which uses Database Token Access by default, or postgres_ai_mon with pg_monitor: true), nor for a private RDS over AWS PrivateLink" },
+          ip_first: { type: "boolean", description: "On the shared machine: return the fixed IPv4/IPv6 allowlist (step allow_shared; status ready without database_url, action_required with database_url) without connecting to the database. On dedicated boxes: reserve the box's IP and stop before the box (step allow_ip: ip, cidr, host, port, reserved_until)." },
+          ip_allowed: { type: "boolean", description: "The database now allows the reserved IP (a previous result's step allow_ip): create the box with it. Give the user the cidr and port to allow first, and call with ip_allowed: true only once they confirm" },
+          pg_monitor: { type: "boolean", description: "Supabase: opt out of Database Token Access and create a least-privilege postgres_ai_mon role (zero table-data access, works on PG 15–16, keeps SSL enforcement unchanged; requires full Supabase OAuth access)" },
+          confirm_ssl_enforcement: { type: "boolean", description: "Supabase: confirm enabling project-wide SSL enforcement for Database Token Access (required after step confirm_ssl_enforcement when SSL enforcement is currently off)" },
+          privatelink: { type: "boolean", description: "RDS: true monitors it over AWS PrivateLink (it is not publicly accessible), false directly (it is). Default: decided from AWS or public DNS; asked (action_required) when neither tells" },
+          vpce_service: { type: "string", description: "RDS over PrivateLink: the stack's VpceServiceName output (com.amazonaws.vpce.<region>.vpce-svc-<id>), from the user, after step privatelink_stack" },
+          host_stats: { type: "boolean", description: "RDS over PrivateLink: also host CPU, memory, disk and IOPS, through a read-only role the stack creates in the user's account" },
+          host_stats_role: { type: "string", description: "RDS over PrivateLink with host_stats: the stack's HostStatsRoleArn output, when it is not read from AWS" },
+          aws_profile: { type: "string", description: "RDS: the aws CLI profile that reads the RDS and its stack (read-only); default: the aws CLI's own (AWS_PROFILE, default, the instance role)" },
+          no_aws: { type: "boolean", description: "RDS: do not use the aws CLI on this machine" },
+          terraform: { type: "boolean", description: "RDS over PrivateLink: write the stack as a Terraform module (in the current directory) instead of the CloudFormation link" },
+          monitoring_password: { type: "string", description: "RDS over PrivateLink (optional legacy override): password for postgres_ai_mon if not using the 0600 env_file written by step prepare_db (with nonce)" },
+          nonce: { type: "string", description: "RDS over PrivateLink (optional legacy override): nonce matching monitoring_password if not using the 0600 env_file written by step prepare_db" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    // Monitoring instances (`pgai mon instances ...`, postgresai#597)
+    {
+      name: "list_monitoring_instances",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "List the organization's monitoring instances (same as `pgai mon instances list --json`). Returns a JSON array: id, name, provider, status in deploy_monitoring's words (ready | in_progress | deleting | deleted | inactive | action_required | failed), health_url (Database health), console_url or dashboard_url, vcpus, shared, and step allow_ip for an IP waiting to be allowed. Pass an id (or a unique name) to monitoring_instance_status, delete_monitoring_instance or set_monitoring_instance, or as instance_id to mon_sql / mon_dashboard.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "monitoring_instance_status",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: `One monitoring instance as deploy_monitoring reports it (same as \`pgai mon instances watch <id-or-name> --json\`), with no database credentials: status, health_url, console_url or dashboard_url, and next (the exact next action). wait_seconds (0-${MAX_STATUS_WAIT_SECONDS}, default 0) follows an instance still in_progress until it is ready or the time is up; call again to keep following it.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          id_or_name: { type: "string", minLength: 1, description: "The instance's id (from deploy_monitoring or list_monitoring_instances), or its name when unique" },
+          wait_seconds: { type: "integer", minimum: 0, maximum: MAX_STATUS_WAIT_SECONDS, description: `Follow an instance in progress for up to this many seconds (default 0: answer at once; at most ${MAX_STATUS_WAIT_SECONDS}, under a 60 s tool-call timeout)` },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["id_or_name"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "delete_monitoring_instance",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      description: "Stop monitoring a database and delete its monitoring instance (same as `pgai mon instances delete <id-or-name> --yes --json`); also the way out of status failed before deploying again. Without yes: true nothing is deleted: the result is action_required, so ask the user first. With it: status deleting, billing (what the delete did to the subscription, when anything), and next (for a PrivateLink box, the AWS stack only the user can delete). Before deploying the same database again, call monitoring_instance_status until it says deleted or that there is no such instance (the platform drops deleted instances from the list).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          id_or_name: { type: "string", minLength: 1, description: "The instance's id, or its name when unique (list_monitoring_instances)" },
+          yes: { type: "boolean", description: "The user confirmed: delete it. Without it nothing is deleted (action_required)" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["id_or_name"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "set_monitoring_instance",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Set the database server's vCPUs on a monitoring instance (same as `pgai mon instances set <id-or-name> --vcpus <n> --json`): AAS (database load) is collected only with them. Returns status, vcpus, previous_vcpus, changed and next. Only an organization admin can change it: otherwise the result is action_required. A Supabase project's vCPUs follow its compute size and cannot be set here (the platform refuses: tell the user to resize the project in Supabase).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          id_or_name: { type: "string", minLength: 1, description: "The instance's id, or its name when unique (list_monitoring_instances)" },
+          vcpus: { type: "integer", minimum: 1, maximum: 1024, description: "vCPUs of the database server (ask the user)" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["id_or_name", "vcpus"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "list_projects",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "List the organization's projects (same as `pgai projects --json`). Returns a JSON array: project_id, alias, name, monitoring_instance_ids, and Joe / DBLab state (joe_ready, instance_id, dblab_instance_id, tunnel). Pass a project_id, alias or name as project to mon_sql or mon_dashboard, or a project_id to list_reports or create_issue.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "billing_status",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Whether the organization has a payment method on file (same as `pgai billing status --json`). Returns org, has_payment_method (true, false, or null when it could not be checked) and billing_url (where the user adds one). Read-only and safe to poll while the user adds a card; it checks no promo code and connects to no database.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    // Reports Tools
+    {
+      name: "list_reports",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "List checkup reports and Database health collections (same as `pgai reports list --json`): each has kind ('checkup' or 'health'), id, project, status and timestamps. Filter with kind, project_id, status and before_date (not with all). Use get_report_data to fetch a checkup report's content.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          project_id: { type: "number", description: "Filter by project ID (list_projects)" },
+          kind: { type: "string", enum: ["checkup", "health"], description: "Only checkup reports, or only Database health collections" },
+          status: { type: "string", description: "Filter by status (e.g., 'completed'; Database health collections have none)" },
+          limit: { type: "number", description: "Max number of reports to return (default: 20; kept within 1-100, as the CLI does)" },
+          before_date: { type: "string", description: "Show reports created before this date (YYYY-MM-DD, DD.MM.YYYY, YYYY-MM-DD HH:mm, etc.); not with all" },
+          all: { type: "boolean", description: "Fetch all reports (paginated automatically); not with before_date" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "list_report_files",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "List files in a checkup report (metadata only, no content). Checkup reports are JSON, one file per check. Either report_id or check_id must be provided. For findings and recommendations, use the issues tools (list_issues, view_issue).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          report_id: { type: "number", description: "Checkup report ID (optional if check_id is provided)" },
+          type: { type: "string", enum: ["json", "md"], description: "File type: 'json' (default), or 'md' for markdown that the legacy postgres-checkup tool uploaded" },
+          check_id: { type: "string", description: "Filter by check ID (e.g., 'H002', 'F004')" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "get_report_data",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description: "Get checkup report file content: the JSON data of each check, in a 'data' field. Either report_id or check_id must be provided. For findings and recommendations, use the issues tools (list_issues, view_issue).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          report_id: { type: "number", description: "Checkup report ID (optional if check_id is provided)" },
+          type: { type: "string", enum: ["json", "md"], description: "File type: 'json' (default), or 'md' for markdown that the legacy postgres-checkup tool uploaded" },
+          check_id: { type: "string", description: "Filter by check ID (e.g., 'H002', 'F004')" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "list_walls_and_cliffs",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description:
+        "Evaluate version-aware Postgres Walls (hard limits: 64 TiB cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, OID/catalog churn, WAL slots, columns, TOAST OID exhaustion) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout tie-break, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          project: { type: "string", description: "Project ID, alias, or name" },
+          instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+          history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+          platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"], description: "Cloud platform ceiling override" },
+          include_safe: { type: "boolean", description: "Include SAFE and UNKNOWN items (default: false)" },
+          include_cone_points: { type: "boolean", description: "Include projected p10/p50/p90 forecast cone points" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "inspect_wall_or_cliff",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description:
+        "Deep-dive inspection of one specific Wall or Performance Cliff (e.g., W1_total_storage, W5_multixact_members, C1_lockmanager_fastpath, C3_subtrans_slru). Returns forecast cones, armed precursors, reclaim runway simulation, PG version behavior, and concrete mitigation steps.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          item_id: { type: "string", description: "Wall or cliff ID (e.g., W1_total_storage, C1_lockmanager_fastpath)" },
+          project: { type: "string", description: "Project ID, alias, or name" },
+          instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+          history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
+          platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"] },
+        },
+        required: ["item_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "simulate_upgrade_cliffs",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description:
+        "Simulate how upgrading to a newer Postgres major version (e.g., PG18 or PG19) eliminates or mitigates active Walls and Performance Cliffs for a project.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          target_pg_version: { type: "number", description: "Target Postgres major version (e.g., 18 or 19)" },
+          project: { type: "string", description: "Project ID, alias, or name" },
+          instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+        },
+        required: ["target_pg_version"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "query_monitoring",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      description:
+        "Run a live monitoring query against a project's monitoring box. Automatically supports both v4 monitoring (pgai-mon DuckDB SQL) and v3 monitoring (VictoriaMetrics PromQL instant/range).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          query: { type: "string", description: "PromQL expression (v3) or DuckDB SQL query (v4)" },
+          project: { type: "string", description: "Project ID, alias, or name" },
+          instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
+          dialect: { type: "string", enum: ["auto", "sql", "promql"], description: "Query dialect (default: auto-detect)" },
+          at: { type: "string", description: "RFC3339 timestamp for PromQL instant query" },
+          start: { type: "string", description: "RFC3339 start timestamp for PromQL range query" },
+          end: { type: "string", description: "RFC3339 end timestamp for PromQL range query" },
+          step_s: { type: "number", description: "Step in seconds for PromQL range query" },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  ];
 }
 
 export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: boolean }): Promise<void> {
@@ -909,581 +1735,7 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
     { capabilities: { tools: {} } }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return {
-      tools: [
-        {
-          name: "orgs_list",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "List organizations the current PostgresAI API token can reach (same as `pgai orgs --json`). Returns a JSON array with org_id, alias, name, and is_active. Call this first with a global token to discover valid org_id values for organization-scoped tools.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "mon_sql",
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-          description: "Run one read-only DuckDB SELECT against a Monitoring v4 (pgai-mon) telemetry store, not the production database. Discover views with duckdb_views() and metrics with metric_dict; query samples with pgai_samples(...), counter rates with prom_rate/prom_increase_pure, and query names with query_text_names. Returns lossless JSON with columns, rows and truncated; remote results have a 1 MB budget, so aggregate or add SQL LIMIT. Requires exactly one project or instance_id. An unknown_kind failure means the box may need upgrading from v3 VictoriaMetrics to v4.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              query: { type: "string", minLength: 1, description: "One read-only DuckDB SELECT or WITH ... SELECT; enforced by pgai-mon." },
-              project: { type: "string", minLength: 1, description: "Project ID, alias or name; not with instance_id." },
-              instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID; not with project." },
-              limit: { type: "integer", minimum: 1, description: "Optional cap on returned rows; absent preserves the CLI result. Does not reduce remote work: use SQL LIMIT for that." },
-              timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds; default matches CLI poll pacing (11 minutes if unavailable)." },
-            },
-            required: ["query"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "mon_dashboard",
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-          description: "Inspect a Monitoring v4 dashboard or single panel by Console URL or instance/uid/panel flags (defaults: 6h window, first dashboard, up to 12 panels, top 8 series). Hits the platform result cache when recently viewed, and returns baseline (p50), peak with exact UTC timestamp, server-filled DuckDB SQL for mon_sql follow-ups, plus a downsampled timeline and sibling panel IDs when focused on one panel. When url is passed without org_id, the organization alias is inferred from the URL; explicit org_id overrides it.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              url: { type: "string", minLength: 1, description: "Console monitoring dashboard URL (carries org, instance UUID, dashboard uid, from/to, var-* filters, and optional panel=<id>)." },
-              project: { type: "string", minLength: 1, description: "Project ID, alias or name (when url and instance_id are omitted)." },
-              instance_id: { type: "string", minLength: 1, description: "Monitoring instance UUID (overrides url)." },
-              uid: { type: "string", minLength: 1, description: "Dashboard UID (default: first dashboard; overrides url)." },
-              panel: { type: "integer", minimum: 0, description: "Numeric panel ID to focus on (default: first 12 panels; overrides url)." },
-              from: { type: "string", minLength: 1, description: "Start time: ISO UTC, epoch ms/s, or relative like now-6h (default: now-6h; overrides url)." },
-              to: { type: "string", minLength: 1, description: "End time: ISO UTC, epoch ms/s, or relative like now or now-1h (default: now; overrides url)." },
-              vars: { type: "object", description: "Optional dashboard variable overrides (replaces URL var for each key, e.g. { db_name: 'app' })." },
-              include_sql: { type: "boolean", description: "Include server-filled DuckDB SQL per panel query (default: true)." },
-              raw: { type: "boolean", description: "Include all series, rows, and full un-downsampled points (default: false)." },
-              format: { type: "string", enum: ["markdown", "json"], description: "Output format: compact markdown digest (default) or structured json." },
-              timeout_seconds: { type: "integer", minimum: 1, maximum: 1800, description: "Wait budget in seconds for uncached panels (default: 90)." },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "list_issues",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "List issues from PostgresAI API. Returns a JSON array with id, title, status (open/closed), created_at, and is_hidden only when true; a second text block provides pagination guidance when available. Pass a returned id as issue_id to view_issue for details/comments or list_action_items for actions.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              org_id: { type: "number", description: "Organization ID. Optional with a per-organization token (falls back to config); REQUIRED with a global token, which can reach every organization the user belongs to and will not assume one. Use orgs_list / `pgai orgs` to discover valid values." },
-              status: { type: "string", description: "Filter by status: 'open', 'closed', or omit for all (note: the CLI defaults to open). Rows carry status as 'open'/'closed'." },
-              limit: { type: "number", description: `Max number of issues to return (default: ${DEFAULT_ISSUES_LIMIT}; the API returns at most ${MAX_ISSUES_PER_REQUEST}). A second text block says which rows of how many were returned and how to get the rest.` },
-              offset: { type: "number", description: "Number of issues to skip (default: 0)" },
-              hidden_only: { type: "boolean", description: "List only hidden issues (PostgresAI staff; same as CLI --hidden-only)" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "view_issue",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "View a specific issue with its comments and who has seen it (seen_by). Viewing records the token owner in the issue's seen-by list as an AI agent.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              issue_id: { type: "string", description: "Issue ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["issue_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "post_issue_comment",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-          },
-          description: "Post a new comment to an issue (optionally as a reply). Local files passed via 'attachments' are uploaded to PostgresAI storage and the resulting markdown links are appended to the comment body (image extensions render inline).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              issue_id: { type: "string", description: "Issue ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              content: { type: "string", description: "Comment text (supports \\n as newline)" },
-              parent_comment_id: { type: "string", description: "Parent comment ID (UUID) for replies" },
-              attachments: {
-                type: "array",
-                items: { type: "string" },
-                description: "Local file paths to upload and append as markdown links (images render inline). Either 'content' or 'attachments' must be non-empty.",
-              },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["issue_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "create_issue",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-          },
-          description: "Create a new issue in PostgresAI. Local files passed via 'attachments' are uploaded to PostgresAI storage and the resulting markdown links are appended to the issue description.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              title: { type: "string", description: "Issue title (required)" },
-              description: { type: "string", description: "Issue description (supports \\n as newline)" },
-              org_id: { type: "number", description: "Organization ID. Optional with a per-organization token (uses the config value); REQUIRED with a global token, which can reach every organization the user belongs to and will not assume one. Use orgs_list / `pgai orgs` to discover valid values." },
-              project_id: { type: "number", description: "Project ID to associate the issue with" },
-              labels: {
-                type: "array",
-                items: { type: "string" },
-                description: "Labels to apply to the issue",
-              },
-              attachments: {
-                type: "array",
-                items: { type: "string" },
-                description: "Local file paths to upload and append as markdown links to the description (images render inline)",
-              },
-              is_hidden: { type: "boolean", description: "Create as a hidden, staff-internal issue (PostgresAI staff only; same as CLI --hidden)" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["title"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "update_issue",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "Update an existing issue (title, description, status, labels, is_hidden). Use status=1 to close, status=0 to reopen. Local files passed via 'attachments' are uploaded and appended to 'description'; if 'description' is omitted, the existing description is fetched first and appended to.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              issue_id: { type: "string", description: "Issue ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              title: { type: "string", description: "New title (supports \\n as newline)" },
-              description: { type: "string", description: "New description (supports \\n as newline)" },
-              status: { type: "number", description: "Status: 0=open, 1=closed" },
-              labels: {
-                type: "array",
-                items: { type: "string" },
-                description: "Labels to set on the issue",
-              },
-              attachments: {
-                type: "array",
-                items: { type: "string" },
-                description: "Local file paths to upload and append as markdown links (images render inline). When provided without 'description', the existing description is fetched and appended to.",
-              },
-              is_hidden: { type: "boolean", description: "true hides the issue, false unhides it (PostgresAI staff only; same as CLI --hidden / --no-hidden). Omit (or pass null) to leave unchanged." },
-              notify: { type: "boolean", description: "With is_hidden=false: send the new-issue email and Slack post (same as CLI --notify). Sent only the first time the issue becomes visible; the result says whether it was requested." },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["issue_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "update_issue_comment",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "Update an existing issue comment. Local files passed via 'attachments' are uploaded and appended to 'content' as markdown links.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              comment_id: { type: "string", description: "Comment ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              content: { type: "string", description: "New comment text (supports \\n as newline). Either 'content' or 'attachments' must be non-empty." },
-              attachments: {
-                type: "array",
-                items: { type: "string" },
-                description: "Local file paths to upload and append as markdown links (images render inline)",
-              },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["comment_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "upload_file",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-          },
-          description: "Upload a local file to PostgresAI storage. Returns the storage URL and a ready-to-paste markdown link (image extensions get the inline `![](url)` form, others get `[](url)`). For posting attachments alongside an issue or comment, prefer the 'attachments' parameter on the issue/comment tools — this tool is for ad-hoc uploads or when you need the URL out of band.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: "Local file path to upload (absolute or relative to CWD)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["path"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "download_file",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "Download a file from PostgresAI storage by URL (full URL under the storage base, or a relative path like /files/123/foo.png).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              url: { type: "string", description: "Full URL (must be under the configured storage base) or relative storage path (e.g. /files/123/foo.png)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              output_path: { type: "string", description: "Local destination path (default: derive filename from URL, save in CWD). When omitted, the path-traversal guard restricts the destination to CWD." },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["url"],
-            additionalProperties: false,
-          },
-        },
-        // Action Items Tools
-        {
-          name: "view_action_item",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "View action item(s) with all details. Supports single ID or multiple IDs.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              action_item_id: { type: "string", description: "Single action item ID (UUID)" },
-              action_item_ids: { type: "array", items: { type: "string" }, description: "Multiple action item IDs (UUIDs)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "list_action_items",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "List action items for an issue_id from list_issues or view_issue. Returns a JSON array with id, issue_id, title, description, severity, is_done, done_by, done_at, status, status_reason, status_changed_by, status_changed_at, sql_action, configs, created_at, and updated_at. Pass a returned id as action_item_id to view_action_item or update_action_item.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              issue_id: { type: "string", description: "Issue ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["issue_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "create_action_item",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-          },
-          description: "Create an action item for an issue_id from list_issues or view_issue, with a title and optional description, sql_action, and configs. Returns a JSON object with id (the created action item UUID). Pass id as action_item_id to view_action_item for full details or update_action_item to edit it. Stores proposed SQL/configuration changes; does not execute them.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              issue_id: { type: "string", description: "Issue ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              title: { type: "string", description: "Action item title" },
-              description: { type: "string", description: "Detailed description" },
-              sql_action: { type: "string", description: "SQL command to execute, e.g. 'DROP INDEX CONCURRENTLY idx_unused;'" },
-              configs: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    parameter: { type: "string" },
-                    value: { type: "string" },
-                  },
-                  required: ["parameter", "value"],
-                },
-                description: "Configuration parameter changes",
-              },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["issue_id", "title"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "update_action_item",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "Update an action item: mark as done/not done, approve/reject, or edit title/description. status_reason applies only when status is also supplied. Use an action_item_id from list_action_items, view_action_item, or create_action_item. Returns a JSON object with success: true, not the updated record. Call view_action_item with the same action_item_id to fetch the updated fields. Does not execute the stored SQL/configuration changes.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              action_item_id: { type: "string", description: "Action item ID (UUID)" },
-              ...ORG_ID_TOOL_PROPERTY,
-              title: { type: "string", description: "New title" },
-              description: { type: "string", description: "New description" },
-              is_done: { type: "boolean", description: "Mark as done (true) or not done (false)" },
-              status: { type: "string", description: "Approval status: 'waiting_for_approval', 'approved', or 'rejected'" },
-              status_reason: { type: "string", description: "Reason for approval/rejection" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            required: ["action_item_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "deploy_monitoring",
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-          },
-          description: "Put a Postgres database under PostgresAI Cloud monitoring (same as `pgai mon deploy`): prepares the monitoring role (an admin URL creates it; otherwise writes the SQL to a 0600 file on this machine), starts monitoring (on PostgresAI's shared monitoring machine for Starter/Growth, or on a dedicated monitoring box for Scale — all tiers include a 14-day free trial with no card required), and returns JSON with status (ready | in_progress | deleting | deleted | inactive | action_required | failed: the same words as pgai dblab deploy), health_url (the project's Database health in the console), console_url (native Console dashboards on the shared machine), dashboard_url (Grafana on dedicated boxes, null on the shared machine) and next (the exact next action). Pass plan: 'starter' (shared machine, 14-day free trial with no card required, then $16/mo), 'growth' (shared machine, 14-day free trial with no card required, then $128/mo), or 'scale' (dedicated box, 14-day free trial with no card required, then $512/mo); plan is not yet supported for AWS PrivateLink deploys. Free trials, billed deploys, and dedicated boxes with cloud choice wait for yes: true (without it the result is action_required with the free-trial confirmation or price and requires_payment_method, so show it to the user first); non-trial, non-billed shared-machine deploys (such as an additional database on an already-monitored cluster or a free slot) proceed without yes: true. It does not wait for the deployment: call it again to see the status. Safe to call again. On the shared monitoring machine, PostgresAI connects over the internet, so TLS is required (use sslmode=require or verify-full; sslmode=disable, allow, and prefer are rejected). Call with ip_first: true (with or without database_url) to get the shared machine's fixed IPv4/IPv6 allowlist (step allow_shared, allowlist: { ipv4, ipv6 }; status ready without database_url, action_required with database_url) without touching the database. For dedicated boxes, when PostgresAI can't reach the database the way an IP allowlist refuses (or with ip_first: true and database_url), the box's IP is reserved first and the result is action_required with step allow_ip (ip, cidr, host, port, reserved_until): give the user the cidr and port to allow on the database, then call again with ip_allowed: true. ClickHouse Managed Postgres, RDS and Supabase are detected from the host. An RDS instance that is not publicly accessible is monitored over AWS PrivateLink (no public IP, nothing opened): the user creates a CloudFormation stack in their AWS account from a link. Until the stack exists the result is action_required with step privatelink_stack and cfn_url: give the user the link to open in the RDS's AWS account (the stack keeps its name); once they say it is created, call again. When this machine's aws CLI can read the RDS (read-only; aws_profile picks the profile, no_aws: true skips it), the link is filled in and the stack is found by itself; otherwise pass vpce_service, the stack's VpceServiceName output. When the URL's user can't create the monitoring role, or this machine can't reach the database (a private RDS seen from outside its VPC), the result is action_required with step prepare_db, sql_file, env_file and nonce (the SQL and the monitoring password are written to 0600 files on this machine and never returned): give the user the sql_file path to run as the master user in that database, never read sql_file or env_file yourself, and once they say it ran, call again without monitoring_password and nonce (env_file is loaded automatically). host_stats: true adds host CPU, memory, disk and IOPS through a read-only role the stack creates (host_stats_role: its HostStatsRoleArn output, when not read from AWS). Aurora and RDS Proxy endpoints are not supported over PrivateLink. Supabase needs no password and defaults to Supabase Database Token Access (minimal read-only OAuth app; no database role created, requires PG 17.6.1.081+ and project-wide SSL enforcement): the first time, the result is action_required with a consent link in next; give it to the user to open and approve, then call again. If the result is action_required with step confirm_ssl_enforcement, warn the user that enabling Database Token Access turns on project-wide SSL enforcement and closes existing non-SSL/dedicated pooler connections, then call again with confirm_ssl_enforcement: true once confirmed (or pg_monitor: true to keep SSL unchanged and use postgres_ai_mon with full Supabase OAuth access). If step is full_access_required, explain why full access is needed and call again with pg_monitor: true once approved. Elsewhere the URL must carry its password, and only these query parameters: sslmode, channel_binding, application_name. PGAI_MON_PASSWORD, PGPASSWORD and CLICKHOUSE_KEY_ID + CLICKHOUSE_KEY_SECRET of the server process are not used (pass clickhouse_key), and a TLS failure is not retried in plaintext (use sslmode=require or verify-full; sslmode=disable is rejected on the shared machine and only works for a dedicated Scale box against a server without TLS). For another database on a server PostgresAI already monitors for the org, an admin URL with sslmode=require (or verify-*), each query parameter once, is enough: PostgresAI fills in the password of postgres_ai_mon it keeps, over TLS only (on a dedicated Scale box without TLS, pass the postgres_ai_mon URL; if nobody has its password, the user runs in a terminal: pgai mon instances delete the server's other databases, then pgai mon deploy <admin-url> --reset-password with PGAI_MON_PASSWORD set to a new one, then deploys them again with it).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              database_url: { type: "string", description: "postgresql:// URL with the password in it (admin, or the postgres_ai_mon role); use sslmode=require or verify-full on the shared machine. Optional when ip_first: true on the shared machine." },
-              plan: { type: "string", enum: ["starter", "growth", "scale"], description: "Monitoring plan: starter (shared machine, $16/mo), growth (shared machine, $128/mo), or scale (dedicated box, $512/mo) — all include a 14-day free trial with no card required. Not yet supported for AWS PrivateLink deploys." },
-              provider: { type: "string", description: "generic (direct PostgreSQL URL; alias: self-managed) | clickhouse | rds | supabase (default: detected from the host)" },
-              clickhouse_key: { type: "string", description: "ClickHouse Cloud API key as <key-id>:<key-secret> (Basic Service API Reader), for CPU, memory and disk" },
-              yes: { type: "boolean", description: "Deploy: accept the free trial or where the box runs and its price. Without it, free trials, billed deploys, and dedicated boxes with cloud choice are not provisioned: the result has status action_required with the trial or price (and choices for dedicated boxes); show them to the user, then call again with yes: true (and cloud/location if they chose another place). Non-trial, non-billed shared-machine deploys proceed without yes: true." },
-              cloud: { type: "string", description: "Where a dedicated monitoring box runs: aws or hetzner (default: the database's cloud, else the platform's default). Ignored on the shared machine." },
-              location: { type: "string", description: "A location of that cloud, from the result's choices (default: the database's region, else the cloud's default). Ignored on the shared machine." },
-              coupon: { type: "string", description: "Stripe promotion code for the organization's monitoring subscription (applies when it is first created)" },
-              vcpus: { type: "integer", minimum: 1, maximum: 1024, description: "vCPUs of the database server. Without it there is no AAS (database load) data for this database: ask the user for it" },
-              monitoring_user: { type: "string", description: "Monitoring role to create or use (default postgres_ai_mon). A custom role always carries its own password: PostgresAI keeps only postgres_ai_mon's, so pass the role's own URL as database_url (an admin URL creates only postgres_ai_mon). Not for Supabase (which uses Database Token Access by default, or postgres_ai_mon with pg_monitor: true), nor for a private RDS over AWS PrivateLink" },
-              ip_first: { type: "boolean", description: "On the shared machine: return the fixed IPv4/IPv6 allowlist (step allow_shared; status ready without database_url, action_required with database_url) without connecting to the database. On dedicated boxes: reserve the box's IP and stop before the box (step allow_ip: ip, cidr, host, port, reserved_until)." },
-              ip_allowed: { type: "boolean", description: "The database now allows the reserved IP (a previous result's step allow_ip): create the box with it. Give the user the cidr and port to allow first, and call with ip_allowed: true only once they confirm" },
-              pg_monitor: { type: "boolean", description: "Supabase: opt out of Database Token Access and create a least-privilege postgres_ai_mon role (zero table-data access, works on PG 15–16, keeps SSL enforcement unchanged; requires full Supabase OAuth access)" },
-              confirm_ssl_enforcement: { type: "boolean", description: "Supabase: confirm enabling project-wide SSL enforcement for Database Token Access (required after step confirm_ssl_enforcement when SSL enforcement is currently off)" },
-              privatelink: { type: "boolean", description: "RDS: true monitors it over AWS PrivateLink (it is not publicly accessible), false directly (it is). Default: decided from AWS or public DNS; asked (action_required) when neither tells" },
-              vpce_service: { type: "string", description: "RDS over PrivateLink: the stack's VpceServiceName output (com.amazonaws.vpce.<region>.vpce-svc-<id>), from the user, after step privatelink_stack" },
-              host_stats: { type: "boolean", description: "RDS over PrivateLink: also host CPU, memory, disk and IOPS, through a read-only role the stack creates in the user's account" },
-              host_stats_role: { type: "string", description: "RDS over PrivateLink with host_stats: the stack's HostStatsRoleArn output, when it is not read from AWS" },
-              aws_profile: { type: "string", description: "RDS: the aws CLI profile that reads the RDS and its stack (read-only); default: the aws CLI's own (AWS_PROFILE, default, the instance role)" },
-              no_aws: { type: "boolean", description: "RDS: do not use the aws CLI on this machine" },
-              terraform: { type: "boolean", description: "RDS over PrivateLink: write the stack as a Terraform module (in the current directory) instead of the CloudFormation link" },
-              monitoring_password: { type: "string", description: "RDS over PrivateLink (optional legacy override): password for postgres_ai_mon if not using the 0600 env_file written by step prepare_db (with nonce)" },
-              nonce: { type: "string", description: "RDS over PrivateLink (optional legacy override): nonce matching monitoring_password if not using the 0600 env_file written by step prepare_db" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        // Reports Tools
-        {
-          name: "list_reports",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "List checkup reports. Returns report metadata: id, project, status, timestamps. Use get_report_data to fetch actual report content. Supports date-based filtering with before_date.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              project_id: { type: "number", description: "Filter by project ID" },
-              status: { type: "string", description: "Filter by status (e.g., 'completed')" },
-              limit: { type: "number", description: "Max number of reports to return (default: 20)" },
-              before_date: { type: "string", description: "Show reports created before this date (YYYY-MM-DD, DD.MM.YYYY, YYYY-MM-DD HH:mm, etc.)" },
-              all: { type: "boolean", description: "Fetch all reports (paginated automatically)" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "list_report_files",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "List files in a checkup report (metadata only, no content). Checkup reports are JSON, one file per check. Either report_id or check_id must be provided. For findings and recommendations, use the issues tools (list_issues, view_issue).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              report_id: { type: "number", description: "Checkup report ID (optional if check_id is provided)" },
-              type: { type: "string", enum: ["json", "md"], description: "File type: 'json' (default), or 'md' for markdown that the legacy postgres-checkup tool uploaded" },
-              check_id: { type: "string", description: "Filter by check ID (e.g., 'H002', 'F004')" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "get_report_data",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description: "Get checkup report file content: the JSON data of each check, in a 'data' field. Either report_id or check_id must be provided. For findings and recommendations, use the issues tools (list_issues, view_issue).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              report_id: { type: "number", description: "Checkup report ID (optional if check_id is provided)" },
-              type: { type: "string", enum: ["json", "md"], description: "File type: 'json' (default), or 'md' for markdown that the legacy postgres-checkup tool uploaded" },
-              check_id: { type: "string", description: "Filter by check ID (e.g., 'H002', 'F004')" },
-              debug: { type: "boolean", description: "Enable verbose debug logs" },
-            },
-            additionalProperties: false,
-          },
-        },
-        // Cliffs & Walls & Monitoring Query Tools
-        {
-          name: "list_walls_and_cliffs",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description:
-            "Evaluate version-aware Postgres Walls (hard limits: 64 TiB cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, OID/catalog churn, WAL slots, columns, TOAST OID exhaustion) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout tie-break, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              project: { type: "string", description: "Project ID, alias, or name" },
-              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
-              history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
-              platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"], description: "Cloud platform ceiling override" },
-              include_safe: { type: "boolean", description: "Include SAFE and UNKNOWN items (default: false)" },
-              include_cone_points: { type: "boolean", description: "Include projected p10/p50/p90 forecast cone points" },
-            },
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "inspect_wall_or_cliff",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description:
-            "Deep-dive inspection of one specific Wall or Performance Cliff (e.g., W1_total_storage, W5_multixact_members, C1_lockmanager_fastpath, C3_subtrans_slru). Returns forecast cones, armed precursors, reclaim runway simulation, PG version behavior, and concrete mitigation steps.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              item_id: { type: "string", description: "Wall or cliff ID (e.g., W1_total_storage, C1_lockmanager_fastpath)" },
-              project: { type: "string", description: "Project ID, alias, or name" },
-              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
-              history_days: { type: "number", description: "Days of monitoring history for forecasting (default: 30)" },
-              platform: { type: "string", enum: ["aws_rds", "aws_aurora", "gcp_cloudsql", "supabase", "azure_flex", "self_hosted"] },
-            },
-            required: ["item_id"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "simulate_upgrade_cliffs",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description:
-            "Simulate how upgrading to a newer Postgres major version (e.g., PG18 or PG19) eliminates or mitigates active Walls and Performance Cliffs for a project.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              target_pg_version: { type: "number", description: "Target Postgres major version (e.g., 18 or 19)" },
-              project: { type: "string", description: "Project ID, alias, or name" },
-              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
-            },
-            required: ["target_pg_version"],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: "query_monitoring",
-          annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
-          },
-          description:
-            "Run a live monitoring query against a project's monitoring box. Automatically supports both v4 monitoring (pgai-mon DuckDB SQL) and v3 monitoring (VictoriaMetrics PromQL instant/range).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              ...ORG_ID_TOOL_PROPERTY,
-              query: { type: "string", description: "PromQL expression (v3) or DuckDB SQL query (v4)" },
-              project: { type: "string", description: "Project ID, alias, or name" },
-              instance_id: { type: "string", description: "Monitoring instance UUID (alternative to project)" },
-              dialect: { type: "string", enum: ["auto", "sql", "promql"], description: "Query dialect (default: auto-detect)" },
-              at: { type: "string", description: "RFC3339 timestamp for PromQL instant query" },
-              start: { type: "string", description: "RFC3339 start timestamp for PromQL range query" },
-              end: { type: "string", description: "RFC3339 end timestamp for PromQL range query" },
-              step_s: { type: "number", description: "Step in seconds for PromQL range query" },
-            },
-            required: ["query"],
-            additionalProperties: false,
-          },
-        },
-      ],
-    };
-  });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: mcpTools() }));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   server.setRequestHandler(CallToolRequestSchema, async (req: any): Promise<any> => {

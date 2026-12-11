@@ -698,6 +698,11 @@ describe("P10 P11: list, watch and delete of a PrivateLink box", () => {
 
   test("delete names the customer's stack to delete once the box is gone", () => {
     expect(stackTeardown(route, "b-1")).toBe(`Once it is deleted (pgai mon instances watch b-1), and if nothing else is to monitor this RDS (a new deploy for it reuses the stack), delete the PrivateLink stack in your AWS account whose VpceServiceName is ${VPCE} (terraform destroy, if it was made with Terraform). If deploy's link made it:\n  aws cloudformation delete-stack --stack-name postgresai-privatelink-denis-cpl-rds --region us-east-2`);
+    // postgresai#597: an agent relays it to the user; it gets no command to run itself.
+    const agent = stackTeardown(route, "b-1", true);
+    expect(agent).toContain('monitoring_instance_status with id_or_name "b-1"');
+    expect(agent).toContain("ask the user to delete the PrivateLink stack in their AWS account");
+    expect(agent).not.toContain("aws cloudformation delete-stack");
   });
 });
 
@@ -807,6 +812,11 @@ describe("edge cases: URLs, logins, --yes, Ctrl-C, stacks, the provision's answe
     expect(lost.next).toStartWith("PostgresAI did not confirm the monitoring box within 5 minutes");
     const found = await answer(new HttpStatusError("HTTP 504", 504), { ...clockDeps, rows: [[], [box("active")]] });
     expect(found).toMatchObject({ status: "ready", id: "b-1" });
+    // An agent over PrivateLink is never sent to reset_password, which this path refuses (REV !674).
+    let t2 = 0;
+    const agentLost = await connect(URL_, { waitMs: 0, yes: true, agent: true },
+      fake({ now: () => t2, sleep: async (ms: number) => { t2 += ms; }, rows: [[]], rdsProvision: async () => { throw new HttpStatusError("HTTP 504", 504); } }).deps);
+    expect(agentLost.next).toBe("PostgresAI did not confirm the monitoring instance yet. Call deploy_monitoring again in a minute: it continues with the instance if PostgresAI created it. If list_monitoring_instances still has no instance for this database after a few minutes, tell the user and ask PostgresAI support");
   });
 
   test("the stack wait ends after 30 minutes: the stack step, nothing created", async () => {

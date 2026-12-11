@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpServer } from "../lib/mcp-server";
 
-test("tools/list exposes all 23 tools with explicit safety hints and useful descriptions", async () => {
+test("tools/list exposes all 29 tools with explicit safety hints and useful descriptions", async () => {
   // Exercise the registered tools/list handler without stdio, credentials, or API calls.
   let listTools: (() => unknown) | undefined;
   const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
@@ -14,8 +14,9 @@ test("tools/list exposes all 23 tools with explicit safety hints and useful desc
     await startMcpServer();
     expect(listTools).toBeDefined();
     const { tools } = ListToolsResultSchema.parse(await listTools!());
-    // [readOnlyHint, idempotentHint]; all tools are non-destructive and open-world.
-    const expected: Record<string, [boolean, boolean]> = {
+    // [readOnlyHint, idempotentHint, destructiveHint?]; all tools are open-world, and only
+    // delete_monitoring_instance is destructive.
+    const expected: Record<string, [boolean, boolean, boolean?]> = {
       orgs_list: [true, true],
       mon_sql: [true, true],
       mon_dashboard: [true, true],
@@ -27,14 +28,17 @@ test("tools/list exposes all 23 tools with explicit safety hints and useful desc
       create_action_item: [false, false], update_action_item: [false, true],
       deploy_monitoring: [false, false], list_reports: [true, true],
       list_report_files: [true, true], get_report_data: [true, true],
+      list_monitoring_instances: [true, true], monitoring_instance_status: [true, true],
+      delete_monitoring_instance: [false, false, true], set_monitoring_instance: [false, true],
+      list_projects: [true, true], billing_status: [true, true],
       list_walls_and_cliffs: [true, true], inspect_wall_or_cliff: [true, true],
       simulate_upgrade_cliffs: [true, true], query_monitoring: [true, true],
     };
     expect(tools.map(tool => tool.name).sort()).toEqual(Object.keys(expected).sort());
-    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(13);
+    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(17);
     for (const tool of tools) {
-      const [readOnlyHint, idempotentHint] = expected[tool.name]!;
-      expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint: false, idempotentHint, openWorldHint: true });
+      const [readOnlyHint, idempotentHint, destructiveHint = false] = expected[tool.name]!;
+      expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint: true });
       expect(tool.description!.trim().length).toBeGreaterThan(60);
     }
     const orgsListTool = tools.find(t => t.name === "orgs_list")!;
@@ -53,6 +57,16 @@ test("tools/list exposes all 23 tools with explicit safety hints and useful desc
     expect(descriptions.create_action_item).toContain("id (the created action item UUID)");
     expect(descriptions.update_action_item).toContain("success: true");
     expect(descriptions.update_action_item).toContain("status_reason applies only when status is also supplied");
+    // postgresai#597: descriptions an agent acts on name tools, never a pgai command to run.
+    expect(descriptions.deploy_monitoring).toContain("monitoring_instance_status");
+    expect(descriptions.deploy_monitoring).not.toMatch(/in a terminal|pgai mon instances|--reset-password/);
+    expect(descriptions.deploy_monitoring).toContain("supabase_project");
+    expect(descriptions.list_reports).toContain("Database health");
+    expect(descriptions.mon_sql).toContain("list_projects");
+    expect(descriptions.mon_dashboard).toContain("PGAI_ORG");
+    const deploy = tools.find(t => t.name === "deploy_monitoring")!.inputSchema.properties!;
+    for (const arg of ["supabase_project", "name", "reset_password"]) expect(deploy).toHaveProperty(arg);
+    expect((tools.find(t => t.name === "monitoring_instance_status")!.inputSchema.properties!.wait_seconds as { maximum: number }).maximum).toBe(50);
   } finally {
     register.mockRestore();
     connect.mockRestore();
