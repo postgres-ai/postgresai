@@ -283,20 +283,22 @@ describe("CLI Joe command surface (grouped under `pgai joe …`)", () => {
     // runtime — every verb except `result` needs one of them. Pin the actual
     // sentence (not loose per-word checks) so a garbled description fails.
     expect(out).toContain("require --project <id|alias> or --instance-id <id>");
-    // The async surface's session flags and status/history verbs are gone.
-    expect(out).not.toContain("--session");
+    // The async-era Platform surface (new-session, status) stays gone. Sessions
+    // and history are back only as the DBLab 5 embedded-Joe verbs (engine API).
     expect(out).not.toContain("new-session");
-    expect(out).not.toContain("history");
+    expect(out).toMatch(/sessions \[options\]\s+list embedded-Joe sessions/);
+    expect(out).toMatch(/history \[options\]\s+a Joe session's commands/);
   });
 
-  test("pgai joe plan --help offers --instance-id and --budget but not --session", () => {
+  test("pgai joe plan --help offers --instance-id and --budget; --session only on the DBLab 5 engine route", () => {
     const r = runCli(["joe", "plan", "--help"], isolatedEnv());
     expect(r.status).toBe(0);
     const out = `${r.stdout}\n${r.stderr}`;
     expect(out).toContain("--instance-id");
     expect(out).toContain("--budget");
     expect(out).toContain("--project");
-    expect(out).not.toContain("--session");
+    // Not a Platform-route flag: it is labelled as the DBLab 5 engine route.
+    expect(out).toMatch(/--session <id>\s+DBLab 5:/);
   });
 
   test("pgai projects prints the table", async () => {

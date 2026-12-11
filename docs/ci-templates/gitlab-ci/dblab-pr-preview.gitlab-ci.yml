@@ -1,0 +1,264 @@
+# DBLab MR preview (GitLab CI) — drop-in template.
+#
+# Include it from .gitlab-ci.yml:
+#
+#   include:
+#     - local: ci/dblab-pr-preview.gitlab-ci.yml
+#
+# For every merge request pipeline it:
+#   1. creates (or reuses) a DBLab branch and a thin clone named mr-<iid>,
+#      tracked as the review environment dblab/mr-<iid>;
+#   2. rewinds the clone to its "base" checkpoint, so every push re-tests the
+#      migrations on the same clean data;
+#   3. runs each pending migration under `pgai dblab verify` (lock time,
+#      table rewrites, engine verdicts; exit 4 = policy failed);
+#   4. upserts ONE MR note (edited in place on every push) with the clone's
+#      connection details (never the password), the verdicts and Joe links;
+#   5. stop_review (dblab_stop_review) destroys the clone and the branch when
+#      the MR is merged or closed, or the environment is stopped by hand.
+#
+# CI/CD variables (Settings → CI/CD → Variables; mask and protect the secrets):
+#   PGAI_API_KEY            PostgresAI API key (org token, or a global one with PGAI_ORG)
+#   PGAI_ORG                org alias (only with a global token)
+#   PGAI_VERSION            required exact pinned postgresai npm version shipping DBLab v5 verbs (never @latest)
+#   DBLAB_PROJECT           PostgresAI project id or alias with a DBLab 5 engine
+#   DBLAB_GITLAB_TOKEN      project access token, scope `api`, role Reporter+ (to write the MR note;
+#                           CI_JOB_TOKEN cannot)
+#   DBLAB_CLONE_DB_PASSWORD (optional) the clones' DB password your team shares
+#   DBLAB_MIGRATIONS        path of the SQL migrations (default: migrations)
+#   DBLAB_MAX_LOCK_MS       lock budget per statement in ms (default: 500)
+#
+# Every DBLab 5 pgai call (`checkpoint`, `verify`) runs non-interactively (CI=true):
+# it never prompts and never opens a browser; it prints one JSON envelope and exits 0/1/2/3/4.
+
+variables:
+  PGAI_VERSION: ""
+  DBLAB_MIGRATIONS: "migrations"
+  DBLAB_MAX_LOCK_MS: "500"
+  DBLAB_COMMENT_MARKER: "<!-- dblab-pr-preview -->"
+
+.dblab_base:
+  image: node:20-bookworm
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $DBLAB_PROJECT'
+  before_script:
+    - |
+      set -euo pipefail
+      if [ -z "${PGAI_VERSION:-}" ]; then
+        echo "PGAI_VERSION is required: set it to a pinned postgresai semver version shipping DBLab v5 verbs (see docs/ci-templates/README.md)" >&2
+        exit 1
+      fi
+      if ! printf '%s' "${PGAI_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+        echo "PGAI_VERSION must be a pinned semver version (got: ${PGAI_VERSION})" >&2
+        exit 1
+      fi
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends jq openssl > /dev/null
+      npm install -g "postgresai@${PGAI_VERSION}" > /dev/null
+    - export DBLAB_NAME="mr-${CI_MERGE_REQUEST_IID}"
+
+dblab_review:
+  extends: .dblab_base
+  stage: test
+  variables:
+    GIT_DEPTH: "0"
+  environment:
+    name: dblab/mr-$CI_MERGE_REQUEST_IID
+    on_stop: dblab_stop_review
+    auto_stop_in: 2 weeks
+  script:
+    - |
+      set -euo pipefail
+      WORK_DIR="$(mktemp -d)"
+      chmod 700 "$WORK_DIR"
+      trap 'rm -rf "$WORK_DIR"' EXIT
+
+      clone_json="${WORK_DIR}/clone.json"
+      verdicts_dir="${WORK_DIR}/verdicts"
+      manifest="${WORK_DIR}/verdicts.z"
+      pending_raw="${WORK_DIR}/pending.z"
+      pending_sql="${WORK_DIR}/pending-sql.z"
+      comment_md="${WORK_DIR}/comment.md"
+      mkdir -p "$verdicts_dir"
+      : > "$manifest"
+      : > "$pending_sql"
+
+      # 1. Branch + clone (reused on later pushes).
+      if ! pgai dblab branch list --project "$DBLAB_PROJECT" --json | jq -e --arg n "$DBLAB_NAME" '(.branches // .)[]? | select((.name // .branch // .) == $n)' > /dev/null; then
+        pgai dblab branch create "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json > /dev/null
+      fi
+      if pgai dblab clone status "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json > "$clone_json" 2> /dev/null; then
+        # 2. Re-runs start from the same clean data; create base if a prior run failed before checkpointing.
+        if ! pgai dblab checkpoint rewind "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
+          pgai dblab checkpoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+        fi
+      else
+        (
+          export PGAI_CLONE_DB_PASSWORD="${DBLAB_CLONE_DB_PASSWORD:-$(openssl rand -hex 16)}"
+          pgai dblab clone create --project "$DBLAB_PROJECT" --branch "$DBLAB_NAME" --id "$DBLAB_NAME" \
+            --db-user "mr_${CI_MERGE_REQUEST_IID}" --json > "$clone_json"
+        )
+        pgai dblab checkpoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+      fi
+      DB_HOST="$(jq -r '.db.host // ""' "$clone_json")"
+      DB_PORT="$(jq -r '.db.port // ""' "$clone_json")"
+      DB_USER="$(jq -r '.db.username // ""' "$clone_json")"
+
+      # 3. Pending migrations: NUL-delimited Added, Modified, and Renamed SQL files; fail closed on diff error.
+      git fetch -q origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      git diff -z --name-only --diff-filter=AMR "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}...HEAD" -- "$DBLAB_MIGRATIONS" > "$pending_raw"
+      while IFS= read -r -d '' f; do
+        case "$f" in
+          *.sql) printf '%s\0' "$f" >> "$pending_sql" ;;
+        esac
+      done < <(sort -z "$pending_raw")
+
+      worst=0
+      count=0
+      while IFS= read -r -d '' f; do
+        [ -n "$f" ] || continue
+        # Reject symlink blobs (120000) and any non-regular git object mode before reading.
+        tree_entry="$(git ls-tree -z HEAD -- "$f" | tr '\0' '\n' | head -n 1)"
+        blob_mode="${tree_entry%% *}"
+        if [ "$blob_mode" = "120000" ] || { [ "$blob_mode" != "100644" ] && [ "$blob_mode" != "100755" ]; }; then
+          echo "Refusing non-regular or symlink migration blob (${blob_mode:-missing}): ${f}" >&2
+          exit 1
+        fi
+
+        count=$((count + 1))
+        out="${verdicts_dir}/verdict-$(printf '%04d' "$count").json"
+        set +e
+        git cat-file -p "HEAD:${f}" | pgai dblab verify "$DBLAB_NAME" --file - --max-lock-ms "$DBLAB_MAX_LOCK_MS" --project "$DBLAB_PROJECT" --json > "$out"
+        code=$?
+        set -e
+        jq --arg f "$f" '. + {file: $f}' "$out" > "${out}.tmp" && mv "${out}.tmp" "$out"
+        printf '%s\0' "$out" >> "$manifest"
+        if [ "$code" -eq 4 ] || { [ "$code" -ne 0 ] && [ "$worst" -ne 4 ]; }; then worst=$code; fi
+      done < "$pending_sql"
+
+      # Publish ONLY the recorded verdict files into a clean artifact directory.
+      rm -rf dblab-verdicts
+      mkdir -p dblab-verdicts
+      while IFS= read -r -d '' f; do
+        [ -f "$f" ] || continue
+        cp -- "$f" "dblab-verdicts/$(basename "$f")"
+      done < "$manifest"
+
+      # 4. The MR note: one, edited in place (reads only recorded verdict files from private WORK_DIR).
+      case "$worst" in
+        0) verdict="PASS — all migrations pass" ;;
+        4) verdict="FAIL — policy failed (lock budget ${DBLAB_MAX_LOCK_MS} ms / table rewrite)" ;;
+        *) verdict="ERROR — verification did not finish (exit ${worst}); see the job log" ;;
+      esac
+      if [ -n "${DBLAB_CLONE_DB_PASSWORD:-}" ]; then pw_hint="the \`DBLAB_CLONE_DB_PASSWORD\` variable"; else pw_hint="random, not shown"; fi
+      {
+        echo "${DBLAB_COMMENT_MARKER}"
+        echo "### DBLab preview for !${CI_MERGE_REQUEST_IID}: ${verdict}"
+        echo
+        echo "| | |"
+        echo "|---|---|"
+        echo "| Branch / clone | \`${DBLAB_NAME}\` |"
+        echo "| Connect | \`psql \"host=${DB_HOST} port=${DB_PORT} user=${DB_USER} dbname=postgres\"\` (password: ${pw_hint}) |"
+        echo "| Migrations checked | ${count} |"
+        echo "| Job | ${CI_JOB_URL} |"
+        echo
+        rendered=0
+        while IFS= read -r -d '' f; do
+          [ -f "$f" ] || continue
+          rendered=$((rendered + 1))
+          jq -r '
+            def clean: tostring | gsub("[\\r\\n]+"; " ") | gsub("`"; "'"'"'") | gsub("\\|"; "/") | gsub("^\\s*/"; " /");
+            "#### `" + (.file | clean) + "` — " + (if .ok then "pass" elif .code == 4 then "**FAIL**" else "error (exit \(.code))" end),
+            "",
+            (if .data.result.statements then
+              ("| # | statement | lock | held ms | rewrite | verdict |", "|---|---|---|---|---|---|",
+               (.data.result.statements[] | "| \(.index) | `\(.sql | clean | .[0:60])` | \((.lock_mode // "-") | clean) | \(.lock_held_ms // "-") | \(if .rewrite then "yes" else "no" end) | \((.verdict // "-") | clean) |"))
+             else empty end),
+            (.data.policy.violations // [] | map("- FAIL: " + (. | clean)) | .[]),
+            (if .error and (.code != 4) then "- " + (.error.message | clean) else empty end),
+            (if (.data.result.joe_url | type == "string") and (.data.result.joe_url | test("^https?://")) then "", "Joe: " + (.data.result.joe_url | clean) else empty end),
+            ""' "$f"
+        done < "$manifest"
+        if [ "$rendered" -eq 0 ]; then
+          echo "_No pending migrations under \`${DBLAB_MIGRATIONS}\`._"
+        fi
+        echo "Explore with Joe: \`pgai joe explain --project \"${DBLAB_PROJECT}\" --clone ${DBLAB_NAME} 'select …'\`"
+      } > "$comment_md"
+      upsert_note() {
+        api="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/merge_requests/${CI_MERGE_REQUEST_IID}/notes"
+        me_id="$(curl -fsS --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" "${CI_API_V4_URL}/user" | jq -r '.id // empty')"
+        id="$(curl -fsS --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" "${api}?per_page=100&sort=asc" \
+          | jq -r --arg m "$DBLAB_COMMENT_MARKER" --arg me "$me_id" '[.[] | select((.body | startswith($m)) and ($me == "" or (.author.id | tostring) == $me))][0].id // empty')"
+        if [ -n "$id" ]; then
+          curl -fsS -X PUT --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" --data-urlencode "body@${comment_md}" "${api}/${id}" > /dev/null
+        else
+          curl -fsS -X POST --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" --data-urlencode "body@${comment_md}" "${api}" > /dev/null
+        fi
+      }
+      if [ -n "${DBLAB_GITLAB_TOKEN:-}" ]; then upsert_note || echo "could not write the MR note"; else cat "$comment_md"; fi
+      exit "$worst"
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths:
+      - dblab-verdicts/
+
+dblab_stop_review:
+  extends: .dblab_base
+  stage: test
+  variables:
+    GIT_STRATEGY: none
+  environment:
+    name: dblab/mr-$CI_MERGE_REQUEST_IID
+    action: stop
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $DBLAB_PROJECT'
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      set -euo pipefail
+      WORK_DIR="$(mktemp -d)"
+      chmod 700 "$WORK_DIR"
+      trap 'rm -rf "$WORK_DIR"' EXIT
+      comment_md="${WORK_DIR}/comment.md"
+
+      # Succeed when the delete works, or when the engine says this clone or branch is already gone:
+      # "clone not found" (HTTP 404) or "failed to found dataset of the branch: <name>" (HTTP 400).
+      # Any other failure (another 404, a missing instance or project, a 5xx) fails the job.
+      destroy_or_404() {
+        local kind="$1" name="$2" gone out rc
+        shift 2
+        case "$kind" in
+          clone) gone="(^|[^[:alnum:]_])clone not found" ;;
+          branch) gone="dataset of the branch: ${name}([^[:alnum:]._-]|\$)" ;;
+          *) echo "destroy_or_404: unknown kind ${kind}" >&2; return 2 ;;
+        esac
+        set +e
+        out="$("$@" 2>&1)"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+          return 0
+        fi
+        if grep -Eq "$gone" <<< "$out"; then
+          echo "${kind} ${name}: already gone (not found)"
+          return 0
+        fi
+        echo "${kind} ${name}: cleanup failed (exit ${rc}): ${out}" >&2
+        return "$rc"
+      }
+
+      destroy_or_404 clone "$DBLAB_NAME" pgai dblab clone destroy "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json
+      destroy_or_404 branch "$DBLAB_NAME" pgai dblab branch delete "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json
+
+      if [ -n "${DBLAB_GITLAB_TOKEN:-}" ]; then
+        api="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/merge_requests/${CI_MERGE_REQUEST_IID}/notes"
+        me_id="$(curl -fsS --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" "${CI_API_V4_URL}/user" | jq -r '.id // empty')"
+        id="$(curl -fsS --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" "${api}?per_page=100&sort=asc" \
+          | jq -r --arg m "$DBLAB_COMMENT_MARKER" --arg me "$me_id" '[.[] | select((.body | startswith($m)) and ($me == "" or (.author.id | tostring) == $me))][0].id // empty')"
+        if [ -n "$id" ]; then
+          printf '%s\n### DBLab preview for !%s: destroyed\n\nThe clone and branch `%s` were removed.\n' \
+            "$DBLAB_COMMENT_MARKER" "$CI_MERGE_REQUEST_IID" "$DBLAB_NAME" > "$comment_md"
+          curl -fsS -X PUT --header "PRIVATE-TOKEN: ${DBLAB_GITLAB_TOKEN}" --data-urlencode "body@${comment_md}" "${api}/${id}" > /dev/null || true
+        fi
+      fi

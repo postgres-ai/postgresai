@@ -26,14 +26,15 @@
  * missing role on a DELETE surfaces here as a `PT403` → HTTP 403.
  */
 
+import { createHash } from "crypto";
 import {
   HttpRequestTimeoutError,
   HttpStatusError,
   formatHttpError,
-  maskSecret,
   normalizeBaseUrl,
   describeFetchError,
   isFetchTimeout,
+  isRedirectFetchError,
   isRetryableHttpStatus,
   redactSecretsForLog,
   redactTextSecrets,
@@ -174,7 +175,8 @@ async function postDblabRpc(
   const headers: Record<string, string> = buildAuthHeaders(apiKey);
 
   if (debug) {
-    const debugHeaders = { ...headers, "access-token": maskSecret(apiKey) };
+    const tokenDigest = apiKey ? `sha256:${createHash("sha256").update(apiKey).digest("hex").slice(0, 8)}` : "";
+    const debugHeaders = { ...headers, "access-token": tokenDigest };
     console.error(`Debug: POST URL: ${url.toString()}`);
     console.error(`Debug: Request headers: ${JSON.stringify(debugHeaders)}`);
     // Redact credential fields (clone create embeds a DB password) — the raw
@@ -189,15 +191,22 @@ async function postDblabRpc(
       method: "POST",
       headers,
       body,
+      redirect: "error",
       signal: requestTimeout.signal,
     });
   } catch (err) {
     if (isFetchTimeout(err)) {
       throw new HttpRequestTimeoutError(operation, requestTimeout.timeoutMs);
     }
+    if (isRedirectFetchError(err)) {
+      throw new Error(`${operation}: refused HTTP redirect from ${base} to protect API credentials`);
+    }
     // Transport failure (connection refused, DNS, TLS, bad host/port) — surface
     // the real cause + URL rather than undici's opaque "fetch failed".
     throw new Error(describeFetchError(operation, base, err));
+  }
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`${operation}: refused HTTP ${response.status} redirect from ${base} to protect API credentials`);
   }
   let text: string;
   try {
@@ -629,6 +638,23 @@ async function callDblabApi<T>(params: DblabApiCallParams): Promise<T> {
     // poll's question. A 429 is a gateway refusing to forward, so nothing ran,
     // and telling the user to check state would suppress the right recovery.
     const lost = isWrite && response.status >= 500;
+    // The platform gives its own status only to an engine 400, 401 or 404
+    // (check_dblab_http_reply). Any other engine error comes back as PT500
+    // (HTTP 500), and `details` ends with the engine reply:
+    // `... Full response: {..., "status_code": 422}`. The marker is the one
+    // the job route puts on the same error, so callers read one signal for
+    // both routes.
+    let engineStatus: string | undefined;
+    if (response.status === 500) {
+      try {
+        const details = (JSON.parse(text) as { details?: unknown }).details;
+        if (typeof details === "string" && details.includes(" Full response: {")) {
+          engineStatus = /"status_code": (\d{3})\}$/.exec(details)?.[1];
+        }
+      } catch {
+        // Not a JSON object: no engine status.
+      }
+    }
     // Stripped because `formatHttpError` redacts credentials but not control
     // bytes, and the engine's own text rides in `details` on this route --
     // without it the async arm is safe and the sync arm is not, for the same
@@ -636,7 +662,7 @@ async function callDblabApi<T>(params: DblabApiCallParams): Promise<T> {
     throw new HttpStatusError(
       stripControlsKeepingLines(
         formatHttpError(operation, response.status, text, response.statusText)
-      ) + (lost ? `\n${dblabMayHaveLandedAdvice()}` : ""),
+      ) + (engineStatus ? ` [engine_error_${engineStatus}]` : "") + (lost ? `\n${dblabMayHaveLandedAdvice()}` : ""),
       response.status
     );
   }
@@ -890,4 +916,32 @@ export async function destroySnapshot<T = unknown>(params: DestroySnapshotParams
     action, method: "delete",
     operation: "Failed to destroy snapshot", debug,
   });
+}
+
+// ===========================================================================
+// Generic proxy/engine call (DBLab 5 CLI & MCP): any engine path through
+// v1.dblab_api_call, so v5 verbs (checkpoints, diff, verify, subclones,
+// Supabase stack, Joe sessions) reach Cloud-registered engines cleanly.
+// ===========================================================================
+
+export interface DblabProxyRequestParams extends DblabCommon {
+  /** Leading-slash engine path, e.g. `/clone/abc/checkpoints`. */
+  action: string;
+  /** Lowercase HTTP verb: get/post/put/patch/delete. */
+  method: "get" | "post" | "put" | "patch" | "delete";
+  data?: Record<string, unknown>;
+  operation: string;
+}
+
+export type EngineCallParams = DblabProxyRequestParams;
+
+export async function dblabProxyRequest<T = unknown>(params: DblabProxyRequestParams): Promise<T> {
+  if (!params.action.startsWith("/")) {
+    throw new Error(`${params.operation}: action must start with "/"`);
+  }
+  return callDblabApi<T>(params);
+}
+
+export async function dblabEngineCall<T = unknown>(params: EngineCallParams): Promise<T> {
+  return dblabProxyRequest<T>(params);
 }

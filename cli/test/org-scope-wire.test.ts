@@ -50,11 +50,19 @@ const ORG_AGNOSTIC_COMMANDS = [
   "auth login",
   "auth remove-key",
   "auth show-key",
+  // DBLab 5, local only: .dblab/branches.json, the Joe session pointer, offline plan formatting.
+  "dblab branch bind",
+  "dblab branch bindings",
+  "dblab branch current",
+  "dblab branch unbind",
+  "joe format",
+  "joe switch",
   "skills install",
   "skills list",
   "skills remove",
   "login",
   "mcp install",
+  "mcp serve",
   "mcp start",
   "mon check",
   "mon clean",
@@ -424,5 +432,99 @@ describe("ORG_SCOPED_COMMANDS registration drift guard", () => {
       .sort();
 
     expect(unregistered).toEqual(ORG_AGNOSTIC_COMMANDS);
+  });
+
+  test("platform-only joe commands (e.g. joe result) still require org scope when DBLAB_ENGINE_URL is set", async () => {
+    const cli = path.resolve(import.meta.dir, "..", "bin", "postgres-ai.ts");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-org-joe-"));
+    try {
+      const proc = Bun.spawn([process.execPath, cli, "joe", "result", "cmd-1"], {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: home,
+          XDG_CONFIG_HOME: home,
+          PGAI_API_KEY: GLOBAL_TOKEN,
+          DBLAB_ENGINE_URL: "http://127.0.0.1:2345",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const [status, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+      expect(status).toBe(1);
+      expect(stderr).toMatch(/--org|organization/i);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("H1/M6: .dblab/config.json {\"project\":\"shared\"} enforces org scope for global tokens", async () => {
+    const cli = path.resolve(import.meta.dir, "..", "bin", "postgres-ai.ts");
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pgai-org-repo-cfg-")));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-org-repo-home-"));
+    let apiHits = 0;
+    const seenOrgHeaders: Array<string | null> = [];
+    const fakeApi = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        apiHits++;
+        seenOrgHeaders.push(req.headers.get(ORG_ALIAS_HEADER));
+        return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    try {
+      // Minimal git repo with an initial commit and .dblab/config.json selecting a Cloud project
+      const gitInit = Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: repo });
+      expect(gitInit.exitCode).toBe(0);
+      const gitCommit = Bun.spawnSync(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"],
+        { cwd: repo }
+      );
+      expect(gitCommit.exitCode).toBe(0);
+      fs.mkdirSync(path.join(repo, ".dblab"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".dblab", "config.json"), JSON.stringify({ project: "shared" }));
+
+      // Without --org: must fail BEFORE contacting the Platform API
+      const denied = Bun.spawn([process.execPath, cli, "dblab", "diff", "main", "pr-1"], {
+        cwd: repo,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: home,
+          XDG_CONFIG_HOME: home,
+          PGAI_API_KEY: GLOBAL_TOKEN,
+          PGAI_API_BASE_URL: `http://127.0.0.1:${fakeApi.port}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const [deniedStatus, deniedStderr] = await Promise.all([denied.exited, new Response(denied.stderr).text()]);
+      expect(deniedStatus).toBe(1);
+      expect(deniedStderr).toMatch(/--org|organization/i);
+      expect(apiHits).toBe(0);
+
+      // With --org acme: reaches the Platform API with x-pgai-org: acme
+      const allowed = Bun.spawn([process.execPath, cli, "dblab", "diff", "main", "pr-1", "--org", "acme"], {
+        cwd: repo,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: home,
+          XDG_CONFIG_HOME: home,
+          PGAI_API_KEY: GLOBAL_TOKEN,
+          PGAI_API_BASE_URL: `http://127.0.0.1:${fakeApi.port}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      await allowed.exited;
+      expect(apiHits).toBeGreaterThan(0);
+      expect(seenOrgHeaders[0]).toBe("acme");
+    } finally {
+      fakeApi.stop(true);
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });

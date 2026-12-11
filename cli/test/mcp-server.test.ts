@@ -2464,16 +2464,29 @@ describe("MCP Server", () => {
     const os = require("os") as typeof import("os");
 
     const createdDirs: string[] = [];
+    let prevAllowedDirs: string | undefined;
+    let savedAllowedDirs = false;
 
     function mockTinyFile(name: string, body = "FAKE"): string {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-mcp-attach-"));
       createdDirs.push(dir);
+      if (!savedAllowedDirs) {
+        prevAllowedDirs = process.env.PGAI_MCP_ALLOWED_DIRS;
+        savedAllowedDirs = true;
+      }
+      const existing = process.env.PGAI_MCP_ALLOWED_DIRS;
+      process.env.PGAI_MCP_ALLOWED_DIRS = existing ? `${existing}${path.delimiter}${dir}` : dir;
       const p = path.join(dir, name);
       fs.writeFileSync(p, body);
       return p;
     }
 
     afterEach(() => {
+      if (savedAllowedDirs) {
+        if (prevAllowedDirs === undefined) delete process.env.PGAI_MCP_ALLOWED_DIRS;
+        else process.env.PGAI_MCP_ALLOWED_DIRS = prevAllowedDirs;
+        savedAllowedDirs = false;
+      }
       while (createdDirs.length > 0) {
         const d = createdDirs.pop();
         if (d) fs.rmSync(d, { recursive: true, force: true });
@@ -2932,6 +2945,108 @@ describe("MCP Server", () => {
       );
       expect(response.isError).toBeFalsy();
       expect(createBodies[0].description).toBe("![plan.png](https://storage.example.com/files/9/plan.png)");
+      cfgSpy.mockRestore();
+    });
+
+    test("HIGH #4: upload_file and all attachment upload tools reject paths outside authorized workspace and escaping symlinks", async () => {
+      const cfgSpy = configWithKey();
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-outside-"));
+      const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-ws-"));
+      createdDirs.push(outsideDir, workspaceDir);
+      const outsideFile = path.join(outsideDir, "secret.txt");
+      fs.writeFileSync(outsideFile, "TOP_SECRET");
+      const escapingLink = path.join(workspaceDir, "escape.txt");
+      fs.symlinkSync(outsideFile, escapingLink);
+
+      // Authorize only workspaceDir (never outsideDir).
+      process.env.PGAI_MCP_ALLOWED_DIRS = workspaceDir;
+
+      const fetchSpy = mock(() => {
+        throw new Error("network must not be reached for unauthorized path");
+      });
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+      const cases = [
+        createRequest("upload_file", { path: outsideFile }),
+        createRequest("upload_file", { path: escapingLink }),
+        createRequest("post_issue_comment", { issue_id: "11111111-1111-1111-1111-111111111111", attachments: [outsideFile] }),
+        createRequest("post_issue_comment", { issue_id: "11111111-1111-1111-1111-111111111111", attachments: [escapingLink] }),
+        createRequest("create_issue", { title: "T", attachments: [outsideFile] }),
+        createRequest("create_issue", { title: "T", attachments: [escapingLink] }),
+        createRequest("update_issue", { issue_id: "i1", description: "d", attachments: [outsideFile] }),
+        createRequest("update_issue", { issue_id: "i1", description: "d", attachments: [escapingLink] }),
+        createRequest("update_issue_comment", { comment_id: "c1", attachments: [outsideFile] }),
+        createRequest("update_issue_comment", { comment_id: "c1", attachments: [escapingLink] }),
+      ];
+
+      for (const req of cases) {
+        const res = await handleToolCall(req, { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" });
+        expect(res.isError).toBe(true);
+        expect(getResponseText(res)).toMatch(/Access denied|outside authorized workspace/i);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+      cfgSpy.mockRestore();
+    });
+
+    test("HIGH #3: download_file enforces workspace roots, rejects symlinks, and uses exclusive create unless overwrite=true", async () => {
+      const cfgSpy = configWithKey();
+      const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-dl-ws-"));
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgai-dl-out-"));
+      createdDirs.push(workspaceDir, outsideDir);
+      process.env.PGAI_MCP_ALLOWED_DIRS = workspaceDir;
+
+      globalThis.fetch = mock(() =>
+        Promise.resolve(new Response("PAYLOAD_V1", { status: 200, headers: { "Content-Type": "text/plain" } }))
+      ) as unknown as typeof fetch;
+
+      // 1. Reject output path outside authorized workspace roots
+      const badRoot = await handleToolCall(
+        createRequest("download_file", { url: "/files/1/a.txt", output_path: path.join(outsideDir, "a.txt") }),
+        { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" }
+      );
+      expect(badRoot.isError).toBe(true);
+      expect(getResponseText(badRoot)).toMatch(/Access denied|outside authorized workspace/i);
+
+      // 2. Reject symlink destination (even dangling symlink inside workspace)
+      const symTarget = path.join(workspaceDir, "link.txt");
+      fs.symlinkSync(path.join(outsideDir, "pwned.txt"), symTarget);
+      const badSym = await handleToolCall(
+        createRequest("download_file", { url: "/files/1/a.txt", output_path: symTarget }),
+        { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" }
+      );
+      expect(badSym.isError).toBe(true);
+      expect(getResponseText(badSym)).toMatch(/Refusing symlink/i);
+      expect(fs.existsSync(path.join(outsideDir, "pwned.txt"))).toBe(false);
+
+      // 3. First write inside workspace succeeds
+      const okDest = path.join(workspaceDir, "ok.txt");
+      const first = await handleToolCall(
+        createRequest("download_file", { url: "/files/1/a.txt", output_path: okDest }),
+        { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" }
+      );
+      expect(first.isError).toBeFalsy();
+      expect(fs.readFileSync(okDest, "utf8")).toBe("PAYLOAD_V1");
+
+      // 4. Second write to same path without overwrite=true is rejected (exclusive create)
+      globalThis.fetch = mock(() =>
+        Promise.resolve(new Response("PAYLOAD_V2", { status: 200, headers: { "Content-Type": "text/plain" } }))
+      ) as unknown as typeof fetch;
+      const blockedOverwrite = await handleToolCall(
+        createRequest("download_file", { url: "/files/1/a.txt", output_path: okDest }),
+        { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" }
+      );
+      expect(blockedOverwrite.isError).toBe(true);
+      expect(getResponseText(blockedOverwrite)).toMatch(/already exists/i);
+      expect(fs.readFileSync(okDest, "utf8")).toBe("PAYLOAD_V1");
+
+      // 5. Explicit overwrite=true replaces existing regular file
+      const allowedOverwrite = await handleToolCall(
+        createRequest("download_file", { url: "/files/1/a.txt", output_path: okDest, overwrite: true }),
+        { apiBaseUrl: "https://api.example.com", storageBaseUrl: "https://storage.example.com" }
+      );
+      expect(allowedOverwrite.isError).toBeFalsy();
+      expect(fs.readFileSync(okDest, "utf8")).toBe("PAYLOAD_V2");
+
       cfgSpy.mockRestore();
     });
   });

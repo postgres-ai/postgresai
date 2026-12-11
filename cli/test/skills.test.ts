@@ -40,6 +40,8 @@ describe("bundled skills and paths", () => {
     expect(BUNDLED_SKILLS.postgresai).toBe(canonical);
     expect(DEFAULT_SKILLS).toEqual([
       "postgresai",
+      "dblab-cloud-setup",
+      "dblab-daily-agent",
       "postgres-migrations",
       "postgres-operations",
       "postgres-query-tuning",

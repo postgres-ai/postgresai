@@ -235,7 +235,7 @@ func TestTickRunsADBLabCallAndSubmitsTheEngineReply(t *testing.T) {
 	}
 }
 
-// A POST, a PATCH or a DELETE against the engine is NOT idempotent. A
+// A POST, a PUT, a PATCH or a DELETE against the engine is NOT idempotent. A
 // `POST /clone` whose answer never came back may well have created the clone, so
 // re-sending it would create a second one on the customer's disk to recover from
 // a timeout.
@@ -326,6 +326,27 @@ func TestAFailedPatchIsAnsweredRatherThanRepeated(t *testing.T) {
 
 	if h.engineCalls != 1 {
 		t.Fatalf("the engine was called %d times for a PATCH, want exactly 1", h.engineCalls)
+	}
+	if len(h.submits) != 1 || h.submits[0]["outcome"] != "error" {
+		t.Fatalf("submits = %v, want one answered failure", h.submits)
+	}
+}
+
+// A PUT is a WRITE too (DBLab v5 routes such as PUT /governance/policy): any
+// non-GET gets dblabWriteAttempts (1) and is answered as failed rather than
+// retried on 500.
+func TestAFailedPutIsAnsweredRatherThanRepeated(t *testing.T) {
+	h := newDBLabHarness(t,
+		`[{"id":"j1","kind":"dblab_call","args":{"method":"PUT","action":"/governance/policy","data":{"maxClones":10},"purpose":"api_call"}}]`)
+	h.engine = func(h *dblabHarness, w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"message":"engine is busy"}`))
+	}
+
+	h.runner.tick(context.Background())
+
+	if h.engineCalls != 1 {
+		t.Fatalf("the engine was called %d times for a PUT, want exactly 1", h.engineCalls)
 	}
 	if len(h.submits) != 1 || h.submits[0]["outcome"] != "error" {
 		t.Fatalf("submits = %v, want one answered failure", h.submits)

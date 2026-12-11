@@ -14,8 +14,8 @@ test("tools/list exposes all 29 tools with explicit safety hints and useful desc
     await startMcpServer();
     expect(listTools).toBeDefined();
     const { tools } = ListToolsResultSchema.parse(await listTools!());
-    // [readOnlyHint, idempotentHint, destructiveHint?]; all tools are open-world, and only
-    // delete_monitoring_instance is destructive.
+    // [readOnlyHint, idempotentHint, destructiveHint?]; all tools are open-world, and
+    // delete_monitoring_instance + download_file are destructive.
     const expected: Record<string, [boolean, boolean, boolean?]> = {
       orgs_list: [true, true],
       mon_sql: [true, true],
@@ -23,7 +23,7 @@ test("tools/list exposes all 29 tools with explicit safety hints and useful desc
       list_issues: [true, true], view_issue: [false, true],
       post_issue_comment: [false, false], create_issue: [false, false],
       update_issue: [false, true], update_issue_comment: [false, true],
-      upload_file: [false, false], download_file: [false, true],
+      upload_file: [false, false], download_file: [false, false, true],
       view_action_item: [true, true], list_action_items: [true, true],
       create_action_item: [false, false], update_action_item: [false, true],
       deploy_monitoring: [false, false], list_reports: [true, true],
@@ -67,6 +67,49 @@ test("tools/list exposes all 29 tools with explicit safety hints and useful desc
     const deploy = tools.find(t => t.name === "deploy_monitoring")!.inputSchema.properties!;
     for (const arg of ["supabase_project", "name", "reset_password"]) expect(deploy).toHaveProperty(arg);
     expect((tools.find(t => t.name === "monitoring_instance_status")!.inputSchema.properties!.wait_seconds as { maximum: number }).maximum).toBe(50);
+  } finally {
+    register.mockRestore();
+    connect.mockRestore();
+  }
+});
+
+test("tools/list on --surface dblab exposes all 18 DBLab v5 + Joe tools with accurate annotations", async () => {
+  let listTools: (() => unknown) | undefined;
+  const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
+    if (Object.is(schema, ListToolsRequestSchema)) listTools = handler as () => unknown;
+  });
+  const connect = spyOn(Server.prototype, "connect").mockResolvedValue(undefined);
+  try {
+    await startMcpServer({}, { surface: "dblab" });
+    expect(listTools).toBeDefined();
+    const { tools } = ListToolsResultSchema.parse(await listTools!());
+    // [readOnlyHint, destructiveHint, idempotentHint]
+    const expected: Record<string, [boolean, boolean, boolean]> = {
+      dblab_probe: [true, false, true],
+      dblab_branch: [false, true, false],
+      dblab_clone: [false, true, false],
+      dblab_checkpoint: [false, true, false],
+      dblab_verify_migration: [false, true, false],
+      dblab_diff: [true, false, true],
+      dblab_supabase: [false, true, false],
+      joe_explain: [false, false, false],
+      joe_exec: [false, true, false],
+      joe_optimize: [false, true, false],
+      dblab_status: [true, false, true],
+      dblab_snapshot: [false, true, false],
+      dblab_subclone: [false, true, false],
+      dblab_cdc: [false, true, false],
+      dblab_masking: [true, false, true],
+      dblab_pull: [false, true, false],
+      dblab_governance: [false, false, false],
+      joe_sessions: [false, true, false],
+    };
+    expect(tools.map((t) => t.name).sort()).toEqual(Object.keys(expected).sort());
+    for (const tool of tools) {
+      const [readOnlyHint, destructiveHint, idempotentHint] = expected[tool.name]!;
+      expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint: true });
+      expect(tool.description!.trim().length).toBeGreaterThan(60);
+    }
   } finally {
     register.mockRestore();
     connect.mockRestore();

@@ -47,6 +47,21 @@
         "./skills/postgres-hacking",
         "./skills/postgresai"
       ]
+    },
+    {
+      "name": "dblab",
+      "source": "./",
+      "strict": false,
+      "description": "DBLab + Joe for agents: Cloud DBLab setup with a human yes on billing, safe migration loops, Joe optimization evidence bundles, Supabase auth-as and inbox",
+      "version": "1.0.0",
+      "author": {
+        "name": "PostgresAI"
+      },
+      "license": "Apache-2.0",
+      "skills": [
+        "./skills/dblab-cloud-setup",
+        "./skills/dblab-daily-agent"
+      ]
     }
   ]
 }

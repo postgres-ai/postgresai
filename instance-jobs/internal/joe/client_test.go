@@ -491,7 +491,7 @@ func TestDoTreatsAnEmpty200AsTheAnswerItIs(t *testing.T) {
 	}
 }
 
-// Joe's verbs and no others. NARROWER than the engine's four: a PATCH or DELETE
+// Joe's verbs and no others. NARROWER than the engine's five: a PUT, PATCH or DELETE
 // against Joe has no meaning, so accepting one would only let a platform bug
 // become an arbitrary verb against a local service.
 func TestParseTakesOnlyTheVerbsJoeServes(t *testing.T) {

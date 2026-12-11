@@ -116,11 +116,14 @@ func NewClient(baseURL, verifyToken string, timeout time.Duration) *Client {
 // ACTION is the caller's: the engine also routes PATCH to /snapshot/{id} and
 // /branch/{name}, where a `deleteAt` body schedules a deletion. That is ungated
 // on the pull path and the job channel alike, deliberately, until
-// platform-all#829 decides whether the gate keys on the effect. A WRITE either
-// way: the runner picks the ladder on the method, and a non-GET gets one attempt.
+// platform-all#829 decides whether the gate keys on the effect. PUT is here for
+// DBLab v5 routes such as PUT /governance/policy and Supabase storage proxy
+// routes (matching public.dblab_call_precheck). Both are WRITES either way: the
+// runner picks the ladder on the method, and any non-GET gets one attempt.
 var allowedMethods = map[string]bool{
 	http.MethodGet:    true,
 	http.MethodPost:   true,
+	http.MethodPut:    true,
 	http.MethodPatch:  true,
 	http.MethodDelete: true,
 }
@@ -140,7 +143,43 @@ func Parse(args []byte) (Request, error) {
 	if _, err := resolvePath(req.Action); err != nil {
 		return Request{}, err
 	}
+	if req.Method == http.MethodPut && !isAllowedPutPath(req.Action) {
+		return Request{}, fmt.Errorf("%w: PUT is not allowed on path %q", ErrInvalidArgs, req.Action)
+	}
 	return req, nil
+}
+
+// isAllowedPutPath restricts PUT over the job channel to the exact DBLab v5
+// routes that require PUT, rejecting query/fragment/encoded-slash smuggling.
+func isAllowedPutPath(action string) bool {
+	lower := strings.ToLower(action)
+	if strings.ContainsAny(action, "?#\\") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	if action == "/governance/policy" || action == "/api/v5/governance/policy" {
+		return true
+	}
+	const sbPrefix = "/supabase/branch/"
+	const sbV5Prefix = "/api/v5/supabase/branch/"
+	var rest string
+	if strings.HasPrefix(action, sbPrefix) {
+		rest = strings.TrimPrefix(action, sbPrefix)
+	} else if strings.HasPrefix(action, sbV5Prefix) {
+		rest = strings.TrimPrefix(action, sbV5Prefix)
+	} else {
+		return false
+	}
+	branch, tail, ok := strings.Cut(rest, "/")
+	if !ok || branch == "" || branch == "." || branch == ".." {
+		return false
+	}
+	for _, r := range branch {
+		isOK := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
+		if !isOK {
+			return false
+		}
+	}
+	return tail == "storage" || strings.HasPrefix(tail, "storage/")
 }
 
 // resolvePath turns the platform's action into a path, refusing anything that
