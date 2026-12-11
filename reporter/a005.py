@@ -65,6 +65,9 @@ select
    where contype in ('u', 'p') and condeferrable)::int as deferrable_uniques
 """
 
+# Managed-provider internal system databases skipped during multi-database checkup enumeration.
+SKIPPED_INTERNAL_DATABASES = frozenset({"rdsadmin", "azure_maintenance", "cloudsqladmin", "ubi_admin"})
+
 DATABASES_SQL = """
 select d.datname, d.datname = current_database() as is_current,
   has_database_privilege(d.oid, 'CONNECT') as can_connect,
@@ -504,6 +507,8 @@ def node_facts(conn_str: str, *, opener: Callable = open_database,
         databases: Dict[str, Dict[str, Any]] = {}
         opened = 0
         for row in listed:
+            if not row["is_current"] and row["datname"] in SKIPPED_INTERNAL_DATABASES:
+                continue
             entry: Dict[str, Any] = {"read": False, "roles_with_create": int(row["roles_with_create"] or 0)}
             databases[row["datname"]] = entry
             try:

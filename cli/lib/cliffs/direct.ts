@@ -7,6 +7,7 @@
 
 import { Client } from "pg";
 import { getMetricSql } from "../metrics-loader";
+import { buildClientConfig } from "../instances";
 import { evaluateCliffsAndWalls, type CliffsEvaluationInput, type Int4HeadroomEntry } from "./evaluator";
 import { parsePgMajor } from "./catalog";
 import type { CliffsReport, CloudPlatform } from "./types";
@@ -153,10 +154,9 @@ export async function collectDirectCliffsReport(
   const statementTimeoutMs = opts.statementTimeoutMs ?? 15_000;
   // Do NOT pass statement_timeout as a startup parameter — PgBouncer, Supabase
   // pooler, and RDS Proxy reject startup options. Applied via SET LOCAL instead.
-  const client = new Client({
-    connectionString: opts.connectionString,
+  const client = new Client(buildClientConfig(opts.connectionString, {
     connectionTimeoutMillis: 15_000,
-  });
+  }));
 
   await client.connect();
   try {

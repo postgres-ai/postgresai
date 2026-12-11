@@ -123,6 +123,33 @@ describe("A005 Extensions", () => {
     expect(summary.message).toBe("2 extensions in 2 of 4 databases; 2 not read");
   });
 
+  test("skips internal managed-provider databases like ubi_admin without connecting", async () => {
+    const opened: string[] = [];
+    checkup.setA005OpenDatabase(async (_client, database) => {
+      opened.push(database);
+      if (database === "ubi_admin") throw new Error("FATAL: no pg_hba.conf entry for database \"ubi_admin\"");
+      const other = createMockClient() as any;
+      other.end = async () => {};
+      return other;
+    });
+    const client = createMockClient({
+      a005DatabasesRows: [
+        { datname: "app", is_current: false, can_connect: true, roles_with_create: 0 },
+        { datname: "azure_maintenance", is_current: false, can_connect: true, roles_with_create: 0 },
+        { datname: "cloudsqladmin", is_current: false, can_connect: true, roles_with_create: 0 },
+        { datname: "postgres", is_current: true, can_connect: true, roles_with_create: 0 },
+        { datname: "rdsadmin", is_current: false, can_connect: true, roles_with_create: 0 },
+        { datname: "ubi_admin", is_current: false, can_connect: true, roles_with_create: 0 },
+      ],
+    });
+    const report = await checkup.generateA005(client as any, "node-01");
+    expectValid(report);
+    const data = report.results["node-01"].data;
+    expect(opened).toEqual(["app"]);
+    expect(Object.keys(data.databases).sort()).toEqual(["app", "postgres"]);
+    expect(data.conclusions.join("\n")).not.toContain("Not read:");
+  });
+
   test("a database named __proto__ is listed like any other", async () => {
     checkup.setA005OpenDatabase(async () => {
       const other = createMockClient({

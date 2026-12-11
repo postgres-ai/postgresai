@@ -167,17 +167,18 @@ describe("mon deploy", () => {
     }
   });
 
-  test.each(["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED"])("channel_binding=require refuses certificate error %s before any platform or database changes, including agents", async (code) => {
+  test.each(["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED"])("channel_binding=require falls back to sslmode=require with warning on certificate error %s, including agents", async (code) => {
     for (const agent of [false, true]) {
-      const f = fake();
+      const messages: string[] = [];
+      const f = fake({ progress: (e) => { messages.push(e.message); } });
       Object.assign(f.deps, { verifyTls: async () => { throw Object.assign(new Error("certificate rejected"), { code }); } });
       f.deps.quote = async () => { f.calls.push("quote"); return FREE_QUOTE; };
       const result = await connect(`${CH}&channel_binding=require`, { waitMs: 0, agent }, f.deps);
-      expect(result.status).toBe("action_required");
-      expect(result.next).toContain("sslrootcert=<CA file>");
-      expect(result.next).toContain("sslmode=verify-full");
-      expect(result.next).toContain("removing channel_binding=require from the URL");
-      expect(f.calls).toEqual([]);
+      expect(result.status).toBe("in_progress");
+      const body = JSON.parse(f.calls.find((c) => c.startsWith("create "))!.slice(7));
+      expect(body.db_url).toBe(MON);
+      expect(messages.join("\n")).toContain("removed channel_binding and kept TLS (sslmode=require)");
+      expect(messages.join("\n")).toContain("sslrootcert=<CA file>");
     }
   });
 
@@ -440,18 +441,19 @@ describe("mon deploy", () => {
     expect(calls).toContain("check self-managed");
   });
 
-  test("generic still refuses a failed TLS verification before changes, and says why", async () => {
-    const { deps, calls } = fake({ verifyTls: async () => {
-      throw Object.assign(new Error("certificate rejected"), { code: "CERT_HAS_EXPIRED" });
-    } });
+  test("generic falls back to sslmode=require with warning on failed TLS verification for channel_binding=require", async () => {
+    const messages: string[] = [];
+    const { deps, calls } = fake({
+      verifyTls: async () => {
+        throw Object.assign(new Error("certificate rejected"), { code: "CERT_HAS_EXPIRED" });
+      },
+      progress: (e) => { messages.push(e.message); },
+    });
     const result = await connect("postgresql://u:p@db.example.com:5432/app?sslmode=require&channel_binding=require",
       { provider: "generic", waitMs: 0 }, deps);
-    expect(result).toEqual({
-      status: "action_required", provider: "self-managed", name: "db.example.com/app",
-      next: "Could not verify the TLS certificate for channel_binding=require (certificate rejected). "
-        + "Provide sslrootcert=<CA file> with sslmode=verify-full, or explicitly accept the downgrade by removing channel_binding=require from the URL",
-    });
-    expect(calls).toEqual([]);
+    expect(result.status).toBe("in_progress");
+    expect(calls).toContain("check self-managed");
+    expect(messages.join("\n")).toContain("removed channel_binding and kept TLS (sslmode=require)");
   });
 
   test("generic does not bypass permission or payment refusal", async () => {
