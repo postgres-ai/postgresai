@@ -8,7 +8,7 @@
 # For every merge request pipeline it:
 #   1. creates (or reuses) a DBLab branch and a thin clone named mr-<iid>,
 #      tracked as the review environment dblab/mr-<iid>;
-#   2. rewinds the clone to its "base" checkpoint, so every push re-tests the
+#   2. rewinds the clone to its "base" savepoint, so every push re-tests the
 #      migrations on the same clean data;
 #   3. runs each pending migration under `pgai dblab verify` (lock time,
 #      table rewrites, engine verdicts; exit 4 = policy failed);
@@ -28,7 +28,7 @@
 #   DBLAB_MIGRATIONS        path of the SQL migrations (default: migrations)
 #   DBLAB_MAX_LOCK_MS       lock budget per statement in ms (default: 500)
 #
-# Every DBLab 5 pgai call (`checkpoint`, `verify`) runs non-interactively (CI=true):
+# Every DBLab 5 pgai call (`savepoint`, `verify`) runs non-interactively (CI=true):
 # it never prompts and never opens a browser; it prints one JSON envelope and exits 0/1/2/3/4.
 
 variables:
@@ -87,9 +87,9 @@ dblab_review:
         pgai dblab branch create "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json > /dev/null
       fi
       if pgai dblab clone status "$DBLAB_NAME" --project "$DBLAB_PROJECT" --json > "$clone_json" 2> /dev/null; then
-        # 2. Re-runs start from the same clean data; create base if a prior run failed before checkpointing.
-        if ! pgai dblab checkpoint rewind "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
-          pgai dblab checkpoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+        # 2. Re-runs start from the same clean data; create base if a prior run failed before creating the savepoint.
+        if ! pgai dblab savepoint rewind "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
+          pgai dblab savepoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
         fi
       else
         (
@@ -97,7 +97,7 @@ dblab_review:
           pgai dblab clone create --project "$DBLAB_PROJECT" --branch "$DBLAB_NAME" --id "$DBLAB_NAME" \
             --db-user "mr_${CI_MERGE_REQUEST_IID}" --json > "$clone_json"
         )
-        pgai dblab checkpoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+        pgai dblab savepoint create "$DBLAB_NAME" --name base --project "$DBLAB_PROJECT" --json > /dev/null
       fi
       DB_HOST="$(jq -r '.db.host // ""' "$clone_json")"
       DB_PORT="$(jq -r '.db.port // ""' "$clone_json")"

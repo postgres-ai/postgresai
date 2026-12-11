@@ -248,9 +248,9 @@ describe("HIGH #5 + MEDIUM #10, #11, #12: CI templates hardened and valid YAML",
       expect(run("branch", engineRefused("Failed to delete branch", 500, "zfs destroy failed"))).toBe(1);
     });
 
-    test(`${label} re-run creates the base checkpoint only when rewind fails, and fails if that fails`, () => {
+    test(`${label} re-run creates the base savepoint only when rewind fails, and fails if that fails`, () => {
       const snippet = fs.readFileSync(filePath, "utf8")
-        .match(/if ! pgai dblab checkpoint rewind[\s\S]*?\n\s*fi\n/)![0]
+        .match(/if ! pgai dblab savepoint rewind[\s\S]*?\n\s*fi\n/)![0]
         .replaceAll("${{ steps.clone.outputs.name }}", "$DBLAB_NAME");
       const log = path.join(makeTmpDir("pgai-rewind-"), "calls");
       const run = (rewindRc: number, createRc: number) => {
@@ -829,6 +829,9 @@ describe("Table-driven mutating: true enforcement on all DBLab v5 write verbs", 
     try {
       // Every mutating: true site in cli/lib/dblab-v5-commands.ts
       const writeCases: Array<{ name: string; run: string[] | { joeV5: ["exec" | "reset", string | null, Record<string, unknown>] } }> = [
+        { name: "savepoint create", run: ["dblab", "savepoint", "create", "c1"] },
+        { name: "savepoint rewind", run: ["dblab", "savepoint", "rewind", "c1", "--name", "cp1"] },
+        { name: "savepoint delete", run: ["dblab", "savepoint", "delete", "c1", "--name", "cp1"] },
         { name: "checkpoint create", run: ["dblab", "checkpoint", "create", "c1"] },
         { name: "checkpoint rewind", run: ["dblab", "checkpoint", "rewind", "c1", "--name", "cp1"] },
         { name: "checkpoint delete", run: ["dblab", "checkpoint", "delete", "c1", "--name", "cp1"] },
@@ -878,6 +881,7 @@ describe("Table-driven mutating: true enforcement on all DBLab v5 write verbs", 
         { name: "pull remotes list", run: ["dblab", "pull", "remotes", "list"] },
         { name: "pull --dry-run", run: ["dblab", "pull", "origin", "main", "--dry-run"] },
         { name: "push --dry-run", run: ["dblab", "push", "origin", "main", "--dry-run"] },
+        { name: "savepoint list", run: ["dblab", "savepoint", "list", "c1"] },
         { name: "checkpoint list", run: ["dblab", "checkpoint", "list", "c1"] },
         { name: "subclone list", run: ["dblab", "subclone", "list", "c1"] },
         { name: "cdc status", run: ["dblab", "cdc", "status"] },

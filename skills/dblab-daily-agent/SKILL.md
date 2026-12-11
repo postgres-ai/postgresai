@@ -3,7 +3,7 @@ name: dblab-daily-agent
 description: >-
   Daily agent work on DBLab 5 thin clones: inspect engine capabilities, manage
   branches/clones/snapshots/subclones, test migrations safely (static analyze,
-  checkpoint, verify, diff, rewind), run continuous logical CDC and PII masking
+  savepoint, verify, diff, rewind), run continuous logical CDC and PII masking
   validation/discovery/subsetting, sync snapshots via ZFS pull/push/remotes,
   enforce governance policies and provenance, optimize slow queries with Joe
   sessions and evidence bundles, and test Supabase Auth/RLS with Mailpit. Use
@@ -32,7 +32,7 @@ Replies are compact JSON: `{"ok":true,...}` or `{"ok":false,"error":...,"hint":.
 
 - Never point `dsn`, `joe_exec`, or `joe_optimize` at prod. Only use the clone's
   recorded endpoint (or an explicit per-clone tunnel in `PGAI_CLONE_TUNNEL_MAP`).
-- Checkpoint before anything you might want to undo. Rewind after a test.
+- Create a savepoint before anything you might want to undo. Rewind after a test.
 - A migration ships only with verdict `safe`, or with `risky` explained to the
   human and accepted by them. `dangerous` (data loss) needs an explicit yes.
 - Indexes go to prod as `create index concurrently`. Use `concurrently_sql`
@@ -61,6 +61,7 @@ dblab_clone  action=create project=<p> branch=<branch>               # → clone
 Protect important clones, branches, or snapshots against auto-deletion:
 
 ```bash
+pgai dblab clone create --project <p> --branch <branch> --db-user <user> [--subclones 4] [--savepoint base]
 pgai dblab clone protect <clone-id> [--duration-minutes 120 | --unprotect]
 pgai dblab branch protect <branch> [--duration-minutes 120 | --delete-at <rfc3339> | --unprotect]
 pgai dblab snapshot protect <snapshot-id> [--duration-minutes 120 | --delete-at <rfc3339> | --unprotect]
@@ -83,19 +84,19 @@ Run static analysis first (no clone needed), then verify on a clone:
 
 ```bash
 pgai dblab verify-analyze --file migrations/0042.sql --json
-pgai dblab checkpoint create <c> --name base
+pgai dblab savepoint create <c> --name base
 pgai dblab verify <c> --file migrations/0042.sql --max-lock-ms 500
 pgai dblab diff branch:main <c> --include-data
-pgai dblab checkpoint rewind <c> --name base
+pgai dblab savepoint rewind <c> --name base
 ```
 
 Or via MCP:
 
 ```
-dblab_checkpoint       action=create project=<p> clone_id=<c> name=base
+dblab_checkpoint       action=create project=<p> clone_id=<c> name=base   # savepoint (tool name kept for compatibility)
 dblab_verify_migration mode=verify project=<p> clone_id=<c> sql=<migration> rewind=false
-dblab_diff             project=<p> from=<c> to=checkpoint:base
-dblab_checkpoint       action=rewind project=<p> clone_id=<c> checkpoint_id=base
+dblab_diff             project=<p> from=<c> to=savepoint:base
+dblab_checkpoint       action=rewind project=<p> clone_id=<c> name=base
 ```
 
 For fast read-only static analysis before touching a clone, call `dblab_verify_migration mode=analyze project=<p> sql=<migration>`.
@@ -154,8 +155,8 @@ joe_optimize action=run project=<p> clone_id=<c> dsn=<clone dsn>
   ]
 ```
 
-It checkpoints, runs baseline cold + warm, applies each candidate on the base
-checkpoint, measures it, rewinds between candidates, leaves the clone as it
+It creates a savepoint, runs baseline cold + warm, applies each candidate on the base
+savepoint, measures it, rewinds between candidates, leaves the clone as it
 found it, and returns the bundle (`speedup_factor`, `buffer_reduction_pct`,
 `lock_impact`, `index_size_bytes`, `concurrently_sql`, `markdown`). Render a
 saved bundle again with `pgai joe optimize --format bundle.json` or

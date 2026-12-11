@@ -2012,7 +2012,7 @@ describe("DBLab 5 real Go engine wire contract fixtures (MCP)", () => {
     const r = body(await call({ backend }, "dblab_diff", {
       project: "p",
       from: "branch:main",
-      to: "checkpoint:pre-mig",
+      to: "savepoint:pre-mig",
       scope: "both",
       exposed_schemas: ["public", "api"],
     }));
@@ -2022,6 +2022,20 @@ describe("DBLab 5 real Go engine wire contract fixtures (MCP)", () => {
       includeData: true,
       includePostgREST: true,
       postgrestSchemas: ["public", "api"],
+    });
+    // Backward-compatible checkpoint:<name> selector works identically
+    body(await call({ backend }, "dblab_diff", {
+      project: "p",
+      from: "branch:main",
+      to: "checkpoint:pre-mig",
+      scope: "schema",
+    }));
+    expect(seen[1]).toEqual({
+      sourceBranch: "main",
+      checkpointName: "pre-mig",
+      includeData: false,
+      includePostgREST: true,
+      postgrestSchemas: ["public"],
     });
     expect(r.schema_changes).toBe(1);
     expect(r.migration_sql).toBe("ALTER TABLE public.users DROP COLUMN email;\n");
@@ -2806,6 +2820,25 @@ describe("DBLab 5 real Go engine wire contract fixtures (MCP)", () => {
     expect(routes).toContain("GET /joe/sessions/js2");
     expect(routes).toContain("PATCH /joe/sessions/js2");
     expect(routes).toContain("DELETE /joe/sessions/js2");
+  });
+
+  test("dblab_diff accepts savepoint_name and checkpoint_name compatibility alias", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const { backend } = fakeBackend({
+      async engine(_i, _m, path, reqBody) {
+        if (path === "/diff") {
+          seen.push(reqBody as Record<string, unknown>);
+          return { summary: "ok", changes: [] };
+        }
+        return {};
+      },
+    });
+    const r1 = body(await call({ backend }, "dblab_diff", { project: "p1", from: "c1", to: "c1", savepoint_name: "sp1" }));
+    const r2 = body(await call({ backend }, "dblab_diff", { project: "p1", from: "c1", to: "c1", checkpoint_name: "sp2" }));
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(seen[0].checkpointName).toBe("sp1");
+    expect(seen[1].checkpointName).toBe("sp2");
   });
 });
 

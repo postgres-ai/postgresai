@@ -10,12 +10,12 @@ comment on the PR that is updated on every push, and the clone and branch remove
 
 The variables each template needs are listed at its top.
 
-- **`PGAI_VERSION` (required):** set this to an exact pinned `postgresai` semver version published on npm that ships DBLab 5 verbs (`dblab checkpoint`, `dblab verify`) — minimum the first release containing DBLab 5 support (check `npm view postgresai versions`). Both templates fail closed if `PGAI_VERSION` is empty or not a pinned semver (never use `@latest`).
-- **PostgresAI Cloud (`--project`):** both templates target PostgresAI Cloud because `pgai dblab branch` and `pgai dblab clone` require `--project`. For a self-hosted DBLab 5 engine, replace those branch/clone lifecycle calls with direct engine API calls and point the v5 verbs (`checkpoint`, `verify`) at `DBLAB_ENGINE_URL` + `DBLAB_TOKEN`.
+- **`PGAI_VERSION` (required):** set this to an exact pinned `postgresai` semver version published on npm that ships DBLab 5 verbs (`dblab savepoint` / `dblab checkpoint`, `dblab verify`) -- minimum the first release containing DBLab 5 support (check `npm view postgresai versions`). Both templates fail closed if `PGAI_VERSION` is empty or not a pinned semver (never use `@latest`).
+- **PostgresAI Cloud (`--project`):** both templates target PostgresAI Cloud because `pgai dblab branch` and `pgai dblab clone` require `--project`. For a self-hosted DBLab 5 engine, replace those branch/clone lifecycle calls with direct engine API calls and point the v5 verbs (`savepoint`, `verify`) at `DBLAB_ENGINE_URL` + `DBLAB_TOKEN`.
 
 ## What a run does
 
-1. Creates (or reuses) the branch and clone `pr-<n>` / `mr-<iid>`. A new clone gets a `base` checkpoint.
+1. Creates (or reuses) the branch and clone `pr-<n>` / `mr-<iid>`. A new clone gets a `base` savepoint.
 2. Rewinds a reused clone to `base`, so every push tests the migrations on the same data.
 3. Runs `pgai dblab verify <clone> --file <migration> --max-lock-ms <budget> --json` for each `.sql` file the PR adds
    or changes under the migrations path.

@@ -286,13 +286,13 @@ export const DBLAB_MCP_TOOLS: McpToolDef[] = [
   {
     name: "dblab_checkpoint",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: "Sub-second ZFS checkpoints of a clone: create, list, rewind (same DSN after), delete. Checkpoint before a risky step, rewind after.",
+    description: "Sub-second ZFS savepoints (formerly checkpoints) of a clone: create, list, rewind (same DSN after), delete. Create a savepoint before a risky step, rewind after.",
     inputSchema: obj({
       action: { type: "string", enum: ["create", "list", "rewind", "delete"] },
       project: PROJECT,
       clone_id: CLONE_ID,
-      checkpoint_id: { type: "string" },
-      name: { type: "string", description: "Checkpoint name (auto-generated on create if omitted)" },
+      checkpoint_id: { type: "string", description: "Savepoint id or name (compatibility alias for name)" },
+      name: { type: "string", description: "Savepoint name (auto-generated on create if omitted)" },
       message: { type: "string" },
     }, ["action", "project"]),
   },
@@ -300,7 +300,7 @@ export const DBLAB_MCP_TOOLS: McpToolDef[] = [
     name: "dblab_verify_migration",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     description:
-      "Verify a migration on a clone (mode=verify: checkpoint, apply, observe locks/rewrites, rewind) or run static-only analysis (mode=analyze, no clone needed).",
+      "Verify a migration on a clone (mode=verify: savepoint, apply, observe locks/rewrites, rewind) or run static-only analysis (mode=analyze, no clone needed).",
     inputSchema: obj({
       project: PROJECT,
       mode: { type: "string", enum: ["verify", "analyze"], description: "verify (default): run on clone; analyze: read-only static analysis via /verify-migration/analyze" },
@@ -312,14 +312,15 @@ export const DBLAB_MCP_TOOLS: McpToolDef[] = [
   {
     name: "dblab_diff",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    description: "Schema and data diff between two snapshots/branches/clones, with PostgREST breaking-change warnings for exposed schemas.",
+    description: "Schema and data diff between two snapshots/branches/clones/savepoints, with PostgREST breaking-change warnings for exposed schemas.",
     inputSchema: obj({
       project: PROJECT,
       from: { type: "string", description: "Source clone id or branch:<name>" },
-      to: { type: "string", description: "Target clone id, branch:<name>, or checkpoint:<name>" },
+      to: { type: "string", description: "Target clone id, branch:<name>, or savepoint:<name> (checkpoint:<name> alias accepted)" },
       source_branch: { type: "string", description: "Optional source branch selector (instead of clone id in from)" },
       target_branch: { type: "string", description: "Optional target branch selector (instead of clone id in to)" },
-      checkpoint_name: { type: "string", description: "Optional target checkpoint name" },
+      savepoint_name: { type: "string", description: "Optional target savepoint name (alias: checkpoint_name)" },
+      checkpoint_name: { type: "string", description: "Compatibility alias for savepoint_name" },
       scope: { type: "string", enum: ["schema", "data", "both"] },
       exposed_schemas: { type: "array", items: { type: "string" }, description: "PostgREST db-schemas. Default [public]" },
     }, ["project", "from", "to"]),
@@ -378,7 +379,7 @@ export const DBLAB_MCP_TOOLS: McpToolDef[] = [
     name: "joe_optimize",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     description:
-      "Optimization loop for one slow query: baseline cold/warm, each candidate index or rewrite on a checkpoint, rewind between, evidence bundle with speedup, buffers, lock, index size, create index concurrently. action=format renders a bundle as markdown.",
+      "Optimization loop for one slow query: baseline cold/warm, each candidate index or rewrite on a savepoint, rewind between, evidence bundle with speedup, buffers, lock, index size, create index concurrently. action=format renders a bundle as markdown.",
     inputSchema: obj({
       action: { type: "string", enum: ["run", "format"] },
       project: PROJECT,
@@ -391,7 +392,8 @@ export const DBLAB_MCP_TOOLS: McpToolDef[] = [
       },
       cold_passes: { type: "number", description: "Default 1" },
       warm_passes: { type: "number", description: "Default 3" },
-      keep_checkpoints: { type: "boolean" },
+      keep_savepoints: { type: "boolean", description: "Keep candidate savepoints after the loop (alias: keep_checkpoints)" },
+      keep_checkpoints: { type: "boolean", description: "Compatibility alias for keep_savepoints" },
       bundle: { type: "object", description: "format: an evidence bundle" },
     }, ["action"]),
   },
@@ -2112,13 +2114,15 @@ async function toolDiff(ctx: DblabMcpContext, args: Rec): Promise<McpToolRespons
     reqBody.sourceCloneId = from;
   }
 
-  const explicitCheckpoint = str(args, "checkpoint_name");
+  const explicitCheckpoint = str(args, "savepoint_name") ?? str(args, "checkpoint_name");
   const explicitTargetBranch = str(args, "target_branch");
   if (explicitCheckpoint) {
     reqBody.checkpointName = explicitCheckpoint;
     if (explicitTargetBranch) reqBody.targetBranch = explicitTargetBranch;
   } else if (explicitTargetBranch) {
     reqBody.targetBranch = explicitTargetBranch;
+  } else if (to.startsWith("savepoint:")) {
+    reqBody.checkpointName = to.slice("savepoint:".length);
   } else if (to.startsWith("checkpoint:")) {
     reqBody.checkpointName = to.slice("checkpoint:".length);
   } else if (to.startsWith("branch:")) {
@@ -2504,7 +2508,7 @@ async function toolOptimize(ctx: DblabMcpContext, args: Rec): Promise<McpToolRes
     candidates,
     coldPasses: int(args, "cold_passes", 1, 0, 10),
     warmPasses: int(args, "warm_passes", 3, 1, 10),
-    keepCheckpoints: bool(args, "keep_checkpoints"),
+    keepCheckpoints: bool(args, "keep_savepoints") ?? bool(args, "keep_checkpoints"),
   });
   return ok({ bundle });
 }

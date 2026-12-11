@@ -2,6 +2,10 @@ import { describe, test, expect, mock, afterEach, spyOn } from "bun:test";
 import {
   resolveDblabInstanceId,
   createClone,
+  createCloneWithExtras,
+  ClonePostCreateError,
+  parseSubcloneCount,
+  validateSavepointName,
   listClones,
   getClone,
   resetClone,
@@ -1566,5 +1570,200 @@ describe("async handle — the poll leg: retries, give-ups and bounds", () => {
       /returned no job_id/
     );
     expect(calls.length).toBe(0);
+  });
+});
+
+describe("createCloneWithExtras (--subclones / --savepoint)", () => {
+  test("parseSubcloneCount validates 1..64 positive integers", () => {
+    expect(parseSubcloneCount(1)).toBe(1);
+    expect(parseSubcloneCount("64")).toBe(64);
+    expect(parseSubcloneCount(" 4 ")).toBe(4);
+    for (const bad of [0, -1, 65, "0", "-2", "65", "1.5", "abc", ""]) {
+      expect(() => parseSubcloneCount(bad)).toThrow(/integer between 1 and 64/);
+    }
+  });
+
+  test("validateSavepointName validates non-empty safe names", () => {
+    expect(validateSavepointName("base")).toBe("base");
+    expect(validateSavepointName(" pre-mig_1.0:v2 ")).toBe("pre-mig_1.0:v2");
+    expect(() => validateSavepointName("")).toThrow(/non-empty/);
+    expect(() => validateSavepointName("   ")).toThrow(/non-empty/);
+    expect(() => validateSavepointName("../escape")).toThrow(/must start with a letter or digit/);
+    expect(() => validateSavepointName("bad name")).toThrow(/must start with a letter or digit/);
+  });
+
+  test("plain create with no extras makes a single /clone POST and returns raw result", async () => {
+    const { calls } = scriptFetch({
+      dblab_api_call: [{ status: 200, body: { id: "c-plain", status: { code: "OK" } } }],
+    });
+    const res = await createCloneWithExtras({
+      apiKey: "k",
+      apiBaseUrl: API,
+      instanceId: "7",
+      dbUser: "u",
+      dbPassword: "p",
+    });
+    expect(res).toEqual({ id: "c-plain", status: { code: "OK" } });
+    expect(calls.length).toBe(1);
+    expect(JSON.parse(calls[0].options.body as string).action).toBe("/clone");
+  });
+
+  test("fails fast on invalid --subclones or --savepoint before any API call", async () => {
+    const { calls } = scriptFetch({ dblab_api_call: [] });
+    await expect(
+      createCloneWithExtras({
+        apiKey: "k",
+        apiBaseUrl: API,
+        instanceId: "7",
+        dbUser: "u",
+        dbPassword: "p",
+        subclones: 0,
+      })
+    ).rejects.toThrow(/integer between 1 and 64/);
+    await expect(
+      createCloneWithExtras({
+        apiKey: "k",
+        apiBaseUrl: API,
+        instanceId: "7",
+        dbUser: "u",
+        dbPassword: "p",
+        savepoint: "bad name",
+      })
+    ).rejects.toThrow(/must start with a letter or digit/);
+    expect(calls.length).toBe(0);
+  });
+
+  test("polls CREATING clone until OK, then creates subclones and initial savepoint in order", async () => {
+    const { calls } = scriptFetch({
+      dblab_api_call: [
+        // 1. POST /clone -> CREATING
+        { status: 200, body: { id: "c-42", status: { code: "CREATING" }, branch: "main" } },
+        // 2. GET /clone/c-42 -> still CREATING
+        { status: 200, body: { id: "c-42", status: { code: "CREATING" }, branch: "main" } },
+        // 3. GET /clone/c-42 -> OK
+        { status: 200, body: { id: "c-42", status: { code: "OK" }, branch: "main", db: { port: "6001" } } },
+        // 4. POST /clone/c-42/subclones -> subclones list
+        { status: 200, body: { subclones: [{ name: "sub_1" }, { name: "sub_2" }] } },
+        // 5. POST /clone/c-42/checkpoint -> savepoint
+        { status: 200, body: { id: "sp-1", name: "base", createdAt: "2026-12-11T00:00:00Z" } },
+      ],
+    });
+    const sleeps: number[] = [];
+    const res = (await createCloneWithExtras({
+      apiKey: "k",
+      apiBaseUrl: API,
+      instanceId: "7",
+      dbUser: "u",
+      dbPassword: "p",
+      subclones: 2,
+      savepoint: "base",
+      pollIntervalMs: 5,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    })) as Record<string, unknown>;
+
+    expect(sleeps).toEqual([5, 5]);
+    const actions = calls.map((c) => {
+      const b = JSON.parse(c.options.body as string);
+      return `${String(b.method).toUpperCase()} ${b.action}`;
+    });
+    expect(actions).toEqual([
+      "POST /clone",
+      "GET /clone/c-42",
+      "GET /clone/c-42",
+      "POST /clone/c-42/subclones",
+      "POST /clone/c-42/checkpoint",
+    ]);
+    expect(JSON.parse(calls[3].options.body as string).data).toEqual({ count: 2 });
+    expect(JSON.parse(calls[4].options.body as string).data).toEqual({ name: "base" });
+    expect(res).toEqual({
+      id: "c-42",
+      status: { code: "OK" },
+      branch: "main",
+      db: { port: "6001" },
+      subclones: [{ name: "sub_1" }, { name: "sub_2" }],
+      savepoint: { id: "sp-1", name: "base", createdAt: "2026-12-11T00:00:00Z" },
+    });
+  });
+
+  test("reports created clone ID and phase-2 error when subclone creation fails (e.g. OpenZFS < 2.2.4)", async () => {
+    scriptFetch({
+      dblab_api_call: [
+        { status: 200, body: { id: "c-zfs", status: { code: "OK" } } },
+        { status: 400, body: { message: "subclones require OpenZFS >= 2.2.4" } },
+      ],
+    });
+    const err = await createCloneWithExtras({
+      apiKey: "k",
+      apiBaseUrl: API,
+      instanceId: "7",
+      dbUser: "u",
+      dbPassword: "p",
+      subclones: 4,
+    }).then(() => null, (e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ClonePostCreateError);
+    const e = err as ClonePostCreateError;
+    expect(e.cloneId).toBe("c-zfs");
+    expect(e.phase).toBe("subclones");
+    expect(e.message).toContain('Clone "c-zfs" was created');
+    expect(e.message).toContain("OpenZFS >= 2.2.4");
+    expect(e.message).toContain("pgai dblab clone destroy c-zfs");
+  });
+
+  test("reports created clone ID and subclones note when savepoint creation fails after subclones", async () => {
+    scriptFetch({
+      dblab_api_call: [
+        { status: 200, body: { id: "c-spfail", status: { code: "OK" } } },
+        { status: 200, body: { subclones: [{ name: "sub_1" }] } },
+        { status: 500, body: { message: "zfs snapshot failed" } },
+      ],
+    });
+    const err = await createCloneWithExtras({
+      apiKey: "k",
+      apiBaseUrl: API,
+      instanceId: "7",
+      dbUser: "u",
+      dbPassword: "p",
+      subclones: 1,
+      savepoint: "init",
+    }).then(() => null, (e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ClonePostCreateError);
+    const e = err as ClonePostCreateError;
+    expect(e.cloneId).toBe("c-spfail");
+    expect(e.phase).toBe("savepoint");
+    expect(e.subclones).toEqual([{ name: "sub_1" }]);
+    expect(e.message).toContain('Clone "c-spfail" was created (and subclones were created)');
+    expect(e.message).toContain('creating savepoint "init" failed');
+    expect(e.message).toContain("zfs snapshot failed");
+  });
+
+  test("reports created clone ID when clone enters FATAL while waiting for readiness", async () => {
+    scriptFetch({
+      dblab_api_call: [
+        { status: 200, body: { id: "c-fatal", status: { code: "CREATING" } } },
+        { status: 200, body: { id: "c-fatal", status: { code: "FATAL", message: "postgres failed to start" } } },
+      ],
+    });
+    const err = await createCloneWithExtras({
+      apiKey: "k",
+      apiBaseUrl: API,
+      instanceId: "7",
+      dbUser: "u",
+      dbPassword: "p",
+      savepoint: "base",
+      pollIntervalMs: 1,
+      sleep: async () => {},
+    }).then(() => null, (e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ClonePostCreateError);
+    const e = err as ClonePostCreateError;
+    expect(e.cloneId).toBe("c-fatal");
+    expect(e.phase).toBe("wait_ready");
+    expect(e.message).toContain('Clone "c-fatal" was created');
+    expect(e.message).toContain("FATAL");
+    expect(e.message).toContain("postgres failed to start");
   });
 });

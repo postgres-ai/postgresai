@@ -1538,22 +1538,28 @@ describe("CLI: non-interactive envelopes and exit codes", () => {
     }
   });
 
-  test("checkpoint create/list/rewind/delete and diff hit the engine paths", async () => {
+  test("savepoint (primary) and checkpoint (alias) create/list/rewind/delete and diff hit identical engine paths", async () => {
     const eng = startFakeEngine((h) => ({ body: h.method === "GET" ? [{ id: "cp1", name: "base" }] : h.path === "/diff" ? { schema: [] } : { id: "cp1", name: "base" } }));
     try {
       const e = { DBLAB_ENGINE_URL: eng.url };
-      expect((await runCli(["dblab", "checkpoint", "create", "pr-1", "--name", "base"], e)).status).toBe(0);
-      const list = await runCli(["dblab", "checkpoint", "list", "pr-1"], e);
-      expect(list.json().data).toEqual([{ id: "cp1", name: "base", clone_id: "pr-1", created_at: null, size_bytes: null }]);
-      expect((await runCli(["dblab", "checkpoint", "rewind", "pr-1", "--name", "base"], e)).status).toBe(0);
-      expect((await runCli(["dblab", "checkpoint", "delete", "pr-1", "--name", "base"], e)).status).toBe(0);
+      for (const verb of ["savepoint", "checkpoint"] as const) {
+        const before = eng.hits.length;
+        expect((await runCli(["dblab", verb, "create", "pr-1", "--name", "base"], e)).status).toBe(0);
+        const list = await runCli(["dblab", verb, "list", "pr-1"], e);
+        expect(list.json().data).toEqual([{ id: "cp1", name: "base", clone_id: "pr-1", created_at: null, size_bytes: null }]);
+        expect((await runCli(["dblab", verb, "rewind", "pr-1", "--name", "base"], e)).status).toBe(0);
+        expect((await runCli(["dblab", verb, "delete", "pr-1", "--name", "base"], e)).status).toBe(0);
+        expect(eng.hits.slice(before).map((h) => `${h.method} ${h.path}`)).toEqual([
+          "POST /clone/pr-1/checkpoint",
+          "GET /clone/pr-1/checkpoints",
+          "POST /clone/pr-1/checkpoint/base/rewind",
+          "DELETE /clone/pr-1/checkpoint/base",
+        ]);
+      }
       const diff = await runCli(["dblab", "diff", "main", "pr-1", "--include-data"], e);
       expect(diff.json().data.identical).toBe(true);
-      expect(eng.hits.map((h) => `${h.method} ${h.path}`)).toEqual([
-        "POST /clone/pr-1/checkpoint", "GET /clone/pr-1/checkpoints", "POST /clone/pr-1/checkpoint/base/rewind",
-        "DELETE /clone/pr-1/checkpoint/base", "POST /diff",
-      ]);
-      expect(eng.hits[4].body).toEqual({ sourceCloneId: "main", targetCloneId: "pr-1", includeData: true });
+      expect(eng.hits[eng.hits.length - 1].path).toBe("/diff");
+      expect(eng.hits[eng.hits.length - 1].body).toEqual({ sourceCloneId: "main", targetCloneId: "pr-1", includeData: true });
     } finally {
       eng.stop();
     }
@@ -2469,9 +2475,11 @@ describe("DBLab 5 real Go engine wire contract fixtures (CLI)", () => {
     expect(formatted).toContain("DROP COLUMN email");
     expect(formatted).toContain("delta +5 rows");
 
-    // Checkpoint selector
-    await client.diff("clone:clone-main", "checkpoint:pre-mig", false);
+    // Savepoint & checkpoint selectors
+    await client.diff("clone:clone-main", "savepoint:pre-mig", false);
     expect(calls[1].body).toEqual({ sourceCloneId: "clone-main", checkpointName: "pre-mig", includeData: false });
+    await client.diff("clone:clone-main", "checkpoint:pre-mig", false);
+    expect(calls[2].body).toEqual({ sourceCloneId: "clone-main", checkpointName: "pre-mig", includeData: false });
   });
 
   test("H4: Joe sessions (last_active_at/history_count) and history (entries/executed_at) verbatim Go fixtures", async () => {
@@ -2616,7 +2624,7 @@ describe("G5 CI PR preview templates", () => {
     const steps = JSON.stringify(gh.jobs.preview.steps);
     expect(steps).toContain("pgai dblab verify");
     expect(steps).toContain("--max-lock-ms");
-    expect(steps).toContain("pgai dblab checkpoint rewind");
+    expect(steps).toContain("pgai dblab savepoint rewind");
     expect(steps).toContain("--method PATCH");
     expect(steps).toContain("COMMENT_MARKER");
     const cleanup = JSON.stringify(gh.jobs.cleanup.steps);
@@ -2663,7 +2671,7 @@ describe("G5 CI PR preview templates", () => {
       for (const m of text.matchAll(/pgai ((?:dblab|joe) [a-z-]+(?: [a-z-]+)?)/g)) {
         const words = m[1].split(" ");
         // `dblab branch list`, `dblab verify` (positional follows), `joe explain`
-        const isGroup = ["branch", "clone", "checkpoint", "snapshot"].includes(words[1]);
+        const isGroup = ["branch", "clone", "savepoint", "checkpoint", "snapshot"].includes(words[1]);
         calls.add(isGroup ? words.slice(0, 3).join(" ") : words.slice(0, 2).join(" "));
       }
       for (const line of text.split("\n").filter((l) => /\bpgai dblab /.test(l) && !/^\s*#/.test(l) && !/echo "pgai/.test(l))) {
