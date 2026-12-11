@@ -7,7 +7,7 @@ checkups, and an MCP server for humans and AI agents.
 
 ## Agent skills
 
-Run `npx pgai skills` to install the bundled PostgresAI skills offline, without login (6 defaults: `postgresai` + 5 core PG 17-19 skills; add `--include-hacking`, `--all`, or `--skill <names>` for `postgres-hacking` or specific skills).
+Run `npx pgai skills` to install the bundled PostgresAI skills offline, without login (8 defaults: `postgresai`, `dblab-cloud-setup`, `dblab-daily-agent`, and 5 core PG 17-19 skills; add `--include-hacking`, `--all`, or `--skill <names>` for `postgres-hacking` or specific skills).
 Global install is the default; installed agents auto-detect (fallback: Claude + universal). Use `--project` or `-a claude,agy,codex,cursor,opencode,universal` (`all` selects all; repeatable, case-insensitive).
 OpenCode uses `~/.config/opencode/skills` globally and `.agents/skills` in projects (symlinked OpenCode config dirs skipped on auto-detect). Shared project paths write once; `skills list` checks status, `skills remove` (or `skills --uninstall`) deletes managed files.
 Use `--dry-run --json` to inspect exact paths without writing. Links to another selected managed target inside the same scope are reported as `linked` and left untouched (including on remove). Other symlinked targets are refused;
@@ -396,6 +396,8 @@ ssh -N -L 6000:127.0.0.1:6000 dblab-tunnel@<server ip>   # then: psql "host=127.
 `--ssh-key` on `npx pgai dblab deploy` puts organization keys on the server itself, only in an environment that allows
 that.
 
+DBLab 5 commands (probe, checkpoints, diff, verify, CDC, branch bindings, Joe): see [docs/dblab-v5.md](../docs/dblab-v5.md).
+
 ### Start monitoring
 
 Start monitoring with demo database:
@@ -754,29 +756,12 @@ appended to it.
 
 #### Threat model
 
-The MCP server runs in your local user account with your PostgresAI API key. It
-treats the connected MCP client (the LLM agent) as **trusted** — the same way the
-CLI treats you when you type a command. In particular:
+The MCP server runs in your local user account with your PostgresAI API key and treats the connected agent as **trusted**:
 
-- `upload_file` and the `attachments: string[]` parameter on the issue/comment tools
-  read **any local file the CLI process can read**, including secrets like
-  `~/.ssh/id_rsa`, `~/.aws/credentials`, or `~/.config/postgresai/config.json` (which
-  contains your own API key). The file's bytes are uploaded to PostgresAI storage
-  and the resulting URL becomes visible to anyone with read access to the issue or
-  comment it ends up in.
-- `download_file` writes to **any path the CLI process can write to** when
-  `output_path` is supplied (`~/.ssh/authorized_keys`, `~/.bashrc`, etc. are all
-  fair game). When `output_path` is omitted, downloads are restricted to the
-  current working directory.
+- `upload_file`, issue/comment `attachments`, and `download_file` are confined to the current working directory (plus any directories explicitly listed in `PGAI_MCP_ALLOWED_DIRS`). `download_file` also rejects symlinks and refuses to overwrite existing files unless `overwrite: true`.
+- Uploaded files become visible to anyone with access to the issue or comment.
 
-This is fine when the agent and the upstream context the agent is reading are
-trusted. It is **not** safe to run this MCP server against an agent that is
-processing untrusted text (issue bodies, comments, web pages, third-party docs)
-without additional sandboxing — a prompt-injection in any input the agent reads
-could be used to exfiltrate local secrets or write arbitrary files. If you need
-to expose this MCP server to such an agent, run the agent (and this server) in a
-container or restricted user account that doesn't have access to anything
-sensitive.
+Do not expose this MCP server to an agent processing untrusted text (issue bodies, web pages, third-party docs) without running the agent and server inside a sandbox or restricted container that holds no sensitive files.
 
 
 ### Issues management (`issues` group)

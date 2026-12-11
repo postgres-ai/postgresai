@@ -14,7 +14,9 @@ import * as os from "os";
 import { fileURLToPath } from "url";
 import * as crypto from "node:crypto";
 import { Client } from "pg";
-import { startMcpServer } from "../lib/mcp-server";
+import { startMcpServer, MCP_SURFACES, normalizeMcpSurface, type McpSurface } from "../lib/mcp-server";
+import { createMcpHttpHandler, serveMcpHttp, platformTokenVerifier, createPlatformApiKeyChecker, formatHostForUrl, protectedResourceMetadataUrl } from "../lib/mcp-http-server";
+import { createPlatformBackend } from "../lib/dblab-mcp";
 import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PER_REQUEST, fetchIssueComments, createIssueComment, fetchIssue, recordIssueView, cliViewVia, createIssue, updateIssue, describeNotifyOutcome, checkNotifyPossible, updateIssueComment, fetchActionItem, fetchActionItems, createActionItem, updateActionItem, presentIssue, type ConfigChange } from "../lib/issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, renderMarkdownForTerminal, parseFlexibleDate, formatReportsForTerminal, type ReportKind } from "../lib/reports";
 import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, planArg, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
@@ -47,6 +49,8 @@ import {
 } from "../lib/dblab";
 import { canOpenBrowser, resolveBaseUrls, requestTimeoutSignal } from "../lib/util";
 import { registerDblabDeployCommands, type DeployCliDeps } from "../lib/deploy-commands";
+import { isV5Command, registerDblabV5Commands, runJoeV5, type JoeV5Opts, type V5CliDeps } from "../lib/dblab-v5-commands";
+import { wantsV5Route } from "../lib/dblab-v5";
 import { registerBillingCommands } from "../lib/billing";
 import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "../lib/mon-instances";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
@@ -1588,7 +1592,23 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
     );
   // Local SQL goes directly to pgai-mon, using the project token rather than the platform API.
   const localSql = actionCommand.parent?.name() === "mon" && actionCommand.name() === "sql" && actionCommand.opts().local === true;
-  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs || localSql) {
+  // DBLab 5 verbs aimed at an engine directly (or a local probe / dry-run deploy) never reach the Platform: no org needed.
+  // Only skip when an engine target is EXPLICITLY selected (--engine-url or DBLAB_ENGINE_URL) — NEVER merely
+  // because --project is absent, because .dblab/config.json can supply {"project": "..."} for Cloud proxy.
+  // Platform-only `joe` subcommands (e.g. `joe result`, `joe hypo`, `joe activity`, `joe terminate`, `joe describe`)
+  // ALWAYS talk to the Platform and must NEVER bypass the org check even when DBLAB_ENGINE_URL is set.
+  const JOE_V5_SUBCOMMANDS = new Set(["plan", "explain", "exec", "reset"]);
+  const v5Opts = actionCommand.opts<{ engineUrl?: string; project?: string; instanceId?: string }>();
+  const isJoeV5Capable = actionCommand.parent === joe && JOE_V5_SUBCOMMANDS.has(actionCommand.name());
+  const explicitEngineTarget = Boolean(v5Opts.engineUrl?.trim() || process.env.DBLAB_ENGINE_URL?.trim());
+  const localProbe = actionCommand.parent === dblab && actionCommand.name() === "probe" && !v5Opts.project;
+  const dryRunDeploy = actionCommand.parent === dblab && actionCommand.name() === "deploy" && actionCommand.opts().dryRun === true;
+  const v5EngineDirect =
+    dryRunDeploy ||
+    localProbe ||
+    (!v5Opts.project && !v5Opts.instanceId && explicitEngineTarget &&
+      (isV5Command(actionCommand) || isJoeV5Capable));
+  if (!ORG_SCOPED_COMMANDS.has(actionCommand) || initPointsToConnect || offlineCheckup || directCliffs || localSql || v5EngineDirect) {
     setActiveOrgScope(undefined);
     return;
   }
@@ -9750,6 +9770,14 @@ interface JoeCliOpts {
   variant?: string;
   debug?: boolean;
   json?: boolean;
+  // DBLab 5 embedded-Joe route (lib/dblab-v5-commands): any of these sends the
+  // verb to the engine API instead of the Platform Joe rpcs.
+  engineUrl?: string;
+  token?: string;
+  clone?: string;
+  session?: string;
+  passes?: string;
+  nonInteractive?: boolean;
 }
 
 function printJoeOutcome(outcome: ExecuteJoeOutcome, json: boolean, budgetMs?: number): void {
@@ -9821,6 +9849,10 @@ async function runJoeCli(
   arg: string | null,
   opts: JoeCliOpts
 ): Promise<void> {
+  if ((command === "plan" || command === "explain" || command === "exec" || command === "reset") && wantsV5Route(opts)) {
+    await runJoeV5(command, arg, opts as JoeV5Opts, v5Deps);
+    return;
+  }
   try {
     const rootOpts = program.opts<CliOptions>();
     const cfg = config.readConfig();
@@ -9878,31 +9910,43 @@ function withJoeOptions(cmd: import("commander").Command): import("commander").C
     .option("--json", "output raw JSON");
 }
 
+/** DBLab 5 engine route for plan/explain/exec/reset (embedded Joe; lib/dblab-v5-commands). */
+function withJoeV5Options(cmd: import("commander").Command): import("commander").Command {
+  return cmd
+    .option("--engine-url <url>", "DBLab 5: talk to the engine's embedded Joe directly (or DBLAB_ENGINE_URL)")
+    .option("--token <token>", "DBLab 5: engine verification token (prefer DBLAB_TOKEN)")
+    .option("--clone <id>", "DBLab 5: run on this clone (default: the one bound to this git branch)")
+    .option("--session <id>", "DBLab 5: Joe session (default: 'pgai joe switch')")
+    .option("--non-interactive", "DBLab 5: never prompt; JSON envelope and contract exit codes");
+}
+
 const joe = program
   .command("joe")
   .description(
     "Joe — plan/EXPLAIN/exec queries on ephemeral DBLab clones. " +
-      "All subcommands except 'result' require --project <id|alias> or --instance-id <id>."
+      "All subcommands except 'result' require --project <id|alias> or --instance-id <id>. " +
+      "DBLab 5 embedded Joe: --engine-url <url> (or DBLAB_ENGINE_URL) on plan/explain/exec/reset, plus sessions, " +
+      "switch, history; 'format' works offline."
   );
 
-withJoeOptions(
+withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("plan <sql>"))
     .description("plan a query (EXPLAIN, plan-only — no execution; the fast/safe default)")
-).action(async (sql: string, opts: JoeCliOpts) => {
+).option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")).action(async (sql: string, opts: JoeCliOpts) => {
   await runJoeCli("plan", sql, opts);
 });
 
-withJoeOptions(
+withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("explain <sql>"))
     .description("EXPLAIN + EXPLAIN ANALYZE a query (EXECUTES on the ephemeral clone)")
-).action(async (sql: string, opts: JoeCliOpts) => {
+).option("--passes <n>", "DBLab 5: run N times and report the last (warm cache), 1-10")).action(async (sql: string, opts: JoeCliOpts) => {
   await runJoeCli("explain", sql, opts);
 });
 
-withJoeOptions(
+withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("exec <sql>"))
     .description("run arbitrary DDL/DML on the clone (e.g. create index, analyze)")
-).action(async (sql: string, opts: JoeCliOpts) => {
+)).action(async (sql: string, opts: JoeCliOpts) => {
   await runJoeCli("exec", sql, opts);
 });
 
@@ -9929,10 +9973,10 @@ withOrgOptions(joe.command("terminate <pid>"))
   await runJoeCli("terminate", pid, opts);
 });
 
-withJoeOptions(
+withJoeV5Options(withJoeOptions(
 withOrgOptions(joe.command("reset"))
     .description("reset/recreate the session's thin clone")
-).action(async (opts: JoeCliOpts) => {
+)).action(async (opts: JoeCliOpts) => {
   await runJoeCli("reset", null, opts);
 });
 
@@ -10356,16 +10400,92 @@ withOrgOptions(snapshot.command("destroy <snapshotId>"))
     }
   });
 
+// ---- DBLab 5: probe, checkpoints, diff, verify, branch bindings, embedded Joe
+// (database-lab#823/#824/#825; lib/dblab-v5-commands). Direct engine via
+// --engine-url / DBLAB_ENGINE_URL, or the Cloud proxy via --project.
+
+const v5Deps: V5CliDeps = {
+  withOrgOptions,
+  resolveCloud: (debug: boolean, cmdOpts?: { org?: string; orgId?: string | number }) => {
+    void debug;
+    const rootOpts = program.opts<CliOptions>();
+    const cfg = config.readConfig();
+    const { apiKey } = getConfig(rootOpts);
+    if (!apiKey) throw new Error("API key is required for --project. Run 'pgai auth' first or set --api-key (or use --engine-url).");
+    setActiveOrgScope(requireOrgScope({ org: cmdOpts?.org, orgId: cmdOpts?.orgId }, apiKey));
+    return { apiKey, apiBaseUrl: resolveBaseUrls(rootOpts, cfg).apiBaseUrl, orgId: configOrgIdForBody(apiKey, cfg.orgId) };
+  },
+};
+registerDblabV5Commands(dblab, joe, v5Deps);
+
 // MCP server
 const mcp = program.command("mcp").description("MCP server integration");
 
 mcp
   .command("start")
   .description("start MCP stdio server")
+  .option("--surface <surface>", "tools to expose: monitoring/pgai (issues, reports, deploy), dblab (18 DBLab + Joe tools), all", "pgai")
   .option("--debug", "enable debug output")
-  .action(async (opts: { debug?: boolean }) => {
+  .action(async (opts: { debug?: boolean; surface: string }) => {
     const rootOpts = program.opts<CliOptions>();
-    await startMcpServer(rootOpts, { debug: !!opts.debug });
+    const surface = normalizeMcpSurface(opts.surface);
+    if (!surface) {
+      console.error(`--surface must be one of: all, dblab, monitoring (or ${MCP_SURFACES.join(", ")})`);
+      process.exitCode = 1;
+      return;
+    }
+    await startMcpServer(rootOpts, { debug: !!opts.debug, surface });
+  });
+
+mcp
+  .command("serve")
+  .description("serve the DBLab + Joe tools over Streamable HTTP behind OAuth bearer tokens (for cloud agents)")
+  .option("--host <host>", "listen address", "127.0.0.1")
+  .option("--port <port>", "listen port", "8787")
+  .option("--surface <surface>", "MCP tool surface (dblab)", "dblab")
+  .option("--resource-url <url>", "public URL of the /mcp endpoint (default: http://<host>:<port>/mcp)")
+  .option("--auth-server <url...>", "OAuth authorization server issuer URL(s) (default: the API base URL)")
+  .option("--allowed-origin <origin...>", "browser Origins allowed to call the endpoint")
+  .option("--debug", "enable debug output")
+  .addHelpText("after", [
+    "",
+    "Bearer tokens are checked against PostgresAI: a PostgresAI access token works as is.",
+    "Put TLS in front (a reverse proxy) before exposing it beyond localhost.",
+  ].join("\n"))
+  .action(async (opts: {
+    host: string; port: string; surface?: string; resourceUrl?: string; authServer?: string[]; allowedOrigin?: string[]; debug?: boolean;
+  }) => {
+    const surface = normalizeMcpSurface(opts.surface ?? "dblab");
+    if (surface !== "dblab") {
+      console.error(`mcp serve only supports --surface dblab (got ${JSON.stringify(opts.surface)})`);
+      process.exitCode = 1;
+      return;
+    }
+    const rootOpts = program.opts<CliOptions>();
+    const cfg = config.readConfig();
+    const { apiBaseUrl, uiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+    const port = Number.parseInt(opts.port, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== opts.port.trim()) {
+      console.error("--port must be 1..65535");
+      process.exitCode = 1;
+      return;
+    }
+    const resourceUrl = opts.resourceUrl ?? `http://${formatHostForUrl(opts.host)}:${port}/mcp`;
+    const verifyToken = platformTokenVerifier({
+      check: createPlatformApiKeyChecker({
+        verify: (token) => listProjects({ apiKey: token, apiBaseUrl, debug: !!opts.debug }),
+      }),
+    });
+    const handler = createMcpHttpHandler({
+      verifyToken,
+      resourceUrl,
+      authorizationServers: opts.authServer?.length ? opts.authServer : [apiBaseUrl],
+      allowedOrigins: opts.allowedOrigin,
+      uiBaseUrl,
+      backendFor: (t) => createPlatformBackend({ apiKey: String(t.extra?.apiKey ?? ""), apiBaseUrl, debug: !!opts.debug }),
+    });
+    await serveMcpHttp(handler, { host: opts.host, port });
+    console.error(`MCP (Streamable HTTP) on ${resourceUrl}; metadata: ${protectedResourceMetadataUrl(resourceUrl)}`);
   });
 
 registerMcpInstall(mcp, { question });

@@ -1,0 +1,116 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Gather Merge",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 17893.41,
+      "Total Cost": 24731.64,
+      "Plan Rows": 60000,
+      "Plan Width": 256,
+      "Actual Startup Time": 44.168,
+      "Actual Total Time": 67.790,
+      "Actual Rows": 60000.00,
+      "Actual Loops": 1,
+      "Disabled": false,
+      "Workers Planned": 1,
+      "Workers Launched": 1,
+      "Shared Hit Blocks": 1239,
+      "Shared Read Blocks": 0,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 3031,
+      "Temp Written Blocks": 3247,
+      "Plans": [
+        {
+          "Node Type": "Sort",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 16893.40,
+          "Total Cost": 16981.63,
+          "Plan Rows": 35294,
+          "Plan Width": 256,
+          "Actual Startup Time": 42.149,
+          "Actual Total Time": 52.595,
+          "Actual Rows": 30000.00,
+          "Actual Loops": 2,
+          "Disabled": false,
+          "Sort Key": ["phone_number", "email"],
+          "Sort Method": "external merge",
+          "Sort Space Used": 4264,
+          "Sort Space Type": "Disk",
+          "Shared Hit Blocks": 1239,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 3031,
+          "Temp Written Blocks": 3247,
+          "Workers": [
+            {
+              "Worker Number": 0,
+              "Sort Method": "external merge",
+              "Sort Space Used": 3872,
+              "Sort Space Type": "Disk"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": true,
+              "Async Capable": false,
+              "Relation Name": "users",
+              "Alias": "users",
+              "Startup Cost": 0.00,
+              "Total Cost": 1553.94,
+              "Plan Rows": 35294,
+              "Plan Width": 256,
+              "Actual Startup Time": 0.003,
+              "Actual Total Time": 1.695,
+              "Actual Rows": 30000.00,
+              "Actual Loops": 2,
+              "Disabled": false,
+              "Shared Hit Blocks": 1201,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0,
+              "Workers": [
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "Planning": {
+      "Shared Hit Blocks": 109,
+      "Shared Read Blocks": 0,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 0,
+      "Temp Written Blocks": 0
+    },
+    "Planning Time": 0.131,
+    "Triggers": [
+    ],
+    "Execution Time": 69.469
+  }
+]

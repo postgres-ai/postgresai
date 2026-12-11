@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { Command } from "commander";
+import { normalizeMcpSurface } from "./mcp-server";
 
 const clients = ["cursor", "claude-code", "antigravity", "codex", "opencode"] as const;
 // Keep Cursor/Claude/Codex menu positions used by existing scripts.
@@ -13,6 +14,7 @@ type Client = typeof clients[number];
 type Dependencies = {
   home?: string;
   platform?: NodeJS.Platform;
+  surface?: string;
   run?: (command: string, args: string[], options: { shell: boolean }) => Promise<{ stdout: string; stderr: string }>;
 };
 
@@ -46,6 +48,13 @@ export async function installMcp(input: string, deps: Dependencies = {}): Promis
     throw new Error(`Unsupported client: ${input}. Supported clients: ${clients.join(", ")} (aliases: claude, agy)`);
   }
   const args = ["-y", "pgai", "mcp", "start"];
+  if (deps.surface !== undefined) {
+    const surface = normalizeMcpSurface(deps.surface);
+    if (!surface) {
+      throw new Error("--surface must be one of: all, dblab, monitoring (or pgai)");
+    }
+    args.push("--surface", surface);
+  }
   if (client === "claude-code" || client === "codex") {
     const executable = client === "claude-code" ? "claude" : "codex";
     const prefix = client === "claude-code" ? ["mcp", "add", "-s", "user", "postgresai"] : ["mcp", "add", "postgresai"];
@@ -105,7 +114,8 @@ export function registerMcpInstall(mcp: Command, deps: Dependencies & {
 }): void {
   mcp.command("install [client]")
     .description("install MCP configuration (claude-code, antigravity, codex, cursor, opencode; aliases: claude, agy)")
-    .action(async (client?: string) => {
+    .option("--surface <surface>", "tools to expose: all, dblab (18 DBLab + Joe tools), monitoring (PostgresAI tools; alias: pgai)")
+    .action(async (client?: string, opts?: { surface?: string }) => {
       const log = deps.log ?? console.log;
       try {
         if (!client) {
@@ -115,7 +125,7 @@ export function registerMcpInstall(mcp: Command, deps: Dependencies & {
           if (!/^[1-5]$/.test(answer)) throw new Error("Invalid selection");
           client = clients[Number(answer) - 1];
         }
-        log(await installMcp(client!, deps));
+        log(await installMcp(client!, { ...deps, ...(opts?.surface !== undefined ? { surface: opts.surface } : {}) }));
       } catch (error) {
         (deps.error ?? console.error)(`Failed to install MCP server: ${error instanceof Error ? error.message : String(error)}`);
         process.exitCode = 1;

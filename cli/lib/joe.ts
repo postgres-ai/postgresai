@@ -8,6 +8,7 @@ import {
   normalizeBaseUrl,
   describeFetchError,
   isFetchTimeout,
+  isRedirectFetchError,
   redactSecretsForLog,
   requestTimeoutSignal,
   isUnknownRpcSignature,
@@ -208,16 +209,23 @@ async function callRpcRaw<T>(params: RpcCallParams): Promise<{ data: T; status: 
         method: "POST",
         headers,
         body: payload,
+        redirect: "error",
         signal: requestTimeout.signal,
       });
     } catch (err) {
       if (isFetchTimeout(err)) {
         throw new HttpRequestTimeoutError(operation, requestTimeout.timeoutMs);
       }
+      if (isRedirectFetchError(err)) {
+        throw new Error(`${operation}: refused HTTP redirect from ${base} to protect API credentials`);
+      }
       // A transport failure (connection refused, DNS, TLS, bad host/port) never
       // reaches `response.ok`; undici throws with the real reason in `err.cause`.
       // Surface it — a bare "fetch failed" hides which URL/why. See util.describeFetchError.
       throw new Error(describeFetchError(operation, base, err));
+    }
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error(`${operation}: refused HTTP ${response.status} redirect from ${base} to protect API credentials`);
     }
 
     const text = await response.text();

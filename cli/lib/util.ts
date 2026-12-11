@@ -165,6 +165,27 @@ export function describeFetchError(operation: string, url: string, err: unknown)
 }
 
 /**
+ * Detect whether a fetch rejection came from `redirect: "error"`.
+ * Node/Undici wraps the redirect error as `TypeError("fetch failed")` with
+ * `err.cause.message === "unexpected redirect"` (or a redirect error code),
+ * whereas Bun may put it directly in `err.message`.
+ */
+export function isRedirectFetchError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const parts: string[] = [err.name, err.message];
+  const errCode = (err as { code?: unknown }).code;
+  if (typeof errCode === "string") parts.push(errCode);
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const c = cause as { name?: unknown; message?: unknown; code?: unknown };
+    if (typeof c.name === "string") parts.push(c.name);
+    if (typeof c.message === "string") parts.push(c.message);
+    if (typeof c.code === "string") parts.push(c.code);
+  }
+  return /redirect/i.test(parts.join(" "));
+}
+
+/**
  * An HTTP error response with the status attached, so callers can classify
  * retryability without string-matching the formatted message.
  */
@@ -322,7 +343,7 @@ function isSensitiveLogKey(key: string): boolean {
     .replace(/[-\s]+/g, "_")
     .toLowerCase();
   // prepare_db_sql: the RDS prepare SQL sets the monitoring role's password in its text.
-  return /^(?:password|passwd|db_(?:pass|password|url)|prepare_db_sql|conn_?str|secret|(?:[a-z]+_)?key_secret|token|api_key|private_key|access_key|access_token|refresh_token|auth|auth_key|auth_token|authorization|credentials?|dsn)$/.test(normalized);
+  return /^(?:password|passwd|db_(?:pass|password|url)|prepare_db_sql|conn_?str|secret|jwt|jwt_secret|service_role_key|anon_key|(?:[a-z]+_)?key_secret|token|api_key|private_key|access_key|access_token|refresh_token|auth|auth_key|auth_token|authorization|credentials?|dsn|source_dsn|target_dsn|masking_salt|masking_config_yaml)$/.test(normalized);
 }
 
 /**

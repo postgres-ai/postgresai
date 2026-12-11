@@ -168,12 +168,13 @@ const (
 	// without having already taken it (#391).
 	dblabConcurrency = 5
 
-	// dblabWriteAttempts is 1, and that is the whole point: a POST, a PATCH or a
-	// DELETE against the engine is NOT idempotent. A `POST /clone` whose answer
-	// we never saw may well have created the clone, so re-sending it would create
-	// a second one -- on the customer's disk, charged to the customer -- to
-	// recover from a timeout. A read is safe to repeat and is repeated
-	// (dblabReadAttempts); a write is answered as failed and the platform decides.
+	// dblabWriteAttempts is 1, and that is the whole point: a POST, a PUT, a
+	// PATCH or a DELETE against the engine is NOT idempotent. A `POST /clone`
+	// whose answer we never saw may well have created the clone, so re-sending
+	// it would create a second one -- on the customer's disk, charged to the
+	// customer -- to recover from a timeout. A read is safe to repeat and is
+	// repeated (dblabReadAttempts); a write is answered as failed and the
+	// platform decides.
 	dblabWriteAttempts = 1
 	dblabReadAttempts  = 3
 

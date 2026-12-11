@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Breaking (MCP file tools):** `upload_file`, `download_file`, and issue attachments (`post_issue_comment`, `create_issue`, `update_issue`, `update_issue_comment`) are now confined to the MCP server working directory or directories explicitly listed in `PGAI_MCP_ALLOWED_DIRS`. `download_file` rejects symlinks and refuses to overwrite an existing file unless `overwrite: true`.
 - `pgai mon deploy` / MCP `deploy_monitoring`, RDS over PrivateLink, `"step":"prepare_db"`: the setup SQL and the
   monitoring password are no longer returned (`sql` and `monitoring_password` are gone from the JSON). They are written
   to 0600 files under `~/.config/postgresai/prepare/` (`sql_file`, `env_file`), loaded automatically on the next run,
@@ -20,6 +21,26 @@
 
 ### Added
 
+- DBLab 5 CLI surface (https://gitlab.com/postgres-ai/database-lab/-/work_items/823,
+  https://gitlab.com/postgres-ai/database-lab/-/work_items/824, https://gitlab.com/postgres-ai/database-lab/-/work_items/825):
+  - Full DBLab 5 CLI commands: `pgai dblab status`, `capabilities`, `probe` (source version, glibc/collation, extensions,
+    size, PII-looking columns, provider, recommended physical/logical mode, cost estimate and a DBLab config preview,
+    in under 10 s; or through the engine's `/admin/probe-source`), `deploy --dry-run` (plus `--dsn`, `--region`, `--arch`,
+    `--non-interactive`), `checkpoint create|list|rewind|delete`, `diff`, `verify` (exit 4 when a migration holds a
+    blocking lock past `--max-lock-ms`, rewrites a table, or the engine fails it) and `verify-analyze`, `subclone
+    create|list|reset|delete`, `masking validate|discover|subset-plan`, `pull` / `push` / `pull remotes list|add|remove` /
+    `pull manifest` / `pull-abort`, `cdc status|check|start|stop|approve-column`, `supabase up|status|down|auth-as|inbox`,
+    `governance policy get|set` / `provenance` / `evaluate`, `clone|branch|snapshot protect`, `branch
+    bind|unbind|current|bindings` (git branch/worktree/PR to DBLab branch, clone, and target in `.dblab/branches.json`),
+    and embedded Joe (`pgai joe sessions|session|create|branch|delete|switch|history|optimize|format` plus
+    `--engine-url/--clone/--session/--passes` on `plan|explain|exec|reset`). Direct engine (`--engine-url` /
+    `DBLAB_ENGINE_URL` + `DBLAB_TOKEN`) or PostgresAI Cloud (`--project`). One JSON envelope and exit codes 0/1/2/3/4
+    when non-interactive; never a prompt or a browser. `pgai joe format` renders EXPLAIN JSON as Joe's buffers-first
+    text, offline. Drop-in PR preview templates for GitHub Actions and GitLab CI in `docs/ci-templates/`.
+  - DBLab 5 MCP surface (`--surface dblab|all`: 18 DBLab/Joe tools on `--surface dblab`, 47 tools total on
+    `--surface all`) and Streamable HTTP MCP server (`pgai mcp serve`).
+  - Two bundled DBLab 5 agent skills: `dblab-cloud-setup` and `dblab-daily-agent`.
+  - `instance-jobs` `PUT` support with an explicit path allowlist for DBLab Cloud proxy routes (e.g. `PUT /governance/policy`).
 - MCP tools `list_monitoring_instances`, `monitoring_instance_status` (`wait_seconds` up to 50), `delete_monitoring_instance`
   (destructive; needs `yes: true`), `set_monitoring_instance`, `list_projects` and `billing_status`: the same JSON as
   `pgai mon instances list/watch/delete/set`, `pgai projects` and `pgai billing status`. `deploy_monitoring` takes
@@ -29,7 +50,6 @@
   it stays CLI-only, and a test keeps it and the README's tool list in step
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/597).
 - Read-only `mon_sql` MCP tool with lossless SQL results and explicit organization scoping; interactive `pgai init` now signs in inline and continues to setup ([work item](https://gitlab.com/postgres-ai/postgresai/-/work_items/571)).
-
 - `pgai issues update <id> --no-hidden --notify` (MCP `update_issue` with `is_hidden: false, notify: true`) makes
   a hidden issue visible and sends the new-issue email and Slack post, like "Make visible and notify" in the Console
   (https://gitlab.com/postgres-ai/postgresai/-/work_items/520). The platform sends them only the first time an

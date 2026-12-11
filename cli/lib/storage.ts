@@ -1,10 +1,181 @@
 import * as fs from "fs";
 import * as path from "path";
-import { formatHttpError, maskSecret, normalizeBaseUrl } from "./util";
+import { formatHttpError, isRedirectFetchError, maskSecret, normalizeBaseUrl } from "./util";
 import { getActiveOrgScope, orgScopeHeaders, type OrgScope } from "./org-scope";
 
 const MAX_UPLOAD_SIZE = 500 * 1024 * 1024; // 500 MB
 const MAX_DOWNLOAD_SIZE = 500 * 1024 * 1024; // 500 MB
+
+function isWithinRoot(candidate: string, root: string): boolean {
+  const normRoot = path.resolve(root);
+  const normCand = path.resolve(candidate);
+  if (normCand === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normCand.startsWith(prefix);
+}
+
+function lstatOrNull(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/**
+ * Resolve the list of authorized local workspace roots for MCP file operations.
+ * Always includes `cwd` (resolved through realpath) plus any extra colon/semicolon-separated
+ * directories explicitly configured in `PGAI_MCP_ALLOWED_DIRS`.
+ */
+export function resolveAuthorizedWorkspaceRoots(
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = process.cwd()
+): string[] {
+  const rawRoots = [cwd];
+  const extra = env.PGAI_MCP_ALLOWED_DIRS?.trim();
+  if (extra) {
+    for (const entry of extra.split(path.delimiter).map((s) => s.trim()).filter(Boolean)) {
+      rawRoots.push(entry);
+    }
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rawRoots) {
+    try {
+      const real = fs.realpathSync(path.resolve(r));
+      if (!seen.has(real)) {
+        seen.add(real);
+        resolved.push(real);
+      }
+    } catch {
+      // Non-existent root ignored; fail closed below if none exist.
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Shared local file-path authorization check for MCP uploads and downloads.
+ *
+ * - Confines resolved paths strictly inside `allowedRoots` (failing closed if none).
+ * - For `mode: "read"` (uploads): rejects missing files and any symlink or traversal that
+ *   resolves outside `allowedRoots`.
+ * - For `mode: "write"` (downloads): rejects any path outside `allowedRoots` and `lstat`s
+ *   every component below the matched root to refuse symlinks (including dangling links).
+ */
+export function authorizeLocalFilePath(
+  filePath: string,
+  opts: { allowedRoots: string[]; mode: "read" | "write"; rejectSymlinks?: boolean }
+): string {
+  const realRoots: string[] = [];
+  for (const root of opts.allowedRoots) {
+    try {
+      realRoots.push(fs.realpathSync(path.resolve(root)));
+    } catch {
+      // Ignore non-existent roots
+    }
+  }
+  if (realRoots.length === 0) {
+    throw new Error("Access denied: no authorized workspace root is available");
+  }
+
+  const absTarget = path.resolve(filePath);
+
+  if (opts.mode === "read") {
+    const lstat = lstatOrNull(absTarget);
+    if (!lstat) {
+      throw new Error(`File not found: ${absTarget}`);
+    }
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(absTarget);
+    } catch {
+      throw new Error(`Access denied: cannot resolve path "${filePath}"`);
+    }
+    const matchedRoot = realRoots.find((r) => isWithinRoot(realTarget, r));
+    if (!matchedRoot) {
+      throw new Error(`Access denied: path "${filePath}" resolves outside authorized workspace roots`);
+    }
+    if (opts.rejectSymlinks) {
+      // Walk components from the lexically matching root if available, else check target itself.
+      const lexicalRoot = realRoots.find((r) => isWithinRoot(absTarget, r));
+      if (!lexicalRoot) {
+        throw new Error(`Access denied: path "${filePath}" uses a symlink outside authorized workspace roots`);
+      }
+      let cur = lexicalRoot;
+      const rel = path.relative(lexicalRoot, absTarget);
+      if (rel) {
+        for (const comp of rel.split(path.sep)) {
+          cur = path.join(cur, comp);
+          const st = lstatOrNull(cur);
+          if (st?.isSymbolicLink()) {
+            throw new Error(`Refusing symlink: ${cur}`);
+          }
+        }
+      }
+    }
+    return realTarget;
+  }
+
+  // mode === "write": find deepest existing ancestor, verify it resolves inside an authorized root,
+  // then lstat every existing component below that root to refuse symlinks (including dangling links).
+  let ancestor = absTarget;
+  const trailingParts: string[] = [];
+  while (true) {
+    const st = lstatOrNull(ancestor);
+    if (st !== null) {
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in output path: ${ancestor}`);
+      }
+      break;
+    }
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) {
+      throw new Error(`Access denied: output path "${filePath}" has no existing ancestor`);
+    }
+    trailingParts.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+
+  let realAncestor: string;
+  try {
+    realAncestor = fs.realpathSync(ancestor);
+  } catch {
+    throw new Error(`Access denied: cannot resolve parent of "${filePath}"`);
+  }
+
+  const matchedRoot = realRoots.find((r) => isWithinRoot(realAncestor, r));
+  if (!matchedRoot) {
+    throw new Error(`Access denied: output path "${filePath}" is outside authorized workspace roots`);
+  }
+
+  const canonical = trailingParts.length > 0 ? path.join(realAncestor, ...trailingParts) : realAncestor;
+  if (!isWithinRoot(canonical, matchedRoot)) {
+    throw new Error(`Access denied: output path "${filePath}" escapes authorized workspace roots`);
+  }
+
+  // Walk every existing component from matchedRoot down to canonical via lstat to reject any symlink.
+  const rel = path.relative(matchedRoot, canonical);
+  const parts = rel ? rel.split(path.sep) : [];
+  let cur = matchedRoot;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    const st = lstatOrNull(cur);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in output path: ${cur}`);
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      throw new Error(`Expected directory in output path: ${cur}`);
+    }
+    if (i === parts.length - 1 && st.isDirectory()) {
+      throw new Error(`Output path is a directory: ${cur}`);
+    }
+  }
+
+  return canonical;
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -55,6 +226,8 @@ export interface UploadFileParams {
   orgScope?: OrgScope;
   storageBaseUrl: string;
   filePath: string;
+  /** When set (always in MCP), restricts uploads to resolved paths inside these workspace roots. */
+  allowedRoots?: string[];
   debug?: boolean;
 }
 
@@ -64,11 +237,12 @@ export interface UploadFileParams {
  * @param params.apiKey - API token for authentication
  * @param params.storageBaseUrl - Storage service base URL
  * @param params.filePath - Local file path to upload
+ * @param params.allowedRoots - Optional authorized workspace roots (enforced in MCP)
  * @param params.debug - Enable debug logging
  * @returns Upload result with URL and metadata
  */
 export async function uploadFile(params: UploadFileParams): Promise<UploadResult> {
-  const { apiKey, orgScope, storageBaseUrl, filePath, debug } = params;
+  const { apiKey, orgScope, storageBaseUrl, filePath, allowedRoots, debug } = params;
   if (!apiKey) {
     throw new Error("API key is required");
   }
@@ -79,7 +253,9 @@ export async function uploadFile(params: UploadFileParams): Promise<UploadResult
     throw new Error("filePath is required");
   }
 
-  const resolvedPath = path.resolve(filePath);
+  const resolvedPath = allowedRoots
+    ? authorizeLocalFilePath(filePath, { allowedRoots, mode: "read" })
+    : path.resolve(filePath);
   if (!fs.existsSync(resolvedPath)) {
     throw new Error(`File not found: ${resolvedPath}`);
   }
@@ -128,11 +304,24 @@ export async function uploadFile(params: UploadFileParams): Promise<UploadResult
     console.error(`Debug: Request headers: ${JSON.stringify(debugHeaders)}`);
   }
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers,
-    body: formData,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: formData,
+      redirect: "error",
+    });
+  } catch (err) {
+    if (isRedirectFetchError(err)) {
+      throw new Error(`Failed to upload file: refused HTTP redirect from ${base} to protect API credentials`);
+    }
+    throw err;
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`Failed to upload file: refused HTTP ${response.status} redirect from ${base} to protect API credentials`);
+  }
 
   if (debug) {
     console.error(`Debug: Response status: ${response.status}`);
@@ -159,6 +348,12 @@ export interface DownloadFileParams {
   storageBaseUrl: string;
   fileUrl: string;
   outputPath?: string;
+  /** When set (always in MCP), restricts destination to resolved paths inside these roots and rejects symlinks. */
+  allowedRoots?: string[];
+  /** When true (default in MCP), refuse to overwrite existing files (uses exclusive create `wx`). */
+  exclusive?: boolean;
+  /** Explicit override for `exclusive` when caller intentionally permits replacing an existing file. */
+  allowOverwrite?: boolean;
   debug?: boolean;
 }
 
@@ -175,11 +370,14 @@ export interface DownloadResult {
  * @param params.storageBaseUrl - Storage service base URL
  * @param params.fileUrl - File URL path (e.g. /files/123/xxx.png) or full URL
  * @param params.outputPath - Local path to save the file (default: derive from URL)
+ * @param params.allowedRoots - Optional authorized workspace roots (enforced in MCP)
+ * @param params.exclusive - Refuse overwriting existing files via `wx` unless `allowOverwrite` is true
+ * @param params.allowOverwrite - Permit replacing an existing destination file
  * @param params.debug - Enable debug logging
  * @returns Download result with saved path and size
  */
 export async function downloadFile(params: DownloadFileParams): Promise<DownloadResult> {
-  const { apiKey, orgScope, storageBaseUrl, fileUrl, outputPath, debug } = params;
+  const { apiKey, orgScope, storageBaseUrl, fileUrl, outputPath, allowedRoots, exclusive, allowOverwrite, debug } = params;
   if (!apiKey) {
     throw new Error("API key is required");
   }
@@ -214,19 +412,26 @@ export async function downloadFile(params: DownloadFileParams): Promise<Download
   if (!urlFilename) {
     throw new Error("Cannot derive filename from URL; please specify --output");
   }
-  const saveTo = outputPath ? path.resolve(outputPath) : path.resolve(urlFilename);
+  const rawSaveTo = outputPath ? path.resolve(outputPath) : path.resolve(urlFilename);
 
-  // Path traversal guard only for URL-derived filenames (untrusted input).
-  // Explicit --output (-o) is trusted: the user intentionally chose the path,
-  // and restricting it to cwd would break legitimate use (e.g. -o /tmp/file.png).
-  if (!outputPath) {
-    const normalizedSave = path.normalize(saveTo);
+  // Path traversal guard for URL-derived filenames (untrusted input) when allowedRoots is not set.
+  if (!outputPath && !allowedRoots) {
+    const normalizedSave = path.normalize(rawSaveTo);
     const cwd = path.normalize(process.cwd());
     // Append path.sep so that cwd "/home/u/proj" doesn't allow a sibling
     // "/home/u/proj-evil/x" via plain prefix match.
     if (normalizedSave !== cwd && !normalizedSave.startsWith(cwd + path.sep)) {
       throw new Error("Derived output path escapes current directory; please specify --output");
     }
+  }
+
+  const saveTo = allowedRoots
+    ? authorizeLocalFilePath(rawSaveTo, { allowedRoots, mode: "write", rejectSymlinks: true })
+    : rawSaveTo;
+
+  const useExclusive = Boolean(exclusive) && !allowOverwrite;
+  if (useExclusive && lstatOrNull(saveTo) !== null) {
+    throw new Error(`File already exists: ${saveTo} (pass overwrite: true to replace it)`);
   }
 
   const headers: Record<string, string> = {
@@ -242,10 +447,23 @@ export async function downloadFile(params: DownloadFileParams): Promise<Download
     console.error(`Debug: Request headers: ${JSON.stringify(debugHeaders)}`);
   }
 
-  const response = await fetch(fullUrl, {
-    method: "GET",
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(fullUrl, {
+      method: "GET",
+      headers,
+      redirect: "error",
+    });
+  } catch (err) {
+    if (isRedirectFetchError(err)) {
+      throw new Error(`Failed to download file: refused HTTP redirect from ${base} to protect API credentials`);
+    }
+    throw err;
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`Failed to download file: refused HTTP ${response.status} redirect from ${base} to protect API credentials`);
+  }
 
   if (debug) {
     console.error(`Debug: Response status: ${response.status}`);
@@ -265,18 +483,31 @@ export async function downloadFile(params: DownloadFileParams): Promise<Download
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
 
-  // Create parent dirs for the output path. recursive:true is intentional —
-  // the user may specify -o deeply/nested/path.png and expect it to work,
-  // same as curl --create-dirs or wget -P.
+  // Create parent dirs for the output path. Re-authorize after mkdir when confined to allowedRoots
+  // so no symlink race can slip between check and write.
   const parentDir = path.dirname(saveTo);
   if (!fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true });
   }
+  const finalSaveTo = allowedRoots
+    ? authorizeLocalFilePath(saveTo, { allowedRoots, mode: "write", rejectSymlinks: true })
+    : saveTo;
+  const targetStat = lstatOrNull(finalSaveTo);
+  if (targetStat?.isSymbolicLink()) {
+    throw new Error(`Refusing symlink in output path: ${finalSaveTo}`);
+  }
 
-  fs.writeFileSync(saveTo, buffer);
+  try {
+    fs.writeFileSync(finalSaveTo, buffer, useExclusive ? { flag: "wx" } : undefined);
+  } catch (err) {
+    if (useExclusive && (err as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(`File already exists: ${finalSaveTo} (pass overwrite: true to replace it)`);
+    }
+    throw err;
+  }
 
   return {
-    savedTo: saveTo,
+    savedTo: finalSaveTo,
     size: buffer.length,
     mimeType: response.headers.get("content-type"),
   };
@@ -317,6 +548,8 @@ export interface UploadAttachmentsParams {
   orgScope?: OrgScope;
   storageBaseUrl: string;
   attachmentPaths: string[];
+  /** When set (always in MCP), restricts uploads to resolved paths inside these workspace roots. */
+  allowedRoots?: string[];
   debug?: boolean;
 }
 
@@ -335,7 +568,7 @@ export interface UploadAttachmentsParams {
  * guard).
  */
 export async function uploadAttachments(params: UploadAttachmentsParams): Promise<UploadedAttachment[]> {
-  const { apiKey, orgScope, storageBaseUrl, attachmentPaths, debug } = params;
+  const { apiKey, orgScope, storageBaseUrl, attachmentPaths, allowedRoots, debug } = params;
   if (!attachmentPaths || attachmentPaths.length === 0) {
     return [];
   }
@@ -346,6 +579,7 @@ export async function uploadAttachments(params: UploadAttachmentsParams): Promis
       orgScope,
       storageBaseUrl,
       filePath: attachmentPath,
+      allowedRoots,
       debug,
     });
     const markdown = buildMarkdownLink(result.url, storageBaseUrl, result.metadata.originalName);

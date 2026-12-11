@@ -1,0 +1,328 @@
+# DBLab PR preview (GitHub Actions) — drop-in template.
+#
+# Copy to .github/workflows/dblab-pr-preview.yml. For every pull request it:
+#   1. creates (or reuses) a DBLab branch and a thin clone named pr-<number>;
+#   2. rewinds the clone to its "base" checkpoint, so every push re-tests the
+#      migrations on the same clean data;
+#   3. runs each pending migration under `pgai dblab verify` (lock time,
+#      table rewrites, engine verdicts; exit 4 = policy failed);
+#   4. posts ONE PR comment (updated in place on every push) with the clone's
+#      connection details (never the password), the verdicts and Joe links;
+#   5. destroys the clone and the branch when the PR is closed or merged.
+#
+# Secrets / variables (Settings → Secrets and variables → Actions):
+#   PGAI_API_KEY        secret   PostgresAI API key (org token, or a global one with PGAI_ORG)
+#   PGAI_ORG            variable org alias (only with a global token)
+#   PGAI_VERSION        variable required exact pinned postgresai npm version shipping DBLab v5 verbs (never @latest)
+#   DBLAB_PROJECT       variable PostgresAI project id or alias with a DBLab 5 engine
+#   DBLAB_MIGRATIONS    variable path of the SQL migrations (default: migrations)
+#   DBLAB_MAX_LOCK_MS   variable lock budget per statement in ms (default: 500)
+#   DBLAB_CLONE_DB_PASSWORD secret (optional) the clones' DB password your team shares;
+#                       without it each clone gets a random one that only the job knows
+#
+# Pull requests from forks get no secrets: the job skips itself for them.
+# Every DBLab 5 pgai call (`checkpoint`, `verify`) runs non-interactively (CI=true):
+# it never prompts and never opens a browser; it prints one JSON envelope and exits 0/1/2/3/4.
+# Secrets are scoped only to the specific steps that require them.
+
+name: DBLab PR preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: dblab-pr-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  CI: "true"
+  PGAI_ORG: ${{ vars.PGAI_ORG }}
+  PGAI_VERSION: ${{ vars.PGAI_VERSION }}
+  DBLAB_PROJECT: ${{ vars.DBLAB_PROJECT }}
+  DBLAB_MIGRATIONS: ${{ vars.DBLAB_MIGRATIONS || 'migrations' }}
+  DBLAB_MAX_LOCK_MS: ${{ vars.DBLAB_MAX_LOCK_MS || '500' }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  BASE_REF: ${{ github.event.pull_request.base.ref }}
+  COMMENT_MARKER: "<!-- dblab-pr-preview -->"
+
+jobs:
+  preview:
+    name: DBLab preview
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install pinned pgai CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${PGAI_VERSION:-}" ]; then
+            echo "PGAI_VERSION is required: set vars.PGAI_VERSION to a pinned postgresai semver version shipping DBLab v5 verbs (see docs/ci-templates/README.md)" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${PGAI_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "PGAI_VERSION must be a pinned semver version (got: ${PGAI_VERSION})" >&2
+            exit 1
+          fi
+          npm install -g "postgresai@${PGAI_VERSION}"
+
+      - name: Create private scratch directory outside checkout
+        id: scratch
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/dblab-preview.XXXXXX")"
+          chmod 700 "$work_dir"
+          mkdir -p "${work_dir}/verdicts"
+          echo "work_dir=${work_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or reuse the DBLab branch and clone
+        id: clone
+        shell: bash
+        env:
+          PGAI_API_KEY: ${{ secrets.PGAI_API_KEY }}
+          DBLAB_CLONE_DB_PASSWORD: ${{ secrets.DBLAB_CLONE_DB_PASSWORD }}
+          WORK_DIR: ${{ steps.scratch.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          name="pr-${PR_NUMBER}"
+          clone_json="${WORK_DIR}/clone.json"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          if ! pgai dblab branch list --project "$DBLAB_PROJECT" --json | jq -e --arg n "$name" '(.branches // .)[]? | select((.name // .branch // .) == $n)' > /dev/null; then
+            pgai dblab branch create "$name" --project "$DBLAB_PROJECT" --json > /dev/null
+          fi
+          if pgai dblab clone status "$name" --project "$DBLAB_PROJECT" --json > "$clone_json" 2> /dev/null; then
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+          else
+            # The team's shared clone password, else a fresh random one; masked in the log, never posted.
+            PGAI_CLONE_DB_PASSWORD="${DBLAB_CLONE_DB_PASSWORD:-$(openssl rand -hex 16)}"
+            echo "::add-mask::${PGAI_CLONE_DB_PASSWORD}"
+            export PGAI_CLONE_DB_PASSWORD
+            pgai dblab clone create --project "$DBLAB_PROJECT" --branch "$name" --id "$name" \
+              --db-user "pr_${PR_NUMBER}" --json > "$clone_json"
+            pgai dblab checkpoint create "$name" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+          fi
+          jq -r '"host=\(.db.host // "")", "port=\(.db.port // "")", "user=\(.db.username // "")"' "$clone_json" >> "$GITHUB_OUTPUT"
+
+      - name: Rewind to the base checkpoint (re-runs start clean)
+        if: steps.clone.outputs.reused == 'true'
+        shell: bash
+        env:
+          PGAI_API_KEY: ${{ secrets.PGAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if ! pgai dblab checkpoint rewind "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
+            pgai dblab checkpoint create "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+          fi
+
+      - name: Verify pending migrations
+        id: verify
+        shell: bash
+        env:
+          PGAI_API_KEY: ${{ secrets.PGAI_API_KEY }}
+          CLONE: ${{ steps.clone.outputs.name }}
+          WORK_DIR: ${{ steps.scratch.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          verdicts_dir="${WORK_DIR}/verdicts"
+          manifest="${WORK_DIR}/verdicts.z"
+          pending_raw="${WORK_DIR}/pending.z"
+          pending_sql="${WORK_DIR}/pending-sql.z"
+          : > "$manifest"
+          : > "$pending_sql"
+
+          # Fail closed if git diff fails; include Added, Modified, and Renamed files with NUL delimiters.
+          git diff -z --name-only --diff-filter=AMR "origin/${BASE_REF}...HEAD" -- "${DBLAB_MIGRATIONS}" > "$pending_raw"
+
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.sql) printf '%s\0' "$f" >> "$pending_sql" ;;
+            esac
+          done < <(sort -z "$pending_raw")
+
+          worst=0
+          count=0
+          while IFS= read -r -d '' f; do
+            [ -n "$f" ] || continue
+            # Reject symlink blobs (120000) and any non-regular git object mode before reading.
+            tree_entry="$(git ls-tree -z HEAD -- "$f" | tr '\0' '\n' | head -n 1)"
+            blob_mode="${tree_entry%% *}"
+            if [ "$blob_mode" = "120000" ] || { [ "$blob_mode" != "100644" ] && [ "$blob_mode" != "100755" ]; }; then
+              echo "Refusing non-regular or symlink migration blob (${blob_mode:-missing}): ${f}" >&2
+              exit 1
+            fi
+
+            count=$((count + 1))
+            out="${verdicts_dir}/verdict-$(printf '%04d' "$count").json"
+            set +e
+            git cat-file -p "HEAD:${f}" | pgai dblab verify "$CLONE" --file - --max-lock-ms "$DBLAB_MAX_LOCK_MS" --project "$DBLAB_PROJECT" --json > "$out"
+            code=$?
+            set -e
+            jq --arg f "$f" '. + {file: $f}' "$out" > "${out}.tmp" && mv "${out}.tmp" "$out"
+            printf '%s\0' "$out" >> "$manifest"
+            # 4 (policy failed) outranks 1/2 for the verdict; any non-zero fails the job.
+            if [ "$code" -eq 4 ] || { [ "$code" -ne 0 ] && [ "$worst" -ne 4 ]; }; then worst=$code; fi
+          done < "$pending_sql"
+
+          echo "worst=${worst}" >> "$GITHUB_OUTPUT"
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+
+      - name: Post or update the PR comment
+        if: always() && steps.clone.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_CLONE_DB_PASSWORD: ${{ secrets.DBLAB_CLONE_DB_PASSWORD != '' }}
+          CLONE: ${{ steps.clone.outputs.name }}
+          DB_HOST: ${{ steps.clone.outputs.host }}
+          DB_PORT: ${{ steps.clone.outputs.port }}
+          DB_USER: ${{ steps.clone.outputs.user }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          WORST: ${{ steps.verify.outputs.worst }}
+          COUNT: ${{ steps.verify.outputs.count }}
+          WORK_DIR: ${{ steps.scratch.outputs.work_dir }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          comment_md="${WORK_DIR}/comment.md"
+          manifest="${WORK_DIR}/verdicts.z"
+          case "${VERIFY_OUTCOME}:${WORST}" in
+            success:0) verdict="PASS — all migrations pass" ;;
+            success:4) verdict="FAIL — policy failed (lock budget ${DBLAB_MAX_LOCK_MS} ms / table rewrite)" ;;
+            success:[1-9]*) verdict="ERROR — verification exited ${WORST}; see the run log" ;;
+            *) verdict="ERROR — verification did not finish; see the run log" ;;
+          esac
+          if [ "${HAS_CLONE_DB_PASSWORD:-}" = "true" ]; then pw_hint="the \`DBLAB_CLONE_DB_PASSWORD\` secret"; else pw_hint="random, not shown"; fi
+          {
+            echo "${COMMENT_MARKER}"
+            echo "### DBLab preview for #${PR_NUMBER}: ${verdict}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Branch / clone | \`${CLONE}\` |"
+            echo "| Connect | \`psql \"host=${DB_HOST} port=${DB_PORT} user=${DB_USER} dbname=postgres\"\` (password: ${pw_hint}) |"
+            echo "| Migrations checked | ${COUNT:-unknown} |"
+            echo "| Run | ${RUN_URL} |"
+            echo
+            rendered=0
+            if [ -f "$manifest" ]; then
+              while IFS= read -r -d '' f; do
+                [ -f "$f" ] || continue
+                rendered=$((rendered + 1))
+                jq -r '
+                  def clean: tostring | gsub("[\\r\\n]+"; " ") | gsub("`"; "'"'"'") | gsub("\\|"; "/") | gsub("^\\s*/"; " /");
+                  "#### `" + (.file | clean) + "` — " + (if .ok then "pass" elif .code == 4 then "**FAIL**" else "error (exit \(.code))" end),
+                  "",
+                  (if .data.result.statements then
+                    ("| # | statement | lock | held ms | rewrite | verdict |", "|---|---|---|---|---|---|",
+                     (.data.result.statements[] | "| \(.index) | `\(.sql | clean | .[0:60])` | \((.lock_mode // "-") | clean) | \(.lock_held_ms // "-") | \(if .rewrite then "yes" else "no" end) | \((.verdict // "-") | clean) |"))
+                   else empty end),
+                  (.data.policy.violations // [] | map("- FAIL: " + (. | clean)) | .[]),
+                  (if .error and (.code != 4) then "- " + (.error.message | clean) else empty end),
+                  (if (.data.result.joe_url | type == "string") and (.data.result.joe_url | test("^https?://")) then "", "Joe: " + (.data.result.joe_url | clean) else empty end),
+                  ""' "$f"
+              done < "$manifest"
+            fi
+            if [ "$rendered" -eq 0 ] && [ "${VERIFY_OUTCOME}:${WORST}" = "success:0" ]; then
+              echo "_No pending migrations under \`${DBLAB_MIGRATIONS}\`._"
+            fi
+            echo "Explore with Joe: \`pgai joe explain --project \"${DBLAB_PROJECT}\" --clone ${CLONE} 'select …'\`"
+          } > "$comment_md"
+          id="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq ".[] | select((.body | startswith(\"${COMMENT_MARKER}\")) and (.user.login == \"github-actions[bot]\")) | .id" | head -n 1)"
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${id}" -F "body=@${comment_md}" > /dev/null
+          else
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${comment_md}" > /dev/null
+          fi
+
+      - name: Fail on a policy violation
+        if: steps.verify.outputs.worst != '0'
+        run: |
+          echo "pgai dblab verify exited ${{ steps.verify.outputs.worst }}"
+          exit 1
+
+  cleanup:
+    name: DBLab cleanup
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install pinned pgai CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${PGAI_VERSION:-}" ]; then
+            echo "PGAI_VERSION is required: set vars.PGAI_VERSION to a pinned postgresai semver version shipping DBLab v5 verbs (see docs/ci-templates/README.md)" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${PGAI_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "PGAI_VERSION must be a pinned semver version (got: ${PGAI_VERSION})" >&2
+            exit 1
+          fi
+          npm install -g "postgresai@${PGAI_VERSION}"
+      - name: Destroy the clone and the branch
+        shell: bash
+        env:
+          PGAI_API_KEY: ${{ secrets.PGAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          name="pr-${PR_NUMBER}"
+          # Succeed when the delete works, or when the engine says this clone or branch is already gone:
+          # "clone not found" (HTTP 404) or "failed to found dataset of the branch: <name>" (HTTP 400).
+          # Any other failure (another 404, a missing instance or project, a 5xx) fails the job.
+          destroy_or_404() {
+            local kind="$1" name="$2" gone out rc
+            shift 2
+            case "$kind" in
+              clone) gone="(^|[^[:alnum:]_])clone not found" ;;
+              branch) gone="dataset of the branch: ${name}([^[:alnum:]._-]|\$)" ;;
+              *) echo "destroy_or_404: unknown kind ${kind}" >&2; return 2 ;;
+            esac
+            set +e
+            out="$("$@" 2>&1)"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            fi
+            if grep -Eq "$gone" <<< "$out"; then
+              echo "${kind} ${name}: already gone (not found)"
+              return 0
+            fi
+            echo "${kind} ${name}: cleanup failed (exit ${rc}): ${out}" >&2
+            return "$rc"
+          }
+          destroy_or_404 clone "$name" pgai dblab clone destroy "$name" --project "$DBLAB_PROJECT" --json
+          destroy_or_404 branch "$name" pgai dblab branch delete "$name" --project "$DBLAB_PROJECT" --json
+      - name: Mark the PR comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/dblab-cleanup.XXXXXX")"
+          chmod 700 "$work_dir"
+          comment_md="${work_dir}/comment.md"
+          id="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq ".[] | select((.body | startswith(\"${COMMENT_MARKER}\")) and (.user.login == \"github-actions[bot]\")) | .id" | head -n 1)"
+          [ -n "$id" ] || exit 0
+          printf '%s\n### DBLab preview for #%s: destroyed\n\nThe clone and branch `pr-%s` were removed when the PR closed.\n' \
+            "${COMMENT_MARKER}" "${PR_NUMBER}" "${PR_NUMBER}" > "$comment_md"
+          gh api --method PATCH "repos/${REPO}/issues/comments/${id}" -F "body=@${comment_md}" > /dev/null

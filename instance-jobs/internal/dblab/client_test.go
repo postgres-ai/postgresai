@@ -64,10 +64,10 @@ func TestParseRefusesAnythingThatIsNotAnEnginePath(t *testing.T) {
 }
 
 func TestParseRefusesAMethodTheEngineDoesNotTake(t *testing.T) {
-	// PATCH is deliberately NOT here (#393): it is the verb the Console's clone
-	// deletion-protection control sends, and the set stays closed around exactly
-	// the four the engine answers.
-	for _, method := range []string{"TRACE", "PUT", "CONNECT", "HEAD", "OPTIONS", ""} {
+	// PATCH (#393) and PUT (DBLab v5 routes such as /governance/policy) are
+	// deliberately NOT here: the set stays closed around exactly the five verbs
+	// the engine answers.
+	for _, method := range []string{"TRACE", "CONNECT", "HEAD", "OPTIONS", ""} {
 		args := `{"method":` + mustJSON(t, method) + `,"action":"/status"}`
 		if _, err := Parse([]byte(args)); !errors.Is(err, ErrInvalidArgs) {
 			t.Errorf("Parse(method=%q) = %v, want ErrInvalidArgs", method, err)
@@ -76,13 +76,83 @@ func TestParseRefusesAMethodTheEngineDoesNotTake(t *testing.T) {
 }
 
 // Literal verbs rather than allowedMethods: a test that reads the map under test
-// would pass against any map, including the one that is missing PATCH.
+// would pass against any map, including one that is missing PATCH or PUT.
 func TestParseAcceptsTheEngineVerbsAndNormalisesTheCase(t *testing.T) {
-	for _, method := range []string{"get", "Post", "DELETE", "patch"} {
-		req := mustParse(t, `{"method":"`+method+`","action":"/status"}`)
-		if req.Method != strings.ToUpper(method) {
-			t.Errorf("method %q parsed as %q", method, req.Method)
+	cases := []struct {
+		method string
+		action string
+	}{
+		{"get", "/status"},
+		{"Post", "/status"},
+		{"put", "/governance/policy"},
+		{"DELETE", "/status"},
+		{"patch", "/status"},
+	}
+	for _, tc := range cases {
+		req := mustParse(t, `{"method":"`+tc.method+`","action":"`+tc.action+`"}`)
+		if req.Method != strings.ToUpper(tc.method) {
+			t.Errorf("method %q parsed as %q", tc.method, req.Method)
 		}
+	}
+}
+
+func TestParseRestrictsPutToAllowedPaths(t *testing.T) {
+	for _, okPath := range []string{
+		"/governance/policy",
+		"/api/v5/governance/policy",
+		"/supabase/branch/pr-42/storage",
+		"/supabase/branch/release_1.2/storage/buckets/avatars",
+		"/api/v5/supabase/branch/pr-42/storage/object/public/a",
+	} {
+		req := mustParse(t, `{"method":"PUT","action":`+mustJSON(t, okPath)+`}`)
+		if req.Action != okPath {
+			t.Errorf("PUT %q parsed as %q", okPath, req.Action)
+		}
+	}
+	for _, badPath := range []string{
+		"/status",
+		"/clones",
+		"/governance/policy?x=1",
+		"/governance/policy#frag",
+		"/supabase/branch/a%2fb/storage",
+		"/supabase/branch/pr-42/auth",
+		"/supabase/branch/pr-42/storageX",
+		"/supabase/branch//storage",
+		"/supabase/branch/pr-42/storage/%5cfoo",
+	} {
+		_, err := Parse([]byte(`{"method":"PUT","action":` + mustJSON(t, badPath) + `}`))
+		if !errors.Is(err, ErrInvalidArgs) {
+			t.Errorf("Parse(PUT %q) = %v, want ErrInvalidArgs", badPath, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "PUT is not allowed") {
+			t.Errorf("Parse(PUT %q) = %q, want error containing %q", badPath, err.Error(), "PUT is not allowed")
+		}
+	}
+	// Traversal inside an otherwise allowed PUT prefix is rejected by resolvePath before the PUT allowlist.
+	if _, err := Parse([]byte(`{"method":"PUT","action":"/supabase/branch/pr-42/storage/..%2fadmin"}`)); !errors.Is(err, ErrInvalidArgs) {
+		t.Errorf("Parse(PUT traversal) = %v, want ErrInvalidArgs", err)
+	}
+}
+
+// DBLab v5 PUT routes (e.g. PUT /governance/policy) carry a JSON body that must
+// survive Parse intact, matching POST and PATCH.
+func TestParseKeepsThePutBodyForGovernancePolicy(t *testing.T) {
+	req := mustParse(t,
+		`{"method":"put","action":"/governance/policy","data":{"maxClones":10,"requireApproval":true},"purpose":"api_call"}`)
+
+	if req.Method != "PUT" {
+		t.Errorf("method = %q, want PUT", req.Method)
+	}
+	if req.Action != "/governance/policy" {
+		t.Errorf("action = %q", req.Action)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Data, &body); err != nil {
+		t.Fatalf("data did not survive Parse: %v", err)
+	}
+	if body["maxClones"] != float64(10) || body["requireApproval"] != true {
+		t.Errorf("data = %s, want the governance policy payload", req.Data)
 	}
 }
 
@@ -191,6 +261,50 @@ func TestDoSendsThePatchBodyToTheEngine(t *testing.T) {
 		t.Errorf("the engine got %s, want the whole protection payload", gotBody)
 	}
 	if !strings.Contains(string(payload), `"protected":true`) {
+		t.Errorf("payload = %s, want the engine's reply relayed", payload)
+	}
+}
+
+// A DBLab v5 PUT write (such as PUT /governance/policy) as it goes out: verb,
+// path, JSON headers, verification token, body, and relayed reply.
+func TestDoSendsThePutBodyAndHeadersToTheEngine(t *testing.T) {
+	var gotMethod, gotPath, gotType, gotAccept, gotToken string
+	var gotBody []byte
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotType = r.Header.Get("Content-Type")
+		gotAccept = r.Header.Get("Accept")
+		gotToken = r.Header.Get("Verification-Token")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Write([]byte(`{"maxClones":10,"requireApproval":true}`))
+	})
+
+	payload, err := c.Do(context.Background(),
+		mustParse(t, `{"method":"put","action":"/governance/policy","data":{"maxClones":10,"requireApproval":true}}`))
+	if err != nil {
+		t.Fatalf("Do = %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/governance/policy" {
+		t.Errorf("request was %s %s, want PUT /governance/policy", gotMethod, gotPath)
+	}
+	if gotType != "application/json" {
+		t.Errorf("Content-Type = %q", gotType)
+	}
+	if gotAccept != "application/json" {
+		t.Errorf("Accept = %q", gotAccept)
+	}
+	if gotToken != testVerifyToken {
+		t.Errorf("Verification-Token = %q", gotToken)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(gotBody, &sent); err != nil {
+		t.Fatalf("the engine got %q, which is not the job's body: %v", gotBody, err)
+	}
+	if sent["maxClones"] != float64(10) || sent["requireApproval"] != true {
+		t.Errorf("the engine got %s, want the governance policy payload", gotBody)
+	}
+	if !strings.Contains(string(payload), `"maxClones":10`) {
 		t.Errorf("payload = %s, want the engine's reply relayed", payload)
 	}
 }

@@ -110,10 +110,14 @@ work locally, submit -- and four things differ:
 * the work is an HTTP call against the engine on this box, not a query against
   the metric store;
 * **a write is never retried.** A read (`GET`) is repeated while the failure is
-  one a retry could clear. Every other verb -- `POST`, `PATCH`, `DELETE` -- is
-  answered as failed after one attempt, because it is not idempotent: a
+  one a retry could clear. Every other verb -- `POST`, `PUT`, `PATCH`, `DELETE`
+  -- is answered as failed after one attempt, because it is not idempotent: a
   `POST /clone` whose answer never came back may well have created the clone,
-  and re-sending it would create a second one on the customer's disk;
+  and re-sending it would create a second one on the customer's disk. `PUT` is
+  further restricted to an explicit path allowlist (`/governance/policy`,
+  `/api/v5/governance/policy`, `/supabase/branch/<branch>/storage[/...]`, and
+  `/api/v5/supabase/branch/<branch>/storage[/...]`, rejecting query strings,
+  fragments, backslashes, and percent-encoded slashes);
 * **a claimed batch runs concurrently**, on a pool of 5 (`dblabConcurrency`), so
   a cheap read does not queue behind a `POST /clone`. The monitoring channel
   stays strictly one job at a time. The pool is kept **equal to the platform's
@@ -255,7 +259,7 @@ success for the healthcheck -- leave the box green while every command vanished.
 after one attempt, because Joe returns `200` *before* it has done anything: a
 reply that never came back may mean the command was accepted, and re-sending it
 would run it a second time on the customer's clone. Only `GET` and `POST` are
-accepted at all -- narrower than the engine's four verbs, since a `PATCH` or
+accepted at all -- narrower than the engine's five verbs, since a `PUT`, `PATCH` or
 `DELETE` against Joe has no meaning. The platform's `joe_call_precheck` accepts
 the same two, so the verb set is one decision in the two places that have to
 agree about it.

@@ -11,6 +11,7 @@ import pkg from "../package.json";
 import * as config from "./config";
 import { listOrgs, resolveOrgScope } from "./org-scope";
 import { resolveMcpOrgScope } from "./org-scope-mcp";
+import { configOrgIdForBody } from "./org-scope";
 import {
   fetchIssuesPage,
   issuesPageSummary,
@@ -33,10 +34,11 @@ import {
   type ConfigChange,
 } from "./issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, parseFlexibleDate, ReportKindUnsupportedError, type ReportKind } from "./reports";
-import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent } from "./storage";
+import { uploadFile, downloadFile, buildMarkdownLink, uploadAttachments, appendAttachmentsToContent, resolveAuthorizedWorkspaceRoots } from "./storage";
 import { resolveBaseUrls, type RootOptsLike as BaseUrlOpts } from "./util";
 import { connect, detectCloudProvider, errorText, parseUrl, platformDeps, providerArg, type ConnectResult } from "./connect";
 import { vcpusArg } from "./deploy-surface";
+import { DBLAB_MCP_TOOLS, isDblabMcpTool, handleDblabToolCall, createPlatformBackend, createDirectEngineBackend, type DblabMcpBackend } from "./dblab-mcp";
 import { billingStatus } from "./billing";
 import { listProjects } from "./joe";
 import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "./mon-instances";
@@ -509,7 +511,14 @@ export async function handleToolCall(
       let content = interpretEscapes(rawContent);
       if (attachments.length > 0) {
         const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const uploaded = await uploadAttachments({ apiKey, orgScope: scope.orgScope, storageBaseUrl, attachmentPaths: attachments, debug });
+        const uploaded = await uploadAttachments({
+          apiKey,
+          orgScope: scope.orgScope,
+          storageBaseUrl,
+          attachmentPaths: attachments,
+          allowedRoots: resolveAuthorizedWorkspaceRoots(),
+          debug,
+        });
         content = appendAttachmentsToContent(content, uploaded);
       }
       const result = await createIssueComment({ apiKey, apiBaseUrl, issueId, content, parentCommentId, orgScope: scope.orgScope, debug });
@@ -544,7 +553,14 @@ export async function handleToolCall(
       }
       if (attachments.length > 0) {
         const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const uploaded = await uploadAttachments({ apiKey, orgScope: scope.orgScope, storageBaseUrl, attachmentPaths: attachments, debug });
+        const uploaded = await uploadAttachments({
+          apiKey,
+          orgScope: scope.orgScope,
+          storageBaseUrl,
+          attachmentPaths: attachments,
+          allowedRoots: resolveAuthorizedWorkspaceRoots(),
+          debug,
+        });
         description = appendAttachmentsToContent(description ?? "", uploaded);
       }
       const result = await createIssue({ apiKey, apiBaseUrl, title, orgId, orgScope: scope.orgScope, description, projectId, labels, hidden, debug });
@@ -600,7 +616,14 @@ export async function handleToolCall(
           description = (existing as { description?: string | null }).description ?? "";
         }
         const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const uploaded = await uploadAttachments({ apiKey, orgScope: scope.orgScope, storageBaseUrl, attachmentPaths: attachments, debug });
+        const uploaded = await uploadAttachments({
+          apiKey,
+          orgScope: scope.orgScope,
+          storageBaseUrl,
+          attachmentPaths: attachments,
+          allowedRoots: resolveAuthorizedWorkspaceRoots(),
+          debug,
+        });
         description = appendAttachmentsToContent(description, uploaded);
       }
       const result = await updateIssue({ apiKey, apiBaseUrl, issueId, title, description, status, labels, hidden, notify, orgScope: scope.orgScope, debug });
@@ -624,7 +647,14 @@ export async function handleToolCall(
       let content = interpretEscapes(rawContent);
       if (attachments.length > 0) {
         const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-        const uploaded = await uploadAttachments({ apiKey, orgScope: scope.orgScope, storageBaseUrl, attachmentPaths: attachments, debug });
+        const uploaded = await uploadAttachments({
+          apiKey,
+          orgScope: scope.orgScope,
+          storageBaseUrl,
+          attachmentPaths: attachments,
+          allowedRoots: resolveAuthorizedWorkspaceRoots(),
+          debug,
+        });
         content = appendAttachmentsToContent(content, uploaded);
       }
       const result = await updateIssueComment({ apiKey, apiBaseUrl, commentId, content, orgScope: scope.orgScope, debug });
@@ -639,7 +669,14 @@ export async function handleToolCall(
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
       const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-      const result = await uploadFile({ apiKey, orgScope: scope.orgScope, storageBaseUrl, filePath, debug });
+      const result = await uploadFile({
+        apiKey,
+        orgScope: scope.orgScope,
+        storageBaseUrl,
+        filePath,
+        allowedRoots: resolveAuthorizedWorkspaceRoots(),
+        debug,
+      });
       const markdown = buildMarkdownLink(result.url, storageBaseUrl, result.metadata.originalName);
       return {
         content: [
@@ -664,13 +701,27 @@ export async function handleToolCall(
     if (toolName === "download_file") {
       const fileUrl = String(args.url || "").trim();
       const outputPath = args.output_path !== undefined ? String(args.output_path) : undefined;
+      if (args.overwrite !== undefined && typeof args.overwrite !== "boolean") {
+        return { content: [{ type: "text", text: "overwrite must be a boolean" }], isError: true };
+      }
+      const allowOverwrite = args.overwrite === true;
       if (!fileUrl) {
         return { content: [{ type: "text", text: "url is required" }], isError: true };
       }
       const scope = resolveMcpOrgScope(args, apiKey, cfg);
       if (scope.error) return scope.error;
       const { storageBaseUrl } = resolveBaseUrls(rootOpts, cfg);
-      const result = await downloadFile({ apiKey, orgScope: scope.orgScope, storageBaseUrl, fileUrl, outputPath, debug });
+      const result = await downloadFile({
+        apiKey,
+        orgScope: scope.orgScope,
+        storageBaseUrl,
+        fileUrl,
+        outputPath,
+        allowedRoots: resolveAuthorizedWorkspaceRoots(),
+        exclusive: true,
+        allowOverwrite,
+        debug,
+      });
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
@@ -1047,6 +1098,54 @@ export async function handleToolCall(
   }
 }
 
+/**
+ * The 18 DBLab + Joe tools (./dblab-mcp) on the stdio server, with the CLI's
+ * own API key. `backend` is injectable for tests.
+ */
+export async function handleDblabMcpToolCall(
+  req: McpToolRequest,
+  rootOpts?: RootOptsLike,
+  extra?: { debug?: boolean; backend?: DblabMcpBackend }
+): Promise<McpToolResponse> {
+  const cfg = config.readConfig();
+  const { apiBaseUrl, uiBaseUrl } = resolveBaseUrls(rootOpts, cfg);
+  let backend = extra?.backend;
+  if (!backend) {
+    const explicitApiKey = (rootOpts?.apiKey || process.env.PGAI_API_KEY || "").toString().trim();
+    const apiKey = (explicitApiKey || cfg.apiKey || "").toString().trim();
+    const directEngineUrl = (process.env.DBLAB_ENGINE_URL || "").trim();
+    const directToken = (process.env.DBLAB_TOKEN || "").trim() || null;
+    // joe_optimize format is pure; unbound local-DSN joe_explain/joe_exec requires explicit PGAI_ALLOW_UNBOUND_DSN=1.
+    const pure = req.params.name === "joe_optimize" && req.params.arguments?.action === "format";
+    const localDsnJoe =
+      process.env.PGAI_ALLOW_UNBOUND_DSN === "1" &&
+      (req.params.name === "joe_explain" || req.params.name === "joe_exec") &&
+      typeof req.params.arguments?.dsn === "string" &&
+      req.params.arguments.dsn.trim() !== "" &&
+      !req.params.arguments?.clone_id;
+    // Explicit DBLAB_ENGINE_URL takes precedence over saved config apiKey unless --api-key / PGAI_API_KEY is explicitly provided.
+    if (directEngineUrl && !explicitApiKey) {
+      try {
+        backend = createDirectEngineBackend({ engineUrl: directEngineUrl, token: directToken, debug: extra?.debug });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: false, error: msg }) }],
+          isError: true,
+        };
+      }
+    } else if (!apiKey && !pure && !localDsnJoe) {
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok: false, error: "API key is required", hint: "pgai auth, set PGAI_API_KEY, or set DBLAB_ENGINE_URL + DBLAB_TOKEN for a direct engine" }) }],
+        isError: true,
+      };
+    } else {
+      backend = createPlatformBackend({ apiKey, apiBaseUrl, orgId: configOrgIdForBody(apiKey, cfg.orgId), debug: extra?.debug });
+    }
+  }
+  return handleDblabToolCall(req, { backend, uiBaseUrl });
+}
+
 /** The tools tools/list returns (also read by the CLI parity test and the README check, postgresai#597). */
 export function mcpTools() {
   return [
@@ -1296,17 +1395,18 @@ export function mcpTools() {
       name: "download_file",
       annotations: {
         readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
+        destructiveHint: true,
+        idempotentHint: false,
         openWorldHint: true,
       },
-      description: "Download a file from PostgresAI storage by URL (full URL under the storage base, or a relative path like /files/123/foo.png).",
+      description: "Download a file from PostgresAI storage into the authorized workspace directory (CWD or PGAI_MCP_ALLOWED_DIRS). Rejects symlinks and uses exclusive create by default unless overwrite=true.",
       inputSchema: {
         type: "object",
         properties: {
           url: { type: "string", description: "Full URL (must be under the configured storage base) or relative storage path (e.g. /files/123/foo.png)" },
           ...ORG_ID_TOOL_PROPERTY,
-          output_path: { type: "string", description: "Local destination path (default: derive filename from URL, save in CWD). When omitted, the path-traversal guard restricts the destination to CWD." },
+          output_path: { type: "string", description: "Local destination path inside the authorized workspace directory (default: derive filename from URL in CWD). Paths outside workspace roots and symlinks are rejected." },
+          overwrite: { type: "boolean", description: "Allow overwriting an existing file at output_path (default false; fails if destination exists unless true)" },
           debug: { type: "boolean", description: "Enable verbose debug logs" },
         },
         required: ["url"],
@@ -1725,7 +1825,39 @@ export function mcpTools() {
   ];
 }
 
-export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: boolean }): Promise<void> {
+/** The PostgresAI tools (orgs, issues, reports, files, monitoring, cliffs & walls). */
+export const PGAI_TOOLS = mcpTools();
+
+/** `pgai`: PostgresAI tools (default; alias: `monitoring`). `dblab`: the 18 DBLab + Joe tools. `all`: both. */
+export type McpSurface = "pgai" | "dblab" | "all";
+export const MCP_SURFACES: McpSurface[] = ["pgai", "dblab", "all"];
+export const MCP_INSTALL_SURFACES = ["all", "dblab", "monitoring", "pgai"] as const;
+
+export function normalizeMcpSurface(raw: string | undefined): McpSurface | null {
+  const v = (raw ?? "pgai").trim().toLowerCase();
+  if (v === "monitoring" || v === "pgai") return "pgai";
+  if (v === "dblab" || v === "all") return v;
+  return null;
+}
+
+export function toolsForSurface(surface: McpSurface): Array<{
+  name: string;
+  description: string;
+  annotations?: Record<string, boolean>;
+  inputSchema: unknown;
+}> {
+  return [
+    ...(surface === "dblab" ? [] : PGAI_TOOLS),
+    ...(surface === "pgai" ? [] : DBLAB_MCP_TOOLS),
+  ];
+}
+
+export async function startMcpServer(
+  rootOpts?: RootOptsLike,
+  extra?: { debug?: boolean; surface?: McpSurface }
+): Promise<void> {
+  const surface: McpSurface = extra?.surface ?? "pgai";
+  if (!MCP_SURFACES.includes(surface)) throw new Error(`--surface must be one of: ${MCP_SURFACES.join(", ")}`);
   const server = new Server(
     {
       name: "postgresai-mcp",
@@ -1735,10 +1867,16 @@ export async function startMcpServer(rootOpts?: RootOptsLike, extra?: { debug?: 
     { capabilities: { tools: {} } }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: mcpTools() }));
+  const tools = toolsForSurface(surface);
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   server.setRequestHandler(CallToolRequestSchema, async (req: any): Promise<any> => {
+    const name = String(req?.params?.name ?? "");
+    if (!tools.some((t) => t.name === name)) {
+      return { content: [{ type: "text", text: `Unknown tool: ${name} (surface ${surface})` }], isError: true };
+    }
+    if (isDblabMcpTool(name)) return handleDblabMcpToolCall(req, rootOpts, extra);
     return handleToolCall(req, rootOpts, extra);
   });
 

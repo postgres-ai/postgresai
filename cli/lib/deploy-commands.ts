@@ -10,6 +10,8 @@ import { lookup } from "dns/promises";
 import { readFileSync } from "fs";
 import { writeEvent } from "./json-stderr";
 import { HttpStatusError } from "./util";
+import { deployDblab as planDblabDeploy, formatProbeReport, type DeployResult } from "./dblab-probe";
+import { emitResult, isNonInteractive } from "./dblab-exit-codes";
 import {
   DBLAB_STEPS,
   StepView,
@@ -61,6 +63,7 @@ import {
   type DeployStatus,
 } from "./deploy-surface";
 import { detectCloudProvider } from "./connect";
+import { runProbe, createPlatformBackend } from "./dblab-mcp";
 
 export interface DeployCliDeps {
   /** The api key and base url, or throws when no api key is configured. */
@@ -270,6 +273,16 @@ function failureSummary(error: string): string {
   return cause ? `${first.split(": ")[0]}: ${cause}` : first;
 }
 
+/** `pgai dblab deploy --dry-run` for a terminal. */
+function dryRunText(r: DeployResult): string {
+  const p = r.plan;
+  const head = p
+    ? `Dry run: nothing launched, nothing billed.\nPlan: ${p.provider}, ${p.mode}, size ${p.size} (${p.arch}${p.region ? `, ${p.region}` : ""}), `
+      + `${p.disk_gib} GiB, ~$${p.estimated_monthly_usd.toFixed(2)}/month (estimate)\n`
+    : "";
+  return head + (r.probe ? `\n${formatProbeReport(r.probe)}` : "");
+}
+
 export function registerDblabDeployCommands(dblab: Command, deps: DeployCliDeps): void {
   const tty = deps.isTty ?? isTtyDefault;
 
@@ -283,17 +296,42 @@ export function registerDblabDeployCommands(dblab: Command, deps: DeployCliDeps)
     .option("--ssh-key <name|id...>", "org SSH key(s) for the server, where this environment allows them; clone access: pgai dblab access")
     .option("--provider <provider>", "where the database runs: generic (direct PostgreSQL URL; alias: self-managed), rds or supabase (default: detected)")
     .option("--cloud <cloud>", "where the DBLab server runs: hetzner, aws or gcp (default: hetzner); --location is then its region")
+    .option("--dsn <url>", "the database URL (the same as the argument)")
+    .option("--region <region>", "the region (the same as --location)")
+    .option("--arch <arch>", "server CPU architecture: amd64 or arm64 (arm64: --dry-run preview only for now)")
+    .option("--dry-run", "probe the source and print the plan, cost estimate and DBLab config preview; launch nothing, bill nothing")
+    .option("--non-interactive", "never prompt; refuse with exit 3 and a Console URL when approval is needed (also: CI=true, no TTY)")
     .addHelpText("after", [
       "",
       "The password: in the URL, or set PGPASSWORD.",
       "A Supabase project without its password: deploy it from the Console (Connect Supabase).",
-      "Exit codes: 0 ready or in progress, 1 failed, 3 action required (see \"next\").",
+      "Exit codes: 0 ready or in progress (or a dry run), 1 failed, 2 invalid input, 3 action required (see \"next\").",
       "Clones are reached through an SSH tunnel as dblab-tunnel; allow your key after the deploy: pgai dblab access add --help",
     ].join("\n"))
     .action(async (urlArg: string | undefined, opts: {
       dbUrl?: string; name?: string; size: string; disk: string; sshKey?: string[]; location?: string;
       provider?: string; cloud?: string; wait?: string | boolean; yes?: boolean; debug?: boolean; json?: boolean;
+      dsn?: string; region?: string; arch?: string; dryRun?: boolean; nonInteractive?: boolean;
     }, cmd: Command) => {
+      // DBLab 5 (A1/A2): --dry-run plans from a local probe and launches nothing.
+      if (opts.dryRun) {
+        const envelope = await planDblabDeploy({
+          provider: opts.provider, dsn: urlArg?.trim() || opts.dsn?.trim() || opts.dbUrl?.trim(),
+          region: opts.region ?? opts.location, arch: opts.arch, dryRun: true, json: opts.json,
+          nonInteractive: opts.nonInteractive, yes: opts.yes, consoleUrl: deps.uiBaseUrl?.(),
+        });
+        emitResult(envelope, { json: opts.json, nonInteractive: opts.nonInteractive, render: (d) => dryRunText(d as DeployResult) });
+        return;
+      }
+      if (opts.dsn?.trim() && !opts.dbUrl?.trim()) opts.dbUrl = opts.dsn;
+      if (opts.region?.trim() && !opts.location?.trim()) opts.location = opts.region;
+      // Aurora is RDS-family to the platform's deploy (its probe tells them apart).
+      if (opts.provider?.trim().toLowerCase() === "aurora") opts.provider = "rds";
+      if (opts.arch !== undefined && opts.arch.trim().toLowerCase() !== "amd64") {
+        process.exitCode = 2;
+        console.error(`--arch ${opts.arch}: only amd64 is offered for a PostgresAI cloud deploy today; preview other architectures with --dry-run`);
+        return;
+      }
       // The URL is the argument or --db-url: without either, Commander's own error for a missing argument.
       if (!urlArg?.trim() && !opts.dbUrl?.trim()) return cmd.error("error: missing required argument 'database-url'");
       try {
@@ -398,7 +436,7 @@ export function registerDblabDeployCommands(dblab: Command, deps: DeployCliDeps)
         }
         const sshKeyIds = keys.length ? resolveSshKeys(options, keys) : [];
         if (!opts.yes) {
-          if (!process.stdin.isTTY || jsonOutput(opts.json)) {
+          if (!process.stdin.isTTY || jsonOutput(opts.json) || isNonInteractive({ nonInteractive: opts.nonInteractive })) {
             return emit(deps, { status: "action_required", name, next: `Re-run with --yes to accept ${price ?? "the monthly cost"}` }, opts.json);
           }
           if (!(await confirm("Deploy? [y/N] "))) {
