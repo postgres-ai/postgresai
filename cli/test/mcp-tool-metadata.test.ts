@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpServer } from "../lib/mcp-server";
 
-test("tools/list exposes all 29 tools with explicit safety hints and useful descriptions", async () => {
+test("tools/list exposes all 33 tools with explicit safety hints and useful descriptions", async () => {
   // Exercise the registered tools/list handler without stdio, credentials, or API calls.
   let listTools: (() => unknown) | undefined;
   const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
@@ -14,10 +14,14 @@ test("tools/list exposes all 29 tools with explicit safety hints and useful desc
     await startMcpServer();
     expect(listTools).toBeDefined();
     const { tools } = ListToolsResultSchema.parse(await listTools!());
-    // [readOnlyHint, idempotentHint, destructiveHint?]; all tools are open-world, and
-    // delete_monitoring_instance + download_file are destructive.
-    const expected: Record<string, [boolean, boolean, boolean?]> = {
+    // [readOnlyHint, idempotentHint, destructiveHint?, openWorldHint?]; openWorldHint defaults to true.
+    // delete_monitoring_instance + download_file are destructive; analyze_explain_plan runs offline.
+    const expected: Record<string, [boolean, boolean, boolean?, boolean?]> = {
       orgs_list: [true, true],
+      analyze_explain_plan: [true, true, false, false],
+      joe_add_query: [false, false],
+      joe_explain: [false, false],
+      joe_result: [true, true],
       mon_sql: [true, true],
       mon_dashboard: [true, true],
       list_issues: [true, true], view_issue: [false, true],
@@ -35,10 +39,10 @@ test("tools/list exposes all 29 tools with explicit safety hints and useful desc
       simulate_upgrade_cliffs: [true, true], query_monitoring: [true, true],
     };
     expect(tools.map(tool => tool.name).sort()).toEqual(Object.keys(expected).sort());
-    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(17);
+    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(19);
     for (const tool of tools) {
-      const [readOnlyHint, idempotentHint, destructiveHint = false] = expected[tool.name]!;
-      expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint: true });
+      const [readOnlyHint, idempotentHint, destructiveHint = false, openWorldHint = true] = expected[tool.name]!;
+      expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint });
       expect(tool.description!.trim().length).toBeGreaterThan(60);
     }
     const orgsListTool = tools.find(t => t.name === "orgs_list")!;

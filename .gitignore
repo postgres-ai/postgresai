@@ -65,6 +65,7 @@ cli/**/*.d.ts
 cli/**/*.d.ts.map
 !cli/jest.config.js
 !cli/packages/postgres-ai/bin/postgres-ai.js
+!cli/vendor/pgprism/**/*.d.ts
 
 # Generated at build time from metrics.yml
 cli/lib/metrics-embedded.ts

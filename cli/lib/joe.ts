@@ -18,7 +18,18 @@ import {
   errorCodeOf,
   sqlstateOf,
 } from "./util";
-import { buildAuthHeaders, type OrgScope } from "./org-scope";
+import { buildAuthHeaders, listOrgs, type OrgScope } from "./org-scope";
+import {
+  analyzeExplainPlan,
+  detectExplainPlan,
+  formatPlanForLLM,
+  formatPlanInsightsSummaryText,
+  type Diagnostic,
+  type FormatForLLMOptions,
+  type NodeTypeSummary,
+  type PlanInsightsSummary,
+  type RelationSummary,
+} from "./plan-analysis";
 
 /**
  * Joe API v2 client (`postgres-ai` CLI surface) — synchronous contract.
@@ -111,6 +122,28 @@ export interface JoeCommandOutput {
   session_id?: string | null;
   console_command_id?: string;
   console_url?: string | null;
+  /** Client-computed pgprism plan insights (attached by CLI/MCP output formatters). */
+  insights?: JoePlanInsights;
+}
+
+export interface JoePlanInsights {
+  format: "json" | "text";
+  is_analyze: boolean;
+  query_id: string | null;
+  timing: {
+    execution_time_ms: number | null;
+    planning_time_ms: number | null;
+    cpu_ms: number | null;
+    io_ms: number | null;
+  };
+  buffers: {
+    hit_percent: number | null;
+    total_blocks: number;
+  };
+  diagnostics: Diagnostic[];
+  hot_path_ids: string[];
+  by_relation: RelationSummary[];
+  by_node_type: NodeTypeSummary[];
 }
 
 const CONSOLE_URL_SAFE = /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f]+$/;
@@ -278,6 +311,7 @@ export interface StartCommandParams {
   instanceId: number | string;
   /** The RAW command text Joe dispatches (e.g. `plan select 1`, `\d users`). */
   command: string;
+  orgScope?: OrgScope;
   debug?: boolean;
   timeoutMs?: number;
 }
@@ -358,6 +392,7 @@ async function startCommandDetailed(params: StartCommandParams): Promise<Started
   const { data, status } = await callRpcRaw<unknown>({
     apiKey,
     apiBaseUrl,
+    orgScope: params.orgScope,
     fn: "joe_command_run",
     // `accept_async` says this client understands a handle.
     body: { ...body, accept_async: true },
@@ -388,6 +423,7 @@ export interface CommandOutputParams {
   apiKey: string;
   apiBaseUrl: string;
   commandId: string;
+  orgScope?: OrgScope;
   debug?: boolean;
   timeoutMs?: number;
 }
@@ -404,6 +440,7 @@ export async function getCommandOutput(params: CommandOutputParams): Promise<Joe
   return callRpc<JoeCommandOutput>({
     apiKey,
     apiBaseUrl,
+    orgScope: params.orgScope,
     fn: "joe_command_output",
     body: { command_id: commandId },
     operation: "Failed to fetch command output",
@@ -492,6 +529,7 @@ export interface ResolveInstanceParams {
   apiBaseUrl: string;
   project: string;
   orgId?: number;
+  orgScope?: OrgScope;
   debug?: boolean;
 }
 
@@ -510,6 +548,7 @@ export async function resolveJoeInstanceId(params: ResolveInstanceParams): Promi
     apiKey: params.apiKey,
     apiBaseUrl: params.apiBaseUrl,
     orgId: params.orgId,
+    orgScope: params.orgScope,
     debug: params.debug,
   });
   const needle = ref.toLowerCase();
@@ -613,6 +652,7 @@ export interface RunCommandParams {
   instanceId: number | string;
   /** The RAW command text (see {@link buildJoeCommandText}). */
   command: string;
+  orgScope?: OrgScope;
   budgetMs?: number;
   pollIntervalMs?: number;
   debug?: boolean;
@@ -663,7 +703,14 @@ export async function runCommand(params: RunCommandParams): Promise<RunCommandOu
   const now = params.now ?? Date.now;
   const sleep = params.sleep ?? defaultSleep;
 
-  const started = await startCommandDetailed({ apiKey, apiBaseUrl, instanceId, command, debug });
+  const started = await startCommandDetailed({
+    apiKey,
+    apiBaseUrl,
+    instanceId,
+    command,
+    orgScope: params.orgScope,
+    debug,
+  });
   const commandId = started.commandId;
 
   const budgetMs = explicitBudgetMs ?? started.asyncWaitMs ?? DEFAULT_BUDGET_MS;
@@ -708,6 +755,7 @@ export async function runCommand(params: RunCommandParams): Promise<RunCommandOu
         apiKey,
         apiBaseUrl,
         commandId,
+        orgScope: params.orgScope,
         debug,
         timeoutMs: remainingRequestMs(),
       });
@@ -768,6 +816,7 @@ export interface ExecuteJoeParams {
   instanceId?: number | string;
   input?: JoeVerbInput;
   orgId?: number;
+  orgScope?: OrgScope;
   budgetMs?: number;
   pollIntervalMs?: number;
   debug?: boolean;
@@ -804,6 +853,7 @@ export async function executeJoeCommand(params: ExecuteJoeParams): Promise<Execu
       apiBaseUrl: params.apiBaseUrl,
       project: String(params.project),
       orgId: params.orgId,
+      orgScope: params.orgScope,
       debug: params.debug,
     });
   } else {
@@ -815,6 +865,7 @@ export async function executeJoeCommand(params: ExecuteJoeParams): Promise<Execu
     apiBaseUrl: params.apiBaseUrl,
     instanceId,
     command: commandText,
+    orgScope: params.orgScope,
     budgetMs: params.budgetMs,
     pollIntervalMs: params.pollIntervalMs,
     debug: params.debug,
@@ -823,6 +874,363 @@ export async function executeJoeCommand(params: ExecuteJoeParams): Promise<Execu
   });
 
   return { ...outcome, command: params.command, instanceId, commandText };
+}
+
+// ---------------------------------------------------------------------------
+// Manual query + plan + context upload (`v1.joe_session_command_post`)
+// ---------------------------------------------------------------------------
+
+export interface JoeTableContext {
+  name: string;
+  reltuples?: number;
+  relpages?: number;
+  size?: string;
+  definition?: string;
+  [key: string]: unknown;
+}
+
+export type JoeQuerySource = "cli" | "agent" | "console";
+
+export interface JoeQueryContext {
+  source: JoeQuerySource;
+  tables?: JoeTableContext[];
+  raw_context?: string;
+}
+
+export interface AddJoeQueryParams {
+  apiKey: string;
+  apiBaseUrl: string;
+  uiBaseUrl?: string;
+  project: string;
+  query: string;
+  plan?: string;
+  stats?: string;
+  comment?: string;
+  pgVersion?: string;
+  tables?: JoeTableContext[] | string;
+  rawContext?: string;
+  source?: JoeQuerySource;
+  orgId?: number;
+  orgScope?: OrgScope;
+  debug?: boolean;
+  timeoutMs?: number;
+}
+
+export interface AddJoeQueryResult {
+  command_id: string;
+  command_link: string | null;
+}
+
+function buildJoeQueryContext(
+  tables?: JoeTableContext[] | string,
+  rawContextArg?: string,
+  source: JoeQuerySource = "cli"
+): JoeQueryContext {
+  let parsedTables: JoeTableContext[] | undefined;
+  let rawContext =
+    typeof rawContextArg === "string" && rawContextArg.trim() !== ""
+      ? rawContextArg.trim()
+      : undefined;
+
+  if (Array.isArray(tables)) {
+    if (tables.length > 0) {
+      parsedTables = tables;
+    }
+  } else if (typeof tables === "string") {
+    const trimmed = tables.trim();
+    if (trimmed) {
+      if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (err) {
+          throw new Error(
+            `Invalid tables JSON: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        if (Array.isArray(parsed)) {
+          if (parsed.length > 0) {
+            parsedTables = parsed as JoeTableContext[];
+          }
+        } else if (parsed && typeof parsed === "object") {
+          const obj = parsed as { tables?: unknown; raw_context?: unknown; name?: unknown };
+          if (Array.isArray(obj.tables)) {
+            parsedTables = obj.tables as JoeTableContext[];
+          } else if (typeof obj.name === "string") {
+            parsedTables = [obj as JoeTableContext];
+          } else if (typeof obj.raw_context !== "string") {
+            throw new Error(
+              "Invalid tables JSON: expected an array of table objects or { tables, raw_context }"
+            );
+          }
+          if (typeof obj.raw_context === "string" && obj.raw_context.trim() !== "") {
+            rawContext = rawContext
+              ? `${rawContext}\n${obj.raw_context.trim()}`
+              : obj.raw_context.trim();
+          }
+        } else {
+          throw new Error(
+            "Invalid tables JSON: expected an array of table objects or { tables, raw_context }"
+          );
+        }
+      } else {
+        rawContext = rawContext ? `${rawContext}\n${trimmed}` : trimmed;
+        parsedTables = [];
+      }
+    }
+  }
+
+  if (parsedTables === undefined && rawContext === undefined) {
+    return { source };
+  }
+
+  return {
+    source,
+    tables: parsedTables ?? [],
+    ...(rawContext !== undefined ? { raw_context: rawContext } : {}),
+  };
+}
+
+async function resolveProjectForAddQuery(params: {
+  apiKey: string;
+  apiBaseUrl: string;
+  project: string;
+  orgId?: number;
+  orgScope?: OrgScope;
+  debug?: boolean;
+}): Promise<{ projectId: string; projectSlug: string }> {
+  const ref = String(params.project ?? "").trim();
+  if (!ref) {
+    throw new Error("project is required (--project <id|alias>)");
+  }
+  const projects = await listProjects({
+    apiKey: params.apiKey,
+    apiBaseUrl: params.apiBaseUrl,
+    orgId: params.orgId,
+    orgScope: params.orgScope,
+    debug: params.debug,
+  });
+  const needle = ref.toLowerCase();
+  const match = isNumericProjectRef(ref)
+    ? projects.find((p) => String(p.project_id) === String(preserveIntegerId(ref)))
+    : projects.find(
+        (p) =>
+          (p.alias !== null && p.alias.toLowerCase() === needle) ||
+          (p.name !== null && p.name.toLowerCase() === needle)
+      );
+  if (!match) {
+    throw new Error(
+      `Project not found for id/alias/name '${ref}'. Run 'pgai projects' to see available projects.`
+    );
+  }
+  return {
+    projectId: String(match.project_id),
+    projectSlug: match.alias || match.name || String(match.project_id),
+  };
+}
+
+function isUnsupportedAddQueryApiError(err: unknown): boolean {
+  if (!(err instanceof HttpStatusError)) {
+    return false;
+  }
+  if (err.status === 404) {
+    return (
+      err.message.includes("PGRST202") ||
+      /Could not find the .* function/i.test(err.message) ||
+      /Searched for the function\b/i.test(err.message)
+    );
+  }
+  if (err.status === 403) {
+    return err.message.includes("Either session_id or project context");
+  }
+  return false;
+}
+
+/**
+ * Upload a query, optional EXPLAIN/ANALYZE plan (auto-detected JSON vs text),
+ * stats, PostgreSQL version, and table context to Console via `v1.joe_session_command_post`.
+ */
+export async function addJoeQuery(params: AddJoeQueryParams): Promise<AddJoeQueryResult> {
+  const { apiKey, apiBaseUrl, debug, timeoutMs } = params;
+  if (!apiKey) {
+    throw new Error("API key is required");
+  }
+  const query = String(params.query ?? "").trim();
+  if (!query) {
+    throw new Error("query is required");
+  }
+  const projectRef = String(params.project ?? "").trim();
+  if (!projectRef) {
+    throw new Error("project is required (--project <id|alias>)");
+  }
+
+  let command = "explain";
+  let planText = "";
+  let planJson = "";
+  let planExecutionText = "";
+  let planExecutionJson = "";
+
+  if (typeof params.plan === "string" && params.plan.trim() !== "") {
+    const detected = detectExplainPlan(params.plan);
+    if (detected.kind === "invalid_json") {
+      throw new Error(detected.error ? `Invalid plan JSON: ${detected.error}` : "Invalid plan JSON");
+    }
+    if (detected.error) {
+      throw new Error(`Invalid EXPLAIN plan: ${detected.error}`);
+    }
+    command = detected.kind === "plan_json" || detected.kind === "plan_text" ? "plan" : "explain";
+    planText = detected.plan_text ?? "";
+    planJson = detected.plan_json ?? "";
+    planExecutionText = detected.plan_execution_text ?? "";
+    planExecutionJson = detected.plan_execution_json ?? "";
+  }
+
+  const pgVersion =
+    typeof params.pgVersion === "string" && params.pgVersion.trim() !== ""
+      ? params.pgVersion.trim()
+      : undefined;
+  const source: JoeQuerySource = params.source ?? "cli";
+  const context = buildJoeQueryContext(params.tables, params.rawContext, source);
+
+  const resolvedOrgId = params.orgId ?? params.orgScope?.id;
+  const { projectId, projectSlug } = await resolveProjectForAddQuery({
+    apiKey,
+    apiBaseUrl,
+    project: projectRef,
+    orgId: resolvedOrgId,
+    orgScope: params.orgScope,
+    debug,
+  });
+
+  const body: Record<string, unknown> = {
+    session_id: "",
+    command,
+    response: "",
+    query,
+    plan_text: planText,
+    plan_json: planJson,
+    plan_execution_text: planExecutionText,
+    plan_execution_json: planExecutionJson,
+    recommendations: "",
+    stats: typeof params.stats === "string" ? params.stats : "",
+    error: "",
+    timestamp: new Date().toISOString(),
+    query_locks: "",
+    comment: params.comment ?? null,
+    cmd_project_id: projectId,
+    context,
+  };
+  if (resolvedOrgId !== undefined) {
+    body.cmd_org_id = String(resolvedOrgId);
+  }
+  if (pgVersion !== undefined) {
+    body.pg_version = pgVersion;
+  }
+
+  let res: { command_id?: unknown; command_link?: unknown } | null;
+  try {
+    res = await callRpc<{ command_id?: unknown; command_link?: unknown } | null>({
+      apiKey,
+      apiBaseUrl,
+      orgScope: params.orgScope,
+      fn: "joe_session_command_post",
+      body,
+      operation: "Failed to add Joe query",
+      debug,
+      timeoutMs,
+    });
+  } catch (err) {
+    if (isUnsupportedAddQueryApiError(err)) {
+      throw new Error(
+        "This Console API does not support 'joe add-query' yet. Deploy platform-all migration 20261207_joe_command_context (api/ release) first."
+      );
+    }
+    throw err;
+  }
+
+  const rawCommandId = res?.command_id;
+  const commandId =
+    typeof rawCommandId === "string" || typeof rawCommandId === "number"
+      ? String(rawCommandId).trim()
+      : "";
+  if (!commandId) {
+    throw new Error(
+      `Failed to add Joe query: expected command_id in response, got: ${redactSecretsForLog(JSON.stringify(res))}`
+    );
+  }
+
+  const rawLink: string | null =
+    typeof res?.command_link === "string" && res.command_link.trim() !== ""
+      ? res.command_link.trim()
+      : null;
+
+  let orgSlug = params.orgScope?.alias;
+  if (!rawLink && params.uiBaseUrl && !orgSlug) {
+    try {
+      const orgs = await listOrgs({ apiKey, apiBaseUrl, debug });
+      const matchOrg =
+        resolvedOrgId !== undefined
+          ? orgs.find((o) => o.org_id === resolvedOrgId)
+          : orgs.length === 1
+            ? orgs[0]
+            : undefined;
+      orgSlug = matchOrg?.alias || undefined;
+    } catch {
+      // Best-effort org alias lookup for Console link construction.
+    }
+  }
+
+  const commandLink = normalizeJoeCommandLink(rawLink, {
+    uiBaseUrl: params.uiBaseUrl,
+    orgSlug,
+    projectSlug,
+    commandId,
+  });
+
+  return {
+    command_id: commandId,
+    command_link: commandLink,
+  };
+}
+
+function normalizeJoeCommandLink(
+  rawLink: string | null,
+  opts: { uiBaseUrl?: string; orgSlug?: string; projectSlug: string; commandId: string }
+): string | null {
+  if (rawLink) {
+    try {
+      const hasScheme = /^https?:\/\//i.test(rawLink);
+      const parsed = new URL(rawLink, "https://placeholder.local");
+      const base = opts.uiBaseUrl
+        ? normalizeBaseUrl(opts.uiBaseUrl)
+        : hasScheme
+          ? parsed.origin
+          : "";
+      // Older v1.joe_session_command_post returns /<org>/<project>/manual/commands/<id>
+      // (or /<org>/manual/commands/<id>), missing /projects/.../sessions/.
+      const twoSeg = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/manual\/commands\/([^/]+)\/?$/);
+      if (twoSeg) {
+        const [, orgPart, , idPart] = twoSeg;
+        return `${base}/${orgPart}/projects/${encodeURIComponent(opts.projectSlug)}/sessions/manual/commands/${idPart}`;
+      }
+      const oneSeg = parsed.pathname.match(/^\/([^/]+)\/manual\/commands\/([^/]+)\/?$/);
+      if (oneSeg) {
+        const [, orgPart, idPart] = oneSeg;
+        return `${base}/${orgPart}/projects/${encodeURIComponent(opts.projectSlug)}/sessions/manual/commands/${idPart}`;
+      }
+      return rawLink;
+    } catch {
+      return rawLink;
+    }
+  }
+
+  if (!opts.uiBaseUrl) {
+    return null;
+  }
+  const baseUi = normalizeBaseUrl(opts.uiBaseUrl);
+  return opts.orgSlug
+    ? `${baseUi}/${encodeURIComponent(opts.orgSlug)}/projects/${encodeURIComponent(opts.projectSlug)}/sessions/manual/commands/${encodeURIComponent(opts.commandId)}`
+    : `${baseUi}/projects/${encodeURIComponent(opts.projectSlug)}/sessions/manual/commands/${encodeURIComponent(opts.commandId)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1283,127 @@ export function clientSidePlanFlags(planJson: unknown): string[] {
   return flags;
 }
 
+function hasUsablePlanJson(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    try {
+      return hasUsablePlanJson(JSON.parse(trimmed));
+    } catch {
+      return false;
+    }
+  }
+  const entry = Array.isArray(value) ? value[0] : value;
+  if (!entry || typeof entry !== "object") return false;
+  const plan = (entry as { Plan?: unknown }).Plan ?? entry;
+  return !!(
+    plan &&
+    typeof plan === "object" &&
+    typeof (plan as { "Node Type"?: unknown })["Node Type"] === "string"
+  );
+}
+
+function joePlanCandidates(output: JoeCommandOutput): unknown[] {
+  const candidates: unknown[] = [];
+  for (const jsonCandidate of [output.plan_execution_json, output.plan_json]) {
+    if (hasUsablePlanJson(jsonCandidate)) {
+      candidates.push(jsonCandidate);
+    }
+  }
+  for (const textCandidate of [output.plan_execution_text, output.plan_text]) {
+    if (typeof textCandidate === "string" && textCandidate.trim() !== "") {
+      candidates.push(textCandidate);
+    }
+  }
+  return candidates;
+}
+
+function toJoePlanInsights(summary: PlanInsightsSummary): JoePlanInsights {
+  return {
+    format: summary.format,
+    is_analyze: summary.is_analyze,
+    query_id: summary.query_id,
+    timing: {
+      execution_time_ms: summary.execution_time_ms,
+      planning_time_ms: summary.planning_time_ms,
+      cpu_ms: summary.cpu_ms,
+      io_ms: summary.io_ms,
+    },
+    buffers: {
+      hit_percent: summary.buffer_hit_percent,
+      total_blocks: summary.total_buffer_blocks,
+    },
+    diagnostics: summary.diagnostics,
+    hot_path_ids: summary.hot_path_ids,
+    by_relation: summary.by_relation,
+    by_node_type: summary.by_node_type,
+  };
+}
+
+function toPlanInsightsSummary(insights: JoePlanInsights): PlanInsightsSummary {
+  return {
+    format: insights.format,
+    is_analyze: insights.is_analyze,
+    execution_time_ms: insights.timing.execution_time_ms,
+    planning_time_ms: insights.timing.planning_time_ms,
+    cpu_ms: insights.timing.cpu_ms,
+    io_ms: insights.timing.io_ms,
+    buffer_hit_percent: insights.buffers.hit_percent,
+    total_buffer_blocks: insights.buffers.total_blocks,
+    query_id: insights.query_id,
+    diagnostics: insights.diagnostics,
+    hot_path_ids: insights.hot_path_ids,
+    by_relation: insights.by_relation,
+    by_node_type: insights.by_node_type,
+  };
+}
+
+/**
+ * Extract pgprism plan insights from a Joe output row when a parseable plan is
+ * present (`plan_execution_json ?? plan_json ?? plan_execution_text ?? plan_text`).
+ */
+export function extractJoePlanInsights(output: JoeCommandOutput): JoePlanInsights | null {
+  for (const candidate of joePlanCandidates(output)) {
+    try {
+      return toJoePlanInsights(analyzeExplainPlan(candidate));
+    } catch {
+      // Skip non-plan / truncated text and try the next candidate.
+    }
+  }
+  return null;
+}
+
+/**
+ * Return `output` with `insights` attached when a parseable plan is present,
+ * preserving all existing {@link JoeCommandOutput} fields unchanged.
+ */
+export function withJoePlanInsights(output: JoeCommandOutput): JoeCommandOutput {
+  const insights = extractJoePlanInsights(output);
+  if (!insights) {
+    return output;
+  }
+  return { ...output, insights };
+}
+
+/**
+ * Format a Joe output row's plan as compact LLM-friendly Markdown via pgprism,
+ * or null when no parseable plan is present.
+ */
+export function formatJoeOutputForLLM(
+  output: JoeCommandOutput,
+  options?: FormatForLLMOptions
+): string | null {
+  for (const candidate of joePlanCandidates(output)) {
+    try {
+      return formatPlanForLLM(candidate, options);
+    } catch {
+      // Skip unparseable candidate and try the next one.
+    }
+  }
+  return null;
+}
+
 /**
  * Format a terminal command output as human-readable text (non-JSON mode).
  * The sync contract returns one uniform row for every verb, so this prints
@@ -897,6 +1426,10 @@ export function formatJoeOutput(output: JoeCommandOutput): string {
   section(output.plan_execution_text, "execution plan (EXPLAIN ANALYZE)");
   section(output.stats, "stats");
   section(output.recommendations, "recommendations");
+  const insights = output.insights ?? extractJoePlanInsights(output);
+  if (insights) {
+    section(formatPlanInsightsSummaryText(toPlanInsightsSummary(insights)), "insights");
+  }
   if (output.queryid) {
     if (lines.length > 0) lines.push("");
     lines.push(`(queryid ${output.queryid})`);

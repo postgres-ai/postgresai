@@ -19,7 +19,7 @@ export function createCliSandbox() {
   // Libraries and dependencies are only read through these links.
   const cliPath = path.join(cliDir, "bin", "postgres-ai.ts");
   fs.copyFileSync(path.join(sourceCli, "bin", "postgres-ai.ts"), cliPath);
-  for (const name of ["build-inputs.json", "lib", "node_modules", "package.json", "sql"]) {
+  for (const name of ["build-inputs.json", "lib", "node_modules", "package.json", "sql", "vendor"]) {
     fs.symlinkSync(path.join(sourceCli, name), path.join(cliDir, name));
   }
   const demoPath = path.join(root, "instances.demo.yml");

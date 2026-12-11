@@ -1,4 +1,7 @@
-import { describe, test, expect } from "bun:test";
+import { describe, test, expect, spyOn, mock } from "bun:test";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import * as config from "../lib/config";
 import { readFileSync, readdirSync, existsSync, mkdtempSync, rmSync } from "fs";
 import * as net from "net";
 import { tmpdir } from "os";
@@ -55,7 +58,7 @@ import {
   median,
   type OptimizeDriver,
 } from "../lib/joe-optimize";
-import { toolsForSurface, PGAI_TOOLS, handleDblabMcpToolCall, normalizeMcpSurface } from "../lib/mcp-server";
+import { toolsForSurface, PGAI_TOOLS, handleDblabMcpToolCall, normalizeMcpSurface, startMcpServer } from "../lib/mcp-server";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -185,7 +188,8 @@ describe("DBLab MCP catalog", () => {
     expect(toolsForSurface("pgai").map((t) => t.name)).toEqual(PGAI_TOOLS.map((t) => t.name));
     expect(toolsForSurface("dblab").map((t) => t.name)).toEqual(expected);
     const all = toolsForSurface("all").map((t) => t.name);
-    expect(all.length).toBe(PGAI_TOOLS.length + 18);
+    // `joe_explain` appears on both `pgai` and `dblab` and is unified on `all`.
+    expect(all.length).toBe(PGAI_TOOLS.length + DBLAB_MCP_TOOLS.length - 1);
     expect(new Set(all).size).toBe(all.length);
   });
 
@@ -2802,5 +2806,203 @@ describe("DBLab 5 real Go engine wire contract fixtures (MCP)", () => {
     expect(routes).toContain("GET /joe/sessions/js2");
     expect(routes).toContain("PATCH /joe/sessions/js2");
     expect(routes).toContain("DELETE /joe/sessions/js2");
+  });
+});
+
+describe("joe_explain surface unification & routing (pgai / dblab / all)", () => {
+  const RICH_PLAN = [{
+    Plan: {
+      "Node Type": "Seq Scan",
+      "Relation Name": "orders",
+      "Startup Cost": 0,
+      "Total Cost": 15,
+      "Plan Rows": 20,
+      "Plan Width": 8,
+      "Actual Startup Time": 0.1,
+      "Actual Total Time": 12,
+      "Actual Rows": 20,
+      "Actual Loops": 1,
+      "Shared Hit Blocks": 100,
+      "Shared Read Blocks": 50,
+    },
+    "Planning Time": 0.1,
+    "Execution Time": 12,
+  }];
+
+  test("mergeJoeExplainForAll merges pgai and dblab joe_explain properties on --surface all", () => {
+    const allTools = toolsForSurface("all");
+    const explains = allTools.filter((t) => t.name === "joe_explain");
+    expect(explains).toHaveLength(1);
+    const schema = explains[0]!.inputSchema as {
+      type: string;
+      required: string[];
+      additionalProperties: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(schema.type).toBe("object");
+    expect(schema.required).toEqual(["query"]);
+    expect(schema.additionalProperties).toBe(false);
+    for (const key of [
+      "query", "project", "instance_id",
+      // pgai surface args
+      "org_id", "mode", "budget_seconds", "debug",
+      // dblab surface args
+      "clone_id", "dsn", "cold_passes", "warm_passes", "jwt_claims", "role", "include_plan",
+    ]) {
+      expect(schema.properties).toHaveProperty(key);
+    }
+
+    const pgaiProps = (toolsForSurface("pgai").find((t) => t.name === "joe_explain")!.inputSchema as { properties: Record<string, unknown> }).properties;
+    expect(pgaiProps).toHaveProperty("mode");
+    expect(pgaiProps).not.toHaveProperty("warm_passes");
+
+    const dblabProps = (toolsForSurface("dblab").find((t) => t.name === "joe_explain")!.inputSchema as { properties: Record<string, unknown> }).properties;
+    expect(dblabProps).toHaveProperty("warm_passes");
+    expect(dblabProps).not.toHaveProperty("mode");
+  });
+
+  async function captureCallHandler(surface: "pgai" | "dblab" | "all", rootOpts?: { apiKey?: string }) {
+    let callTool: ((req: any) => Promise<any>) | undefined;
+    const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
+      if (Object.is(schema, CallToolRequestSchema)) callTool = handler as (req: any) => Promise<any>;
+    });
+    const connect = spyOn(Server.prototype, "connect").mockResolvedValue(undefined);
+    await startMcpServer(rootOpts, { surface });
+    expect(callTool).toBeDefined();
+    return {
+      callTool: callTool!,
+      restore() {
+        register.mockRestore();
+        connect.mockRestore();
+      },
+    };
+  }
+
+  test("routes joe_explain across pgai, dblab, and all with org_id threading and mode='plan' guard", async () => {
+    const origFetch = globalThis.fetch;
+    const prevApiKey = process.env.PGAI_API_KEY;
+    const prevEngineUrl = process.env.DBLAB_ENGINE_URL;
+    delete process.env.PGAI_API_KEY;
+    delete process.env.DBLAB_ENGINE_URL;
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: "https://api.example.com",
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    const calls: Array<{ rpc: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      const rpc = String(url).split("/rpc/")[1] ?? "";
+      calls.push({
+        rpc,
+        headers: (init?.headers as Record<string, string>) ?? {},
+        body: init?.body ? JSON.parse(String(init.body)) : {},
+      });
+      if (rpc === "projects_list") {
+        return Response.json([{ project_id: 12, alias: "app", name: "App", joe_ready: true, tunnel: true, instance_id: 3, dblab_instance_id: 3 }]);
+      }
+      if (rpc === "joe_command_run") {
+        return Response.json("4711");
+      }
+      if (rpc === "joe_command_output") {
+        return Response.json({
+          command_id: "4711",
+          status: "ok",
+          plan_execution_json: RICH_PLAN,
+          plan_execution_text: "Seq Scan on orders",
+          error: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    try {
+      // 1) --surface pgai routes joe_explain (mode='plan') to Cloud Joe + pgprism insights
+      calls.length = 0;
+      const pgaiSrv = await captureCallHandler("pgai", { apiKey: "pai_global_test" });
+      try {
+        const res = await pgaiSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", mode: "plan", org_id: 23 } },
+        });
+        expect(res.isError).toBeUndefined();
+        const parsed = JSON.parse(res.content[0].text);
+        expect(parsed.command_id).toBe("4711");
+        expect(parsed.insights).toBeDefined();
+        expect(calls.find((c) => c.rpc === "joe_command_run")?.body.command).toBe("plan SELECT 1");
+        for (const c of calls) expect(c.headers["x-pgai-org-id"]).toBe("23");
+      } finally {
+        pgaiSrv.restore();
+      }
+
+      // 2) --surface dblab routes joe_explain to DBLab passes and rejects mode='plan'
+      calls.length = 0;
+      const dblabSrv = await captureCallHandler("dblab", { apiKey: "per-org-key" });
+      try {
+        const okRes = await dblabSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", cold_passes: 0, warm_passes: 1 } },
+        });
+        expect(okRes.isError).toBeUndefined();
+        expect(JSON.parse(okRes.content[0].text).passes).toHaveLength(1);
+
+        const before = calls.length;
+        const badMode = await dblabSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", mode: "plan" } },
+        });
+        expect(badMode.isError).toBe(true);
+        expect(badMode.content[0].text).toContain("mode='plan'");
+        expect(calls).toHaveLength(before);
+      } finally {
+        dblabSrv.restore();
+      }
+
+      // 3) --surface all: without DBLab-only args routes to Cloud Joe; with DBLab-only args validates org_id & mode='plan'
+      const allSrv = await captureCallHandler("all", { apiKey: "pai_global_test" });
+      try {
+        calls.length = 0;
+        const cloudRes = await allSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", mode: "plan", org_id: 23 } },
+        });
+        expect(cloudRes.isError).toBeUndefined();
+        expect(JSON.parse(cloudRes.content[0].text).insights).toBeDefined();
+        expect(calls.find((c) => c.rpc === "joe_command_run")?.body.command).toBe("plan SELECT 1");
+
+        // Missing org_id under global token + DBLab args fails closed before any fetch
+        calls.length = 0;
+        const missingOrg = await allSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", warm_passes: 1 } },
+        });
+        expect(missingOrg.isError).toBe(true);
+        expect(missingOrg.content[0].text).toContain("org_id is required");
+        expect(calls).toHaveLength(0);
+
+        // mode='plan' + DBLab-only args fails closed before any fetch
+        const badMode = await allSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", clone_id: "c1", mode: "plan", org_id: 23 } },
+        });
+        expect(badMode.isError).toBe(true);
+        expect(badMode.content[0].text).toContain("mode='plan'");
+        expect(calls).toHaveLength(0);
+
+        // Valid DBLab-only args + org_id threads x-pgai-org-id through createPlatformBackend
+        const dblabRes = await allSrv.callTool({
+          params: { name: "joe_explain", arguments: { project: "app", query: "SELECT 1", cold_passes: 0, warm_passes: 1, org_id: 23 } },
+        });
+        expect(dblabRes.isError).toBeUndefined();
+        expect(JSON.parse(dblabRes.content[0].text).passes).toHaveLength(1);
+        expect(calls.length).toBeGreaterThanOrEqual(2);
+        for (const c of calls) expect(c.headers["x-pgai-org-id"]).toBe("23");
+      } finally {
+        allSrv.restore();
+      }
+    } finally {
+      cfgSpy.mockRestore();
+      globalThis.fetch = origFetch;
+      if (prevApiKey === undefined) delete process.env.PGAI_API_KEY;
+      else process.env.PGAI_API_KEY = prevApiKey;
+      if (prevEngineUrl === undefined) delete process.env.DBLAB_ENGINE_URL;
+      else process.env.DBLAB_ENGINE_URL = prevEngineUrl;
+    }
   });
 });

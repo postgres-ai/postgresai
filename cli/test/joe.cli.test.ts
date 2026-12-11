@@ -1,16 +1,17 @@
 import { describe, test, expect } from "bun:test";
-import { resolve } from "path";
-import { mkdtempSync } from "fs";
+import { resolve, join } from "path";
+import { mkdtempSync, writeFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 
 // Sync runner for OFFLINE tests only (help / fail-fast). Never use it for a test
 // that round-trips the in-process Bun.serve: spawnSync blocks the JS event loop, so
 // the fake server can't answer and the two deadlock (see runCliAsync).
-function runCli(args: string[], env: Record<string, string> = {}) {
+function runCli(args: string[], env: Record<string, string> = {}, stdinText?: string) {
   const cliPath = resolve(import.meta.dir, "..", "bin", "postgres-ai.ts");
   const bunBin = typeof process.execPath === "string" && process.execPath.length > 0 ? process.execPath : "bun";
   const result = Bun.spawnSync([bunBin, cliPath, ...args], {
     env: { ...process.env, ...env },
+    ...(stdinText !== undefined ? { stdin: new TextEncoder().encode(stdinText) } : {}),
   });
   return {
     status: result.exitCode,
@@ -70,6 +71,7 @@ function startFakeApi() {
   const LINKED_INSTANCE = 88;
   const LINKED_ERROR_INSTANCE = 89;
   const NO_CONSOLE_INSTANCE = 90;
+  const RICH_INSTANCE = 91;
   const CONSOLE_BASE = "https://console.example.com/acme/projects/main-db/sessions/4242/commands/";
   let nextId = 9007199254740993000n; // > Number.MAX_SAFE_INTEGER
   const commands = new Map<string, { command: string; instanceId: number }>();
@@ -103,6 +105,7 @@ function startFakeApi() {
           { project_id: 19, alias: "linked-db", name: "Linked DB", joe_ready: true, tunnel: true, instance_id: LINKED_INSTANCE },
           { project_id: 20, alias: "linked-err-db", name: "Linked Err DB", joe_ready: true, tunnel: true, instance_id: LINKED_ERROR_INSTANCE },
           { project_id: 21, alias: "no-console-db", name: "No Console DB", joe_ready: true, tunnel: true, instance_id: NO_CONSOLE_INSTANCE },
+          { project_id: 22, alias: "rich-db", name: "Rich DB", joe_ready: true, tunnel: true, instance_id: RICH_INSTANCE },
         ]);
       }
 
@@ -220,6 +223,64 @@ function startFakeApi() {
           // poll 502s while the command id remains perfectly valid.
           return new Response("Bad Gateway", { status: 502 });
         }
+        if (cmd.instanceId === RICH_INSTANCE) {
+          return respond({
+            command_id: commandId,
+            status: "ok",
+            created_at: "2026-07-22T10:00:00",
+            command: cmd.command.split(" ")[0],
+            query: cmd.command.replace(/^\S+\s*/, "") || null,
+            queryid: "7712349901234567890",
+            response: null,
+            plan_text: "Sort (cost=100.00..200.00 rows=10 width=32)\n  ->  Seq Scan on events (cost=0.00..50.00 rows=10 width=32)",
+            plan_json: [{ Plan: { "Node Type": "Seq Scan", "Relation Name": "events" } }],
+            plan_execution_text:
+              "Sort (cost=100.00..200.00 rows=10 width=32) (actual time=20.0..35.0 rows=3000 loops=1)\n  Sort Method: external merge  Disk: 1024kB\n  ->  Seq Scan on events (actual time=0.1..18.0 rows=3000 loops=1)\nExecution Time: 36.0 ms",
+            plan_execution_json: [
+              {
+                Plan: {
+                  "Node Type": "Sort",
+                  "Startup Cost": 100.0,
+                  "Total Cost": 200.0,
+                  "Plan Rows": 10,
+                  "Plan Width": 32,
+                  "Actual Startup Time": 20.0,
+                  "Actual Total Time": 35.0,
+                  "Actual Rows": 3000,
+                  "Actual Loops": 1,
+                  "Sort Method": "external merge",
+                  "Sort Space Used": 1024,
+                  "Sort Space Type": "Disk",
+                  "Shared Hit Blocks": 80,
+                  "Shared Read Blocks": 20,
+                  "Shared I/O Read Time": 5.0,
+                  Plans: [
+                    {
+                      "Node Type": "Seq Scan",
+                      "Relation Name": "events",
+                      "Startup Cost": 0.0,
+                      "Total Cost": 50.0,
+                      "Plan Rows": 10,
+                      "Plan Width": 32,
+                      "Actual Startup Time": 0.1,
+                      "Actual Total Time": 18.0,
+                      "Actual Rows": 3000,
+                      "Actual Loops": 1,
+                      "Shared Hit Blocks": 80,
+                      "Shared Read Blocks": 20,
+                      "Shared I/O Read Time": 5.0,
+                    },
+                  ],
+                },
+                "Planning Time": 0.3,
+                "Execution Time": 36.0,
+              },
+            ],
+            stats: "Time: 36.0 ms",
+            recommendations: null,
+            error: null,
+          });
+        }
         if (cmd.command.startsWith("exec ") || cmd.command.startsWith("\\d")) {
           return respond({
             command_id: commandId,
@@ -256,6 +317,14 @@ function startFakeApi() {
         });
       }
 
+      if (req.method === "POST" && url.pathname.endsWith("/rpc/joe_session_command_post")) {
+        const commandId = String(nextId++);
+        return respond({
+          command_id: commandId,
+          command_link: `${CONSOLE_BASE}${commandId}`,
+        });
+      }
+
       return new Response("not found", { status: 404 });
     },
   });
@@ -276,13 +345,13 @@ describe("CLI Joe command surface (grouped under `pgai joe …`)", () => {
     const r = runCli(["joe", "--help"], isolatedEnv());
     expect(r.status).toBe(0);
     const out = `${r.stdout}\n${r.stderr}`;
-    for (const verb of ["plan", "explain", "exec", "hypo", "activity", "terminate", "reset", "describe", "result"]) {
+    for (const verb of ["plan", "explain", "exec", "hypo", "activity", "terminate", "reset", "describe", "result", "add-query"]) {
       expect(out).toContain(verb);
     }
     // The --project/--instance-id requirement is stated up front, not only at
-    // runtime — every verb except `result` needs one of them. Pin the actual
-    // sentence (not loose per-word checks) so a garbled description fails.
-    expect(out).toContain("require --project <id|alias> or --instance-id <id>");
+    // runtime — every verb except `result` and `add-query` needs one of them.
+    // Collapse commander's 80-col line wrap while still pinning the exact sentence.
+    expect(out.replace(/\s+/g, " ")).toContain("require --project <id|alias> or --instance-id <id>");
     // The async-era Platform surface (new-session, status) stays gone. Sessions
     // and history are back only as the DBLab 5 embedded-Joe verbs (engine API).
     expect(out).not.toContain("new-session");
@@ -849,6 +918,199 @@ describe("CLI Joe command surface (grouped under `pgai joe …`)", () => {
         expect(cold.stdout).toContain("resume:");
         expect(`${cold.stdout}${cold.stderr}`).not.toContain("console:");
       } finally {
+        api.stop();
+      }
+    });
+  });
+
+  describe("pgprism insights, --llm, pgai plan analyze, and pgai joe add-query", () => {
+    const SAMPLE_PLAN_JSON = JSON.stringify([
+      {
+        Plan: {
+          "Node Type": "Sort",
+          "Startup Cost": 100.0,
+          "Total Cost": 200.0,
+          "Plan Rows": 10,
+          "Plan Width": 32,
+          "Actual Startup Time": 20.0,
+          "Actual Total Time": 35.0,
+          "Actual Rows": 3000,
+          "Actual Loops": 1,
+          "Sort Method": "external merge",
+          "Sort Space Used": 1024,
+          "Sort Space Type": "Disk",
+          "Shared Hit Blocks": 80,
+          "Shared Read Blocks": 20,
+          "Shared I/O Read Time": 5.0,
+          Plans: [
+            {
+              "Node Type": "Seq Scan",
+              "Relation Name": "events",
+              "Startup Cost": 0.0,
+              "Total Cost": 50.0,
+              "Plan Rows": 10,
+              "Plan Width": 32,
+              "Actual Startup Time": 0.1,
+              "Actual Total Time": 18.0,
+              "Actual Rows": 3000,
+              "Actual Loops": 1,
+              "Shared Hit Blocks": 80,
+              "Shared Read Blocks": 20,
+              "Shared I/O Read Time": 5.0,
+            },
+          ],
+        },
+        "Planning Time": 0.3,
+        "Execution Time": 36.0,
+      },
+    ]);
+
+    test("pgai plan analyze works completely offline from file and stdin (--json, --llm, default)", () => {
+      const dir = mkdtempSync(join(tmpdir(), "pgai-plan-cli-"));
+      try {
+        const planPath = join(dir, "plan.json");
+        writeFileSync(planPath, SAMPLE_PLAN_JSON);
+
+        // No API key, no network — default text mode
+        const textRun = runCli(["plan", "analyze", planPath], isolatedEnv());
+        expect(textRun.status).toBe(0);
+        expect(textRun.stdout).toContain("EXPLAIN ANALYZE");
+        expect(textRun.stdout).toContain("Findings (");
+        expect(textRun.stdout).toContain("Spilled to temporary disk");
+
+        // --json mode
+        const jsonRun = runCli(["plan", "analyze", planPath, "--json"], isolatedEnv());
+        expect(jsonRun.status).toBe(0);
+        const parsed = JSON.parse(jsonRun.stdout) as {
+          is_analyze: boolean;
+          execution_time_ms: number;
+          diagnostics: Array<{ code: string }>;
+          hot_path_ids: string[];
+        };
+        expect(parsed.is_analyze).toBe(true);
+        expect(parsed.execution_time_ms).toBe(36.0);
+        expect(parsed.diagnostics.map((d) => d.code)).toContain("disk-spill");
+        expect(parsed.hot_path_ids.length).toBeGreaterThan(0);
+
+        // --llm mode from stdin (`-`)
+        const llmRun = runCli(["plan", "analyze", "-", "--llm"], isolatedEnv(), SAMPLE_PLAN_JSON);
+        expect(llmRun.status).toBe(0);
+        expect(llmRun.stdout).toContain("# PostgreSQL execution plan summary");
+        expect(llmRun.stdout).toContain("## Findings");
+
+        // Invalid plan exits 1
+        const badRun = runCli(["plan", "analyze", "-"], isolatedEnv(), "{invalid json");
+        expect(badRun.status).toBe(1);
+
+        // --json and --llm are mutually exclusive across plan analyze, joe plan/explain, and joe result
+        const bothPlanAnalyze = runCli(["plan", "analyze", "-", "--json", "--llm"], isolatedEnv(), SAMPLE_PLAN_JSON);
+        expect(bothPlanAnalyze.status).toBe(1);
+        expect(bothPlanAnalyze.stderr).toContain("Choose either --json or --llm, not both.");
+
+        const envWithKey = isolatedEnv({ PGAI_API_KEY: "k" });
+        const bothJoePlan = runCli(["joe", "plan", "select 1", "--project", "rich-db", "--json", "--llm"], envWithKey);
+        expect(bothJoePlan.status).toBe(1);
+        expect(bothJoePlan.stderr).toContain("Choose either --json or --llm, not both.");
+
+        const bothJoeResult = runCli(["joe", "result", "1", "--json", "--llm"], envWithKey);
+        expect(bothJoeResult.status).toBe(1);
+        expect(bothJoeResult.stderr).toContain("Choose either --json or --llm, not both.");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("pgai joe explain --json includes pgprism insights and --llm prints Markdown", async () => {
+      const api = startFakeApi();
+      const env = isolatedEnv({ PGAI_API_KEY: "k", PGAI_API_BASE_URL: api.baseUrl });
+      try {
+        const explainJson = await runCliAsync(
+          ["joe", "explain", "select * from events order by id", "--project", "rich-db", "--json"],
+          env
+        );
+        expect(explainJson.status).toBe(0);
+        const row = JSON.parse(explainJson.stdout) as {
+          command_id: string;
+          status: string;
+          insights?: {
+            diagnostics: Array<{ code: string }>;
+            timing: { execution_time_ms: number; io_ms: number };
+            buffers: { hit_percent: number; total_blocks: number };
+            hot_path_ids: string[];
+            by_relation: Array<{ name: string }>;
+          };
+        };
+        expect(row.status).toBe("ok");
+        expect(row.insights).toBeDefined();
+        expect(row.insights!.timing.execution_time_ms).toBe(36.0);
+        expect(row.insights!.buffers.total_blocks).toBe(100);
+        expect(row.insights!.buffers.hit_percent).toBeCloseTo(80, 1);
+        expect(row.insights!.by_relation[0]?.name).toBe("events");
+        expect(row.insights!.diagnostics.map((d) => d.code)).toContain("disk-spill");
+
+        const planLlm = await runCliAsync(
+          ["joe", "plan", "select * from events", "--project", "rich-db", "--llm"],
+          env
+        );
+        expect(planLlm.status).toBe(0);
+        expect(planLlm.stdout).toContain("# PostgreSQL execution plan summary");
+
+        const resultLlm = await runCliAsync(["joe", "result", row.command_id, "--llm"], env);
+        expect(resultLlm.status).toBe(0);
+        expect(resultLlm.stdout).toContain("# PostgreSQL execution plan summary");
+      } finally {
+        api.stop();
+      }
+    });
+
+    test("pgai joe add-query reads @file flags and uploads query + plan + context", async () => {
+      const api = startFakeApi();
+      const dir = mkdtempSync(join(tmpdir(), "pgai-add-query-"));
+      const env = isolatedEnv({ PGAI_API_KEY: "k", PGAI_API_BASE_URL: api.baseUrl });
+      try {
+        const sqlPath = join(dir, "q.sql");
+        const planPath = join(dir, "p.json");
+        const tablesPath = join(dir, "tables.json");
+        writeFileSync(sqlPath, "SELECT * FROM events ORDER BY id;");
+        writeFileSync(planPath, SAMPLE_PLAN_JSON);
+        writeFileSync(tablesPath, JSON.stringify([{ name: "events", reltuples: 3000, size: "512 kB" }]));
+
+        const r = await runCliAsync(
+          [
+            "joe",
+            "add-query",
+            "--project",
+            "main-db",
+            "--query",
+            `@${sqlPath}`,
+            "--plan",
+            `@${planPath}`,
+            "--pg-version",
+            "16.4",
+            "--tables-json",
+            `@${tablesPath}`,
+            "--comment",
+            "from cli test",
+            "--json",
+          ],
+          env
+        );
+        expect(r.status).toBe(0);
+        const result = JSON.parse(r.stdout) as { command_id: string; command_link: string };
+        expect(result.command_id).toMatch(/^\d+$/);
+        expect(result.command_link).toContain(result.command_id);
+
+        const post = api.requests.find((x) => x.pathname.endsWith("/rpc/joe_session_command_post"));
+        expect(post).toBeDefined();
+        expect(post!.body.query).toBe("SELECT * FROM events ORDER BY id;");
+        expect(post!.body.pg_version).toBe("16.4");
+        expect(post!.body.context).toEqual({
+          source: "cli",
+          tables: [{ name: "events", reltuples: 3000, size: "512 kB" }],
+        });
+        expect(String(post!.body.plan_execution_text)).toContain("Seq Scan on events");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
         api.stop();
       }
     });

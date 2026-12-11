@@ -3528,3 +3528,260 @@ describe("orgs_list MCP tool", () => {
     }
   });
 });
+
+describe("pgprism and Joe MCP tools", () => {
+  const SAMPLE_PLAN_JSON = JSON.stringify([
+    {
+      Plan: {
+        "Node Type": "Sort",
+        "Startup Cost": 100.0,
+        "Total Cost": 200.0,
+        "Plan Rows": 10,
+        "Plan Width": 32,
+        "Actual Startup Time": 20.0,
+        "Actual Total Time": 35.0,
+        "Actual Rows": 3000,
+        "Actual Loops": 1,
+        "Sort Method": "external merge",
+        "Sort Space Used": 1024,
+        "Sort Space Type": "Disk",
+        "Shared Hit Blocks": 80,
+        "Shared Read Blocks": 20,
+        "Shared I/O Read Time": 5.0,
+        Plans: [
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "events",
+            "Startup Cost": 0.0,
+            "Total Cost": 50.0,
+            "Plan Rows": 10,
+            "Plan Width": 32,
+            "Actual Startup Time": 0.1,
+            "Actual Total Time": 18.0,
+            "Actual Rows": 3000,
+            "Actual Loops": 1,
+            "Shared Hit Blocks": 80,
+            "Shared Read Blocks": 20,
+            "Shared I/O Read Time": 5.0,
+          },
+        ],
+      },
+      "Planning Time": 0.3,
+      "Execution Time": 36.0,
+    },
+  ]);
+
+  beforeEach(() => {
+    delete process.env.PGAI_API_KEY;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    process.env = { ...originalEnv };
+  });
+
+  test("analyze_explain_plan works completely offline with NO API key and NO fetch calls", async () => {
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: null,
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: null,
+      defaultProject: null,
+      projectName: null,
+    });
+    const fetchSpy = mock(() => {
+      throw new Error("should not call fetch offline");
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      const jsonRes = await handleToolCall(createRequest("analyze_explain_plan", { plan: SAMPLE_PLAN_JSON }));
+      expect(jsonRes.isError).toBeUndefined();
+      const parsed = JSON.parse(getResponseText(jsonRes));
+      expect(parsed.is_analyze).toBe(true);
+      expect(parsed.execution_time_ms).toBe(36.0);
+      expect(parsed.diagnostics.map((d: { code: string }) => d.code)).toContain("disk-spill");
+
+      const llmRes = await handleToolCall(createRequest("analyze_explain_plan", { plan: SAMPLE_PLAN_JSON, format: "llm" }));
+      expect(llmRes.isError).toBeUndefined();
+      expect(getResponseText(llmRes)).toContain("# PostgreSQL execution plan summary");
+
+      const badRes = await handleToolCall(createRequest("analyze_explain_plan", { plan: "{broken" }));
+      expect(badRes.isError).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      cfgSpy.mockRestore();
+    }
+  });
+
+  test("joe_add_query threads org_id and uploads query + plan + context", async () => {
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: (init?.headers as Record<string, string>) ?? {},
+        body: init?.body ? JSON.parse(String(init.body)) : {},
+      });
+      if (String(url).endsWith("/rpc/projects_list")) {
+        return Response.json([{ project_id: 12, alias: "app", name: "App", joe_ready: false, tunnel: false, instance_id: null }]);
+      }
+      return Response.json({ command_id: "501", command_link: "https://console.example.com/c/501" });
+    }) as unknown as typeof fetch;
+
+    try {
+      const res = await handleToolCall(
+        createRequest("joe_add_query", {
+          project: "app",
+          query: "SELECT * FROM events",
+          plan: SAMPLE_PLAN_JSON,
+          pg_version: "16.4",
+          tables: [{ name: "events", reltuples: 3000 }],
+          org_id: 23,
+        }),
+        { apiKey: "pai_global_test" }
+      );
+      expect(res.isError).toBeUndefined();
+      const parsed = JSON.parse(getResponseText(res));
+      expect(parsed).toEqual({ command_id: "501", command_link: "https://console.example.com/c/501" });
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(call.headers["x-pgai-org-id"]).toBe("23");
+      }
+      expect(calls[1].body.pg_version).toBe("16.4");
+      expect(calls[1].body.context).toEqual({
+        source: "agent",
+        tables: [{ name: "events", reltuples: 3000 }],
+      });
+    } finally {
+      cfgSpy.mockRestore();
+    }
+  });
+
+  test("joe_add_query tags context.source as 'agent' even when tables and raw_context are omitted", async () => {
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        body: init?.body ? JSON.parse(String(init.body)) : {},
+      });
+      if (String(url).endsWith("/rpc/projects_list")) {
+        return Response.json([{ project_id: 12, alias: "app", name: "App", joe_ready: false, tunnel: false, instance_id: null }]);
+      }
+      return Response.json({ command_id: "502", command_link: "https://console.example.com/c/502" });
+    }) as unknown as typeof fetch;
+
+    try {
+      const res = await handleToolCall(
+        createRequest("joe_add_query", {
+          project: "app",
+          query: "SELECT 1",
+        }),
+        { apiKey: "per-org-key" }
+      );
+      expect(res.isError).toBeUndefined();
+      const post = calls.find((c) => c.url.endsWith("/rpc/joe_session_command_post"));
+      expect(post).toBeDefined();
+      expect(post!.body.context).toEqual({ source: "agent" });
+    } finally {
+      cfgSpy.mockRestore();
+    }
+  });
+
+  test("joe_explain supports explain/plan modes, insights, and global token org_id", async () => {
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    globalThis.fetch = mock(async (url: string | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: (init?.headers as Record<string, string>) ?? {},
+        body: init?.body ? JSON.parse(String(init.body)) : {},
+      });
+      if (String(url).endsWith("/rpc/projects_list")) {
+        return Response.json([{ project_id: 12, alias: "app", name: "App", joe_ready: true, tunnel: true, instance_id: 3 }]);
+      }
+      if (String(url).endsWith("/rpc/joe_command_run")) {
+        return Response.json("4711");
+      }
+      return Response.json({
+        command_id: "4711",
+        status: "ok",
+        plan_execution_json: JSON.parse(SAMPLE_PLAN_JSON),
+        plan_execution_text: "Sort ...",
+        error: null,
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const res = await handleToolCall(
+        createRequest("joe_explain", { project: "app", query: "SELECT 1", mode: "plan", org_id: 23 }),
+        { apiKey: "pai_global_test" }
+      );
+      expect(res.isError).toBeUndefined();
+      const parsed = JSON.parse(getResponseText(res));
+      expect(parsed.command_id).toBe("4711");
+      expect(parsed.insights).toBeDefined();
+      expect(parsed.insights.diagnostics.map((d: { code: string }) => d.code)).toContain("disk-spill");
+      const runCall = calls.find((c) => c.url.endsWith("/rpc/joe_command_run"));
+      expect(runCall?.body.command).toBe("plan SELECT 1");
+      for (const call of calls) {
+        expect(call.headers["x-pgai-org-id"]).toBe("23");
+      }
+    } finally {
+      cfgSpy.mockRestore();
+    }
+  });
+
+  test("joe_result supports json (with insights) and llm formats", async () => {
+    const cfgSpy = spyOn(config, "readConfig").mockReturnValue({
+      apiKey: "per-org-key",
+      baseUrl: null,
+      storageBaseUrl: null,
+      orgId: 7,
+      defaultProject: null,
+      projectName: null,
+    });
+    globalThis.fetch = mock(async () =>
+      Response.json({
+        command_id: "4711",
+        status: "ok",
+        plan_execution_json: JSON.parse(SAMPLE_PLAN_JSON),
+        error: null,
+      })
+    ) as unknown as typeof fetch;
+
+    try {
+      const jsonRes = await handleToolCall(createRequest("joe_result", { command_id: "4711" }));
+      expect(jsonRes.isError).toBeUndefined();
+      expect(JSON.parse(getResponseText(jsonRes)).insights.timing.execution_time_ms).toBe(36.0);
+
+      const llmRes = await handleToolCall(createRequest("joe_result", { command_id: "4711", format: "llm" }));
+      expect(llmRes.isError).toBeUndefined();
+      expect(getResponseText(llmRes)).toContain("# PostgreSQL execution plan summary");
+    } finally {
+      cfgSpy.mockRestore();
+    }
+  });
+});

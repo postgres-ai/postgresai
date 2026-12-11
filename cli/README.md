@@ -2,7 +2,7 @@
 
 Supported database versions: **PostgreSQL 14-19**.
 
-CLI and 29-tool MCP server (+ 18 DBLab/Joe tools via `--surface dblab|all`) for PostgresAI: free PostgreSQL 17-19 engineering skills (`npx pgai skills`), continuous Postgres health analysis, Cliffs & Walls problem forecasting, enterprise Active Session History (ASH / AAS), AI-assisted root-cause analysis (RCA), and thin-cloned database experiments (DBLab / Joe). Monitoring runs on open-source v4 Parquet + DuckDB SQL telemetry (`pgai-mon`).
+CLI and 33-tool MCP server (+ 18 DBLab/Joe tools via `--surface dblab|all`) for PostgresAI: free PostgreSQL 17-19 engineering skills (`npx pgai skills`), continuous Postgres health analysis, Cliffs & Walls problem forecasting, enterprise Active Session History (ASH / AAS), AI-assisted root-cause analysis (RCA), and thin-cloned database experiments (DBLab / Joe). Monitoring runs on open-source v4 Parquet + DuckDB SQL telemetry (`pgai-mon`).
 
 ## Agent skills
 
@@ -49,7 +49,7 @@ Point your agent to [PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgre
 
 ### MCP setup
 
-Register the 29-tool stdio MCP server with one command (pass `--surface dblab` for the 18 DBLab/Joe tools, or `--surface all` for all 47; requires Node.js 18+ and `npx` in your client's `PATH`; no global npm install needed):
+Register the 33-tool stdio MCP server with one command (pass `--surface dblab` for the 18 DBLab/Joe tools, or `--surface all` for all 50; requires Node.js 18+ and `npx` in your client's `PATH`; no global npm install needed):
 
 ```bash
 # Interactive menu
@@ -636,8 +636,12 @@ discover the available ids. Errors of the monitoring tools (`deploy_monitoring`,
 the `*_monitoring_instance*` tools, `list_projects`, `billing_status`) come back
 as the same JSON as their results: `{ status: "failed", next }`.
 
-Tools exposed (29; arguments and results: [docs/mcp-tools.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/mcp-tools.md); `test/mcp-cli-parity.test.ts` keeps this list equal to `tools/list`):
+Tools exposed (33; arguments and results: [docs/mcp-tools.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/mcp-tools.md); `test/mcp-cli-parity.test.ts` keeps this list equal to `tools/list`):
 - `orgs_list`: organizations the token can reach (no `org_id`); call first with a global token
+- `analyze_explain_plan`: `pgai plan analyze`: offline `pgprism` analysis of EXPLAIN JSON/text
+- `joe_add_query`: `pgai joe add-query`: upload query, plan, stats, PG version, and table context
+- `joe_explain`: `pgai joe explain`: run Joe `explain`/`plan` enriched with `pgprism` insights
+- `joe_result`: `pgai joe result`: fetch Joe command output enriched with `pgprism` insights
 - `mon_sql`: one read-only DuckDB query against a Monitoring v4 box
 - `mon_dashboard`: a Monitoring v4 dashboard or panel, digested
 - `deploy_monitoring`: `pgai mon deploy`: put a database under monitoring (Supabase: by project, no URL)

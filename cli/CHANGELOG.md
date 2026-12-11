@@ -21,6 +21,7 @@
 
 ### Added
 
+- Offline EXPLAIN plan insights via `pgai plan analyze` (and offline MCP tool `analyze_explain_plan`), `pgprism` diagnostics/timing/buffers and `--llm` Markdown output in `pgai joe explain|plan|result`, and `pgai joe add-query` (plus MCP tools `joe_add_query`, `joe_explain`, `joe_result`, tagging `context.source` as `cli` or `agent`); `joe add-query` / `joe_add_query` requires the [platform-all migration](https://gitlab.com/postgres-ai/platform-all/-/merge_requests/1622) `api/` release.
 - DBLab 5 CLI surface (https://gitlab.com/postgres-ai/database-lab/-/work_items/823,
   https://gitlab.com/postgres-ai/database-lab/-/work_items/824, https://gitlab.com/postgres-ai/database-lab/-/work_items/825):
   - Full DBLab 5 CLI commands: `pgai dblab status`, `capabilities`, `probe` (source version, glibc/collation, extensions,
@@ -37,8 +38,8 @@
     `DBLAB_ENGINE_URL` + `DBLAB_TOKEN`) or PostgresAI Cloud (`--project`). One JSON envelope and exit codes 0/1/2/3/4
     when non-interactive; never a prompt or a browser. `pgai joe format` renders EXPLAIN JSON as Joe's buffers-first
     text, offline. Drop-in PR preview templates for GitHub Actions and GitLab CI in `docs/ci-templates/`.
-  - DBLab 5 MCP surface (`--surface dblab|all`: 18 DBLab/Joe tools on `--surface dblab`, 47 tools total on
-    `--surface all`) and Streamable HTTP MCP server (`pgai mcp serve`).
+  - DBLab 5 MCP surface (`--surface dblab|all`: 18 DBLab/Joe tools on `--surface dblab`, 50 unique tools total on
+    `--surface all` with `joe_explain` unified across surfaces) and Streamable HTTP MCP server (`pgai mcp serve`).
   - Two bundled DBLab 5 agent skills: `dblab-cloud-setup` and `dblab-daily-agent`.
   - `instance-jobs` `PUT` support with an explicit path allowlist for DBLab Cloud proxy routes (e.g. `PUT /governance/policy`).
 - MCP tools `list_monitoring_instances`, `monitoring_instance_status` (`wait_seconds` up to 50), `delete_monitoring_instance`
