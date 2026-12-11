@@ -949,3 +949,248 @@ export async function dblabProxyRequest<T = unknown>(params: DblabProxyRequestPa
 export async function dblabEngineCall<T = unknown>(params: EngineCallParams): Promise<T> {
   return dblabProxyRequest<T>(params);
 }
+
+// ===========================================================================
+// Clone create with optional post-create setup (--subclones / --savepoint)
+// ===========================================================================
+
+const SAVEPOINT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function parseSubcloneCount(raw: string | number): number {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error("--subclones must be an integer between 1 and 64");
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 64) {
+    throw new Error("--subclones must be an integer between 1 and 64");
+  }
+  return n;
+}
+
+export function validateSavepointName(raw: string): string {
+  const name = raw.trim();
+  if (!name) {
+    throw new Error("--savepoint must be a non-empty name");
+  }
+  if (!SAVEPOINT_NAME_RE.test(name)) {
+    throw new Error(
+      "--savepoint must start with a letter or digit and contain only letters, digits, '.', '_', ':', or '-' (max 128 chars)"
+    );
+  }
+  return name;
+}
+
+export type ClonePostCreatePhase = "wait_ready" | "subclones" | "savepoint";
+
+export class ClonePostCreateError extends Error {
+  readonly cloneId: string;
+  readonly phase: ClonePostCreatePhase;
+  readonly clone: unknown;
+  readonly subclones?: unknown;
+  readonly causeError: unknown;
+
+  constructor(opts: {
+    cloneId: string;
+    phase: ClonePostCreatePhase;
+    message: string;
+    clone: unknown;
+    subclones?: unknown;
+    causeError: unknown;
+  }) {
+    super(opts.message);
+    this.name = "ClonePostCreateError";
+    this.cloneId = opts.cloneId;
+    this.phase = opts.phase;
+    this.clone = opts.clone;
+    this.subclones = opts.subclones;
+    this.causeError = opts.causeError;
+  }
+}
+
+function extractCloneId(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  for (const key of ["id", "cloneId", "cloneID", "clone_id"]) {
+    const v = r[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function cloneStatusInfo(raw: unknown): { code: string | null; message?: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { code: null };
+  const status = (raw as Record<string, unknown>).status;
+  if (typeof status === "string" && status.trim()) {
+    return { code: status.trim().toUpperCase() };
+  }
+  if (status && typeof status === "object" && !Array.isArray(status)) {
+    const s = status as Record<string, unknown>;
+    const code = typeof s.code === "string" && s.code.trim() ? s.code.trim().toUpperCase() : null;
+    const message = typeof s.message === "string" && s.message.trim() ? s.message.trim() : undefined;
+    return { code, message };
+  }
+  return { code: null };
+}
+
+export interface CreateCloneWithExtrasParams extends CreateCloneParams {
+  /** Number of PG18 subclones to pre-create after the clone is ready (1..64). */
+  subclones?: number;
+  /** Name of an initial savepoint to create after the clone (and subclones) are ready. */
+  savepoint?: string;
+  /** Poll interval while waiting for a CREATING clone to become OK (default 1000ms). */
+  pollIntervalMs?: number;
+  /** Maximum time to wait for a CREATING clone to become OK (default 120000ms). */
+  readyTimeoutMs?: number;
+  /** Test seam: sleep implementation. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Create a thin clone, optionally wait until it is ready, then run phase-2
+ * setup (`POST /clone/{id}/subclones` and/or `POST /clone/{id}/checkpoint`).
+ *
+ * When neither `subclones` nor `savepoint` is provided, behaves identically to
+ * `createClone` with no extra API calls.
+ */
+export async function createCloneWithExtras(params: CreateCloneWithExtrasParams): Promise<unknown> {
+  const {
+    subclones: rawSubclones,
+    savepoint: rawSavepoint,
+    pollIntervalMs = 1_000,
+    readyTimeoutMs = 120_000,
+    sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    ...createParams
+  } = params;
+
+  // Validate phase-2 inputs up front so bad flags never leave an orphan clone behind.
+  const subcloneCount = rawSubclones !== undefined ? parseSubcloneCount(rawSubclones) : undefined;
+  const savepointName = rawSavepoint !== undefined ? validateSavepointName(rawSavepoint) : undefined;
+
+  const initialClone = await createClone(createParams);
+  if (subcloneCount === undefined && savepointName === undefined) {
+    return initialClone;
+  }
+
+  const createdCloneId = extractCloneId(initialClone) ?? createParams.cloneId;
+  if (!createdCloneId) {
+    throw new Error("Clone was created, but the engine response did not include a clone id for post-create setup.");
+  }
+
+  // Wait until the clone is OK if the engine returned a transitional state.
+  let latestClone: unknown = initialClone;
+  const initialStatus = cloneStatusInfo(latestClone);
+  if (initialStatus.code === "FATAL" || initialStatus.code === "DELETING") {
+    const detail = initialStatus.message ? `: ${initialStatus.message}` : "";
+    throw new ClonePostCreateError({
+      cloneId: createdCloneId,
+      phase: "wait_ready",
+      clone: latestClone,
+      causeError: new Error(`clone status is ${initialStatus.code}${detail}`),
+      message: `Clone "${createdCloneId}" was created, but entered status ${initialStatus.code}${detail}. Check it with 'pgai dblab clone status ${createdCloneId}' or remove it with 'pgai dblab clone destroy ${createdCloneId}'.`,
+    });
+  }
+
+  if (initialStatus.code === "CREATING" || initialStatus.code === "RESETTING") {
+    const deadline = Date.now() + readyTimeoutMs;
+    try {
+      while (true) {
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out after ${Math.round(readyTimeoutMs / 1000)}s waiting for clone to become ready`);
+        }
+        await sleep(pollIntervalMs);
+        latestClone = await getClone({
+          apiKey: createParams.apiKey,
+          apiBaseUrl: createParams.apiBaseUrl,
+          instanceId: createParams.instanceId,
+          cloneId: createdCloneId,
+          debug: createParams.debug,
+        });
+        const st = cloneStatusInfo(latestClone);
+        if (st.code === "OK" || st.code === null) break;
+        if (st.code === "FATAL" || st.code === "DELETING") {
+          const detail = st.message ? `: ${st.message}` : "";
+          throw new Error(`clone entered status ${st.code}${detail}`);
+        }
+      }
+    } catch (err) {
+      const causeMsg = err instanceof Error ? err.message : String(err);
+      throw new ClonePostCreateError({
+        cloneId: createdCloneId,
+        phase: "wait_ready",
+        clone: latestClone,
+        causeError: err,
+        message: `Clone "${createdCloneId}" was created, but waiting for it to become ready failed: ${causeMsg}. Check it with 'pgai dblab clone status ${createdCloneId}' or remove it with 'pgai dblab clone destroy ${createdCloneId}'.`,
+      });
+    }
+  }
+
+  let subclonesResult: unknown;
+  if (subcloneCount !== undefined) {
+    try {
+      const rawSub = await dblabProxyRequest({
+        apiKey: createParams.apiKey,
+        apiBaseUrl: createParams.apiBaseUrl,
+        instanceId: createParams.instanceId,
+        action: `/clone/${encodeURIComponent(createdCloneId)}/subclones`,
+        method: "post",
+        data: { count: subcloneCount },
+        operation: "Failed to create subclones",
+        debug: createParams.debug,
+      });
+      if (rawSub && typeof rawSub === "object" && !Array.isArray(rawSub) && Array.isArray((rawSub as Record<string, unknown>).subclones)) {
+        subclonesResult = (rawSub as Record<string, unknown>).subclones;
+      } else {
+        subclonesResult = rawSub;
+      }
+    } catch (err) {
+      const causeMsg = err instanceof Error ? err.message : String(err);
+      throw new ClonePostCreateError({
+        cloneId: createdCloneId,
+        phase: "subclones",
+        clone: latestClone,
+        causeError: err,
+        message: `Clone "${createdCloneId}" was created, but creating ${subcloneCount} subclone(s) failed: ${causeMsg}. The clone is still active (use 'pgai dblab clone status ${createdCloneId}' or 'pgai dblab clone destroy ${createdCloneId}').`,
+      });
+    }
+  }
+
+  let savepointResult: unknown;
+  if (savepointName !== undefined) {
+    try {
+      savepointResult = await dblabProxyRequest({
+        apiKey: createParams.apiKey,
+        apiBaseUrl: createParams.apiBaseUrl,
+        instanceId: createParams.instanceId,
+        action: `/clone/${encodeURIComponent(createdCloneId)}/checkpoint`,
+        method: "post",
+        data: { name: savepointName },
+        operation: "Failed to create savepoint",
+        debug: createParams.debug,
+      });
+    } catch (err) {
+      const causeMsg = err instanceof Error ? err.message : String(err);
+      const subNote = subclonesResult !== undefined ? " (and subclones were created)" : "";
+      throw new ClonePostCreateError({
+        cloneId: createdCloneId,
+        phase: "savepoint",
+        clone: latestClone,
+        subclones: subclonesResult,
+        causeError: err,
+        message: `Clone "${createdCloneId}" was created${subNote}, but creating savepoint "${savepointName}" failed: ${causeMsg}. The clone is still active (use 'pgai dblab clone status ${createdCloneId}' or 'pgai dblab clone destroy ${createdCloneId}').`,
+      });
+    }
+  }
+
+  const output: Record<string, unknown> =
+    latestClone && typeof latestClone === "object" && !Array.isArray(latestClone)
+      ? { ...(latestClone as Record<string, unknown>) }
+      : { id: createdCloneId, clone: latestClone };
+  if (subclonesResult !== undefined) {
+    output.subclones = subclonesResult;
+  }
+  if (savepointResult !== undefined) {
+    output.savepoint = savepointResult;
+  }
+  return output;
+}

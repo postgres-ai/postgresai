@@ -1,6 +1,6 @@
 # DBLab 5 CLI & MCP reference (`pgai`)
 
-`pgai` talks directly to a DBLab 5 engine (`--engine-url` / `DBLAB_ENGINE_URL`) or routes through PostgresAI Cloud (`--project`) for engine discovery, source probing, dry-run deploy planning, clones/branches/snapshots/subclones, ZFS checkpoints, schema/data diffs, migration verification and static analysis, continuous logical CDC with PII masking, bidirectional ZFS pull/push, governance & provenance, Supabase companion stacks, git-branch bindings, and embedded Joe sessions and optimization loops.
+`pgai` talks directly to a DBLab 5 engine (`--engine-url` / `DBLAB_ENGINE_URL`) or routes through PostgresAI Cloud (`--project`) for engine discovery, source probing, dry-run deploy planning, clones/branches/snapshots/subclones, ZFS savepoints, schema/data diffs, migration verification and static analysis, continuous logical CDC with PII masking, bidirectional ZFS pull/push, governance & provenance, Supabase companion stacks, git-branch bindings, and embedded Joe sessions and optimization loops.
 
 ## CLI reference
 
@@ -17,6 +17,7 @@ pgai dblab deploy --dry-run --dsn 'postgresql://...' --provider rds --region us-
 
 ```bash
 pgai dblab clone list|create|status|reset|destroy --project <p> ...
+pgai dblab clone create --project <p> --db-user <u> [--subclones <1..64>] [--savepoint <name>]
 pgai dblab clone protect <clone-id> [--duration-minutes <n> | --unprotect]
 
 pgai dblab branch list|create|delete|log --project <p> ...
@@ -37,12 +38,12 @@ pgai dblab subclone reset <clone-id> <db>
 pgai dblab subclone delete <clone-id> <db>
 ```
 
-### Checkpoints, diff & migration verification
+### Savepoints, diff & migration verification
 
 ```bash
-pgai dblab checkpoint create|list <clone-id> [--name base]
-pgai dblab checkpoint rewind|delete <clone-id> --name base
-pgai dblab diff branch:main pr-42 [--include-data]   # selectors: clone:<id> (default), branch:<name>; the target also takes checkpoint:<name>
+pgai dblab savepoint create|list <clone-id> [--name base]              # alias: checkpoint
+pgai dblab savepoint rewind|delete <clone-id> --name base
+pgai dblab diff branch:main pr-42 [--include-data]   # selectors: clone:<id> (default), branch:<name>; the target also takes savepoint:<name> (or checkpoint:<name>)
 pgai dblab verify-analyze --file migrations/0042.sql                   # static-only analysis (no clone needed)
 pgai dblab verify pr-42 --file migrations/0042.sql --max-lock-ms 500   # exit 4 when the policy fails
 ```
@@ -123,7 +124,7 @@ pgai joe optimize --format bundle.json                                 # render 
 - `dblab_clone` (`list|status|create|reset|destroy|protect`)
 - `dblab_snapshot` (`list|get|create|destroy|protect`)
 - `dblab_subclone` (`list|create|reset|delete`)
-- `dblab_checkpoint` (`create|list|rewind|delete`)
+- `dblab_checkpoint` (`create|list|rewind|delete` -- clone savepoints; tool name kept for backward compatibility)
 - `dblab_verify_migration` (`mode=verify|analyze`)
 - `dblab_diff`
 - `dblab_cdc` (`status|check|start|stop|approve_column`)

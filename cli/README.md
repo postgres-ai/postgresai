@@ -328,7 +328,7 @@ ssh -N -L 6000:127.0.0.1:6000 dblab-tunnel@<server ip>   # then: psql "host=127.
 `--ssh-key` on `npx pgai dblab deploy` puts organization keys on the server itself, only in an environment that allows
 that.
 
-DBLab 5 commands (probe, checkpoints, diff, verify, CDC, branch bindings, Joe): see [docs/dblab-v5.md](../docs/dblab-v5.md).
+DBLab 5 commands (probe, savepoints, diff, verify, CDC, branch bindings, Joe): see [docs/dblab-v5.md](../docs/dblab-v5.md).
 
 ### Start monitoring
 

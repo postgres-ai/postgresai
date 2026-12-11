@@ -2,7 +2,7 @@
 #
 # Copy to .github/workflows/dblab-pr-preview.yml. For every pull request it:
 #   1. creates (or reuses) a DBLab branch and a thin clone named pr-<number>;
-#   2. rewinds the clone to its "base" checkpoint, so every push re-tests the
+#   2. rewinds the clone to its "base" savepoint, so every push re-tests the
 #      migrations on the same clean data;
 #   3. runs each pending migration under `pgai dblab verify` (lock time,
 #      table rewrites, engine verdicts; exit 4 = policy failed);
@@ -21,7 +21,7 @@
 #                       without it each clone gets a random one that only the job knows
 #
 # Pull requests from forks get no secrets: the job skips itself for them.
-# Every DBLab 5 pgai call (`checkpoint`, `verify`) runs non-interactively (CI=true):
+# Every DBLab 5 pgai call (`savepoint`, `verify`) runs non-interactively (CI=true):
 # it never prompts and never opens a browser; it prints one JSON envelope and exits 0/1/2/3/4.
 # Secrets are scoped only to the specific steps that require them.
 
@@ -113,20 +113,20 @@ jobs:
             export PGAI_CLONE_DB_PASSWORD
             pgai dblab clone create --project "$DBLAB_PROJECT" --branch "$name" --id "$name" \
               --db-user "pr_${PR_NUMBER}" --json > "$clone_json"
-            pgai dblab checkpoint create "$name" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+            pgai dblab savepoint create "$name" --name base --project "$DBLAB_PROJECT" --json > /dev/null
             echo "reused=false" >> "$GITHUB_OUTPUT"
           fi
           jq -r '"host=\(.db.host // "")", "port=\(.db.port // "")", "user=\(.db.username // "")"' "$clone_json" >> "$GITHUB_OUTPUT"
 
-      - name: Rewind to the base checkpoint (re-runs start clean)
+      - name: Rewind to the base savepoint (re-runs start clean)
         if: steps.clone.outputs.reused == 'true'
         shell: bash
         env:
           PGAI_API_KEY: ${{ secrets.PGAI_API_KEY }}
         run: |
           set -euo pipefail
-          if ! pgai dblab checkpoint rewind "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
-            pgai dblab checkpoint create "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null
+          if ! pgai dblab savepoint rewind "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null 2>&1; then
+            pgai dblab savepoint create "${{ steps.clone.outputs.name }}" --name base --project "$DBLAB_PROJECT" --json > /dev/null
           fi
 
       - name: Verify pending migrations

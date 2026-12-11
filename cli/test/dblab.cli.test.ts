@@ -445,3 +445,132 @@ describe("dblab --help role-gate annotations match the backend gate", () => {
     expect(`${r.stdout}\n${r.stderr}`).not.toMatch(/Admin or AllFeaturesUser/);
   });
 });
+
+describe("CLI `pgai dblab clone create` --subclones and --savepoint", () => {
+  test("clone create --help documents --subclones and --savepoint", () => {
+    const r = runCli(["dblab", "clone", "create", "--help"], isolatedEnv());
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("--subclones <count>");
+    expect(r.stdout).toContain("--savepoint <name>");
+  });
+
+  test("rejects invalid --subclones and --savepoint before any API call", async () => {
+    const api = await startFakeApi();
+    try {
+      for (const flagArgs of [
+        ["--subclones", "0"],
+        ["--subclones", "65"],
+        ["--subclones", "abc"],
+        ["--savepoint", "bad name"],
+      ]) {
+        const r = await runCliAsync(
+          ["dblab", "clone", "create", "--project", "main-db", "--db-user", "u", ...flagArgs],
+          isolatedEnv({ PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: api.baseUrl, PGAI_CLONE_DB_PASSWORD: "p" })
+        );
+        expect(r.status).toBe(1);
+      }
+      expect(api.resolverCalls().length).toBe(0);
+      expect(api.proxyCalls().length).toBe(0);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("creates clone, waits for ready, creates subclones and savepoint, and includes them in --json output", async () => {
+    const seen: DblabRequestBody[] = [];
+    let statusCalls = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json().catch(() => ({}))) as DblabRequestBody;
+        if (url.pathname.endsWith("/rpc/projects_list")) {
+          return new Response(JSON.stringify([{ project_id: 12, alias: "main-db", dblab_instance_id: 7 }]), { status: 200 });
+        }
+        if (url.pathname.endsWith("/rpc/dblab_api_call")) {
+          seen.push(body);
+          if (body.action === "/clone" && body.method === "post") {
+            return new Response(JSON.stringify({ id: "cl-99", status: { code: "CREATING" }, branch: "main" }), { status: 200 });
+          }
+          if (body.action === "/clone/cl-99" && body.method === "get") {
+            statusCalls += 1;
+            const code = statusCalls >= 1 ? "OK" : "CREATING";
+            return new Response(JSON.stringify({ id: "cl-99", status: { code }, branch: "main", db: { port: "6010" } }), { status: 200 });
+          }
+          if (body.action === "/clone/cl-99/subclones" && body.method === "post") {
+            return new Response(JSON.stringify({ subclones: [{ name: "sub_1" }, { name: "sub_2" }, { name: "sub_3" }] }), { status: 200 });
+          }
+          if (body.action === "/clone/cl-99/checkpoint" && body.method === "post") {
+            return new Response(JSON.stringify({ id: "sp-base", name: "base" }), { status: 200 });
+          }
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const baseUrl = `http://${server.hostname}:${server.port}/api/general`;
+      const r = await runCliAsync(
+        ["dblab", "clone", "create", "--project", "main-db", "--db-user", "u", "--subclones", "3", "--savepoint", "base", "--json"],
+        isolatedEnv({
+          PGAI_API_KEY: "test-key",
+          PGAI_API_BASE_URL: baseUrl,
+          PGAI_CLONE_DB_PASSWORD: "p",
+          PGAI_CLONE_POLL_INTERVAL_MS: "5",
+        })
+      );
+      expect(r.status).toBe(0);
+      expect(seen.map((b) => `${String(b.method).toUpperCase()} ${b.action}`)).toEqual([
+        "POST /clone",
+        "GET /clone/cl-99",
+        "POST /clone/cl-99/subclones",
+        "POST /clone/cl-99/checkpoint",
+      ]);
+      expect(seen[2].data).toEqual({ count: 3 });
+      expect(seen[3].data).toEqual({ name: "base" });
+      const out = JSON.parse(r.stdout);
+      expect(out.id).toBe("cl-99");
+      expect(out.status).toEqual({ code: "OK" });
+      expect(out.subclones).toEqual([{ name: "sub_1" }, { name: "sub_2" }, { name: "sub_3" }]);
+      expect(out.savepoint).toEqual({ id: "sp-base", name: "base" });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("reports created clone ID and phase-2 error cleanly when subclone creation fails", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json().catch(() => ({}))) as DblabRequestBody;
+        if (url.pathname.endsWith("/rpc/projects_list")) {
+          return new Response(JSON.stringify([{ project_id: 12, alias: "main-db", dblab_instance_id: 7 }]), { status: 200 });
+        }
+        if (url.pathname.endsWith("/rpc/dblab_api_call")) {
+          if (body.action === "/clone" && body.method === "post") {
+            return new Response(JSON.stringify({ id: "cl-orphan", status: { code: "OK" } }), { status: 200 });
+          }
+          if (body.action === "/clone/cl-orphan/subclones" && body.method === "post") {
+            return new Response(JSON.stringify({ message: "subclones require OpenZFS >= 2.2.4" }), { status: 400 });
+          }
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const baseUrl = `http://${server.hostname}:${server.port}/api/general`;
+      const r = await runCliAsync(
+        ["dblab", "clone", "create", "--project", "main-db", "--db-user", "u", "--subclones", "2", "--json"],
+        isolatedEnv({ PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: baseUrl, PGAI_CLONE_DB_PASSWORD: "p" })
+      );
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('Clone "cl-orphan" was created');
+      expect(r.stderr).toContain("OpenZFS >= 2.2.4");
+      expect(r.stderr).toContain("pgai dblab clone destroy cl-orphan");
+    } finally {
+      server.stop(true);
+    }
+  });
+});

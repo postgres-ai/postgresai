@@ -2,7 +2,7 @@
  * Commander wiring for the DBLab 5 verbs (E2 + A1 + A2 + G2 + E4).
  *
  *   pgai dblab probe <dsn>
- *   pgai dblab checkpoint create|list|rewind|delete <clone-id>
+ *   pgai dblab savepoint create|list|rewind|delete <clone-id> (alias: checkpoint)
  *   pgai dblab diff <source> <target> [--include-data]
  *   pgai dblab verify <clone-id> --file <sql> [--max-lock-ms 500]   (exit 4 on policy fail)
  *   pgai dblab pull <remote> <branch> [--dry-run]                  (ZFS pull)
@@ -624,26 +624,29 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
       });
     });
 
-  // ---- checkpoints (E2) ----------------------------------------------------
-  const checkpoint = dblab.command("checkpoint").description("clone checkpoints: save a clone's state, rewind to it (DBLab 5)");
-  const cpRender = (d: unknown) => {
+  // ---- savepoints (E2; `checkpoint` kept as backward-compatible alias) -----
+  const savepoint = dblab
+    .command("savepoint")
+    .alias("checkpoint")
+    .description("clone savepoints: save a clone's state, rewind to it (DBLab 5; alias: checkpoint)");
+  const spRender = (d: unknown) => {
     const list = Array.isArray(d) ? d : [d];
     return formatTable(["ID", "NAME", "CREATED"], list.map((c: any) => [String(c.id ?? ""), c.name ?? "-", c.created_at ?? "-"]));
   };
-  withV5Options(org(checkpoint.command("create <clone-id>")))
-    .description("save the clone's current state as a checkpoint")
-    .option("--name <name>", "checkpoint name")
+  withV5Options(org(savepoint.command("create <clone-id>")))
+    .description("save the clone's current state as a savepoint")
+    .option("--name <name>", "savepoint name")
     .action(async (cloneId: string, opts: V5CommonOpts & { name?: string }) => {
-      await run(opts, cpRender, async (w) => ok(await (await clientFor(opts, deps, w, { mutating: true })).client.checkpointCreate(cloneId, opts.name)));
+      await run(opts, spRender, async (w) => ok(await (await clientFor(opts, deps, w, { mutating: true })).client.checkpointCreate(cloneId, opts.name)));
     });
-  withV5Options(org(checkpoint.command("list <clone-id>")))
-    .description("list the clone's checkpoints")
+  withV5Options(org(savepoint.command("list <clone-id>")))
+    .description("list the clone's savepoints")
     .action(async (cloneId: string, opts: V5CommonOpts) => {
-      await run(opts, cpRender, async (w) => ok(await (await clientFor(opts, deps, w)).client.checkpointList(cloneId)));
+      await run(opts, spRender, async (w) => ok(await (await clientFor(opts, deps, w)).client.checkpointList(cloneId)));
     });
-  withV5Options(org(checkpoint.command("rewind <clone-id>")))
-    .description("rewind the clone to a checkpoint (discards changes made after it)")
-    .option("--name <name|id>", "the checkpoint (required)")
+  withV5Options(org(savepoint.command("rewind <clone-id>")))
+    .description("rewind the clone to a savepoint (discards changes made after it)")
+    .option("--name <name|id>", "the savepoint (required)")
     .action(async (cloneId: string, opts: V5CommonOpts & { name: string }) => {
       await run(opts, undefined, async (w) => {
         if (!opts.name) throw validationError("--name is required", "missing_option");
@@ -652,9 +655,9 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
         return ok({ clone_id: cloneId, rewound_to: opts.name });
       });
     });
-  withV5Options(org(checkpoint.command("delete <clone-id>")))
-    .description("delete a checkpoint")
-    .option("--name <name|id>", "the checkpoint (required)")
+  withV5Options(org(savepoint.command("delete <clone-id>")))
+    .description("delete a savepoint")
+    .option("--name <name|id>", "the savepoint (required)")
     .action(async (cloneId: string, opts: V5CommonOpts & { name: string }) => {
       await run(opts, undefined, async (w) => {
         if (!opts.name) throw validationError("--name is required", "missing_option");
@@ -666,7 +669,7 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
 
   // ---- diff (E2) -----------------------------------------------------------
   withV5Options(org(dblab.command("diff <source> <target>")))
-    .description("schema diff between two branches/clones/snapshots (DBLab 5)")
+    .description("schema diff between two branches/clones/savepoints (DBLab 5)")
     .option("--include-data", "also diff row counts per table")
     .action(async (source: string, target: string, opts: V5CommonOpts & { includeData?: boolean }) => {
       await run(opts, formatDiff as (d: unknown) => string, async (w) => ok(await (await clientFor(opts, deps, w)).client.diff(source, target, !!opts.includeData)));
@@ -1543,7 +1546,8 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
     .option("--candidate <name=sql>", "repeatable inline DDL candidate (name=SQL)", (v: string, prev: string[] = []) => [...prev, v], [])
     .option("--cold-passes <n>", "cold EXPLAIN passes per candidate", "1")
     .option("--warm-passes <n>", "warm EXPLAIN passes per candidate", "3")
-    .option("--keep-checkpoints", "retain candidate checkpoints after the loop")
+    .option("--keep-savepoints", "retain candidate savepoints after the loop")
+    .option("--keep-checkpoints", "alias for --keep-savepoints")
     .option("--format <bundle-json>", "offline: render a saved evidence bundle JSON as markdown")
     .action(async (opts: V5CommonOpts & {
       clone?: string;
@@ -1554,6 +1558,7 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
       candidate?: string[];
       coldPasses: string;
       warmPasses: string;
+      keepSavepoints?: boolean;
       keepCheckpoints?: boolean;
       format?: string;
     }) => {
@@ -1642,7 +1647,7 @@ export function registerDblabV5Commands(dblab: Command, joe: Command, deps: V5Cl
           candidates,
           coldPasses,
           warmPasses,
-          keepCheckpoints: !!opts.keepCheckpoints,
+          keepCheckpoints: !!(opts.keepSavepoints || opts.keepCheckpoints),
         });
         return ok({ bundle, markdown: formatBundleMarkdown(bundle) });
       });

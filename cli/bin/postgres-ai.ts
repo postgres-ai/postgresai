@@ -43,7 +43,9 @@ import {
 import { registerMcpInstall } from "../lib/mcp-install";
 import {
   resolveDblabInstanceId,
-  createClone,
+  createCloneWithExtras,
+  parseSubcloneCount,
+  validateSavepointName,
   listClones,
   getClone,
   resetClone,
@@ -10403,9 +10405,11 @@ withOrgOptions(clone.command("create"))
   .option("--id <id>", "clone id (DBLab generates one when omitted)")
   .option("--db-user <user>", "clone DB user (required; set its password in PGAI_CLONE_DB_PASSWORD)")
   .option("--protected", "protect the clone from auto-deletion")
+  .option("--subclones <count>", "pre-create N PG18 subclones inside the new clone (1..64)")
+  .option("--savepoint <name>", "create an initial savepoint after the clone is ready")
   .option("--debug", "enable debug output")
   .option("--json", "output raw JSON")
-  .action(async (opts: DblabCmdOpts & { branch?: string; snapshot?: string; id?: string; dbUser?: string; protected?: boolean }) => {
+  .action(async (opts: DblabCmdOpts & { branch?: string; snapshot?: string; id?: string; dbUser?: string; protected?: boolean; subclones?: string; savepoint?: string }) => {
     try {
       const dbPassword = process.env.PGAI_CLONE_DB_PASSWORD;
       // The engine refuses a clone without both, so say it here rather than after a round trip.
@@ -10415,8 +10419,13 @@ withOrgOptions(clone.command("create"))
       if ((opts.dbUser && !dbPassword) || (!opts.dbUser && dbPassword)) {
         throw new Error("--db-user and PGAI_CLONE_DB_PASSWORD must be provided together");
       }
+      // Validate phase-2 flags before any network call so invalid input fails fast.
+      const subclones = opts.subclones !== undefined ? parseSubcloneCount(opts.subclones) : undefined;
+      const savepoint = opts.savepoint !== undefined ? validateSavepointName(opts.savepoint) : undefined;
       const { apiKey, apiBaseUrl, instanceId } = await resolveDblabTarget(opts.project, !!opts.debug);
-      const result = await createClone({
+      const envPollMs = process.env.PGAI_CLONE_POLL_INTERVAL_MS ? Number(process.env.PGAI_CLONE_POLL_INTERVAL_MS) : undefined;
+      const pollIntervalMs = envPollMs && Number.isFinite(envPollMs) && envPollMs > 0 ? envPollMs : undefined;
+      const result = await createCloneWithExtras({
         apiKey, apiBaseUrl, instanceId,
         cloneId: opts.id,
         branch: opts.branch,
@@ -10424,6 +10433,9 @@ withOrgOptions(clone.command("create"))
         dbUser: opts.dbUser,
         dbPassword,
         isProtected: !!opts.protected,
+        subclones,
+        savepoint,
+        pollIntervalMs,
         debug: !!opts.debug,
       });
       printResult(result, opts.json);
@@ -10651,7 +10663,7 @@ withOrgOptions(snapshot.command("destroy <snapshotId>"))
     }
   });
 
-// ---- DBLab 5: probe, checkpoints, diff, verify, branch bindings, embedded Joe
+// ---- DBLab 5: probe, savepoints, diff, verify, branch bindings, embedded Joe
 // (database-lab#823/#824/#825; lib/dblab-v5-commands). Direct engine via
 // --engine-url / DBLAB_ENGINE_URL, or the Cloud proxy via --project.
 

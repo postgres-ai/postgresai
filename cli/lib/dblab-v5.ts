@@ -14,10 +14,10 @@
  * The engine paths used here are the consolidated DBLab 5 contract:
  *
  *   POST   /admin/probe-source                            probe (models.ProposedConfig)
- *   GET    /clone/{id}/checkpoints                        list checkpoints
- *   POST   /clone/{id}/checkpoint        {name}           create
+ *   GET    /clone/{id}/checkpoints                        list savepoints
+ *   POST   /clone/{id}/checkpoint        {name}           create savepoint
  *   POST   /clone/{id}/checkpoint/{name}/rewind           rewind the clone to it
- *   DELETE /clone/{id}/checkpoint/{name}                  delete
+ *   DELETE /clone/{id}/checkpoint/{name}                  delete savepoint
  *   POST   /clone/{id}/verify-migration  {sql,max_access_exclusive_ms} migration verdicts
  *   POST   /verify-migration/analyze     {sql}            static migration analysis
  *   POST   /diff      {sourceCloneId|sourceBranch,targetCloneId|targetBranch|checkpointName,includeData} schema (+ data) diff
@@ -1644,6 +1644,22 @@ export class DblabV5Client {
     return this.transport.request("delete", `/clone/${enc(id)}/checkpoint/${enc(cp)}`, undefined, { operation: "delete checkpoint" });
   }
 
+  savepointList(cloneId: string): Promise<Checkpoint[]> {
+    return this.checkpointList(cloneId);
+  }
+
+  savepointCreate(cloneId: string, name?: string): Promise<Checkpoint> {
+    return this.checkpointCreate(cloneId, name);
+  }
+
+  savepointRewind(cloneId: string, savepoint: string): Promise<unknown> {
+    return this.checkpointRewind(cloneId, savepoint);
+  }
+
+  savepointDelete(cloneId: string, savepoint: string): Promise<unknown> {
+    return this.checkpointDelete(cloneId, savepoint);
+  }
+
   async diff(source: string, target: string, includeData = false, opts: DiffRequestOptions = {}): Promise<DiffResult> {
     const body: Record<string, unknown> = { includeData };
     let sourceLabel = source;
@@ -1676,6 +1692,10 @@ export class DblabV5Client {
       const tb = assertId("target branch", opts.targetBranch);
       body.targetBranch = tb;
       targetLabel = tb;
+    } else if (target.startsWith("savepoint:")) {
+      const cp = assertSnapshotId(target.slice("savepoint:".length));
+      body.checkpointName = cp;
+      targetLabel = cp;
     } else if (target.startsWith("checkpoint:")) {
       const cp = assertSnapshotId(target.slice("checkpoint:".length));
       body.checkpointName = cp;
