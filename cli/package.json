@@ -2,7 +2,7 @@
   "name": "postgresai",
   "mcpName": "io.github.postgres-ai/postgresai",
   "version": "0.0.0-dev.0",
-  "description": "PostgreSQL 17-19 AI agent skills (npx pgai skills), AI-native Postgres observability (ASH/wait-event telemetry, DuckDB SQL, daily checkups), and MCP server for humans and coding agents",
+  "description": "Free PostgreSQL 17-19 agent skills (npx pgai skills), database health analysis, Cliffs & Walls problem forecasting, AI-assisted RCA, DBLab/Joe thin-clone experiments, v4 Parquet/DuckDB telemetry, and MCP server",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
@@ -93,6 +93,13 @@
     "postgres-skills",
     "skills",
     "postgresql-19",
-    "duckdb"
+    "duckdb",
+    "parquet",
+    "database-health",
+    "forecasting",
+    "rca",
+    "root-cause-analysis",
+    "dblab",
+    "database-branching"
   ]
 }

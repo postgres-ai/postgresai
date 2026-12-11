@@ -4,7 +4,7 @@
 
 # PostgresAI
 
-### Free PostgreSQL 17-19 agent skills and open-source Monitoring v4
+### PostgreSQL 17-19 agent skills, database health, problem forecasting, AI RCA, and thin-clone experiments
 
 [![skills.sh](assets/badges/skills-sh.svg)](https://skills.sh/postgres-ai/postgresai)
 [![npm pgai](assets/badges/npm-pgai.svg)](https://www.npmjs.com/package/pgai)
@@ -12,10 +12,10 @@
 [![PG 17-19 checks](assets/badges/pg-checks-361.svg)](https://postgres.ai/blog/20261207-postgres-agent-skills)
 [![License](assets/badges/license-apache-2.0.svg)](LICENSE)
 
-**Standalone agent skills** for Claude Code, Codex, Cursor, OpenCode, and Google Antigravity · **Monitoring v4 (`pgai-mon`)** for Supabase, AWS RDS / Aurora, ClickHouse Managed Postgres, and self-hosted PostgreSQL
+**Free PG 17-19 agent skills** (`npx pgai skills`) · **Database health & Cliffs & Walls forecasting** · **AI-assisted RCA** · **DBLab / Joe thin-clone experiments** · **Open-source v4 Parquet + DuckDB SQL telemetry (`pgai-mon`)**
 
 [Agent skills](#free-postgresql-17-19-agent-skills) ·
-[Monitoring v4](#monitoring-v4-pgai-mon) ·
+[Telemetry v4](#monitoring-v4-pgai-mon) ·
 [MCP server](#mcp-server) ·
 [Query in SQL](#query-monitoring-in-plain-sql) ·
 [Console](https://console.postgres.ai/addorg) ·
@@ -25,6 +25,14 @@
 </div>
 
 ---
+
+PostgresAI is an AI-native PostgreSQL engineering platform for humans and coding agents (Claude Code, Codex, Cursor, OpenCode, and Google Antigravity). It works with Supabase, AWS RDS / Aurora, ClickHouse Managed Postgres, and self-hosted PostgreSQL 14-19:
+
+- **Free PostgreSQL 17-19 agent skills (`npx pgai skills`):** Modular, vendor-agnostic engineering guardrails for migrations, query tuning, schema design, production operations, testing, and core hacking. No account or extra stack required.
+- **Continuous database health analysis and Cliffs & Walls forecasting:** Automated health checks across bloat, indexes, autovacuum, queries, and settings, paired with proactive forecasting of upcoming capacity and reliability cliffs before they cause outages.
+- **AI-assisted root-cause analysis (RCA):** Prioritized Issues, Active Session History (ASH) and wait-event diagnostics, and SQL-backed investigation workflows over CLI and a 17-tool stdio MCP server.
+- **Thin-cloned database experiments (DBLab / Joe):** Provision instant, copy-on-write database clones (`npx pgai dblab deploy`) to test migrations, indexes, and query plans against production-sized data safely.
+- **Open-source v4 telemetry engine (`pgai-mon`):** One Rust binary collecting PostgreSQL metrics into Parquet (local disk or S3) with embedded DuckDB SQL querying (`npx pgai mon sql`).
 
 ## Free PostgreSQL 17-19 agent skills
 
@@ -98,7 +106,7 @@ Battle-tested in the PostgresAI team's work with [GitLab, Miro, Chewy, Suno, Sup
 
 ## Monitoring v4 (`pgai-mon`)
 
-Monitoring v4 replaces the legacy 10-service v3 stack with one Rust binary (`pgai-mon`) for metric collection, Parquet storage (local disk or S3), and plain SQL querying through embedded DuckDB, plus Active Session History (ASH) and continuous Database Health. The full Compose deployment adds supporting services for Grafana dashboards, Database Health reports, jobs, and host metrics.
+Monitoring v4 is the open-source telemetry engine behind PostgresAI database health analysis, Cliffs & Walls problem forecasting, and AI-assisted RCA. One Rust binary (`pgai-mon`) replaces the legacy 10-service v3 stack for metric collection, Parquet storage (local disk or S3), Active Session History (ASH), and plain SQL querying through embedded DuckDB. Optional Compose services add Database Health reports, scheduled jobs, host metrics, and Grafana.
 
 | | Legacy v3 (pgwatch + TSDB) | PostgresAI Monitoring v4 (`pgai-mon`) |
 |---|---|---|
@@ -223,7 +231,7 @@ This ASH query sums per-series averages over recorded samples without zero-filli
 ## Cloud vs. self-hosted
 
 - **Self-Hosted (Apache 2.0):** Run `pgai-mon`, Grafana, and the reporter on your own Linux or Docker host with no account required (`npx pgai mon local-install`). Store Parquet history on local disk or in your own S3 bucket (`PGAI_MON_STORE=s3://bucket/prefix`).
-- **PostgresAI Cloud:** Managed monitoring, continuous Database Health analysis, prioritized Issues workflow, and team Console. **Starter is $16/cluster/month** and **Scale is $512/cluster/month** ([pricing](https://postgres.ai/pricing)). Confirm your exact quote before any billed deployment.
+- **PostgresAI Cloud:** Managed v4 telemetry, continuous Database Health analysis, Cliffs & Walls problem forecasting, AI-assisted RCA, prioritized Issues workflow, DBLab / Joe thin-clone experiments, and team Console. **Starter is $16/cluster/month** and **Scale is $512/cluster/month** ([pricing](https://postgres.ai/pricing)). Confirm your exact quote before any billed deployment.
 
 ## Repository map
 

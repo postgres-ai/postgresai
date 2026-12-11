@@ -1,7 +1,7 @@
 {
   "name": "pgai",
   "version": "0.0.0-dev.0",
-  "description": "Short CLI alias for postgresai: PostgreSQL 17-19 AI agent skills (npx pgai skills), Monitoring v4 observability (ASH/DuckDB SQL), and MCP server for humans and coding agents",
+  "description": "Short CLI alias for postgresai: PG 17-19 agent skills (npx pgai skills), database health, Cliffs & Walls forecasting, AI-assisted RCA, DBLab/Joe experiments, v4 telemetry, and MCP server",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
@@ -49,7 +49,14 @@
     "postgres-skills",
     "skills",
     "postgresql-19",
-    "duckdb"
+    "duckdb",
+    "parquet",
+    "database-health",
+    "forecasting",
+    "rca",
+    "root-cause-analysis",
+    "dblab",
+    "database-branching"
   ],
   "files": [
     "dist/",
