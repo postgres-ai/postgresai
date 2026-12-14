@@ -9,7 +9,7 @@
  */
 
 import * as config from "./config";
-import { parseOrgId, type OrgScope } from "./org-scope";
+import { parseOrgId, assertHeaderSafeAlias, type OrgScope } from "./org-scope";
 
 export interface McpToolError {
   content: { type: string; text: string }[];
@@ -33,15 +33,35 @@ export interface McpOrgScopeResult {
  * stored org (if any) belongs to some previous per-org login and would silently
  * re-scope the call.
  */
-/** MCP has no --org and no alias argument, so its errors must not suggest one. */
+/** Only list_issues and view_issue take an alias (org), so org_id errors point to ids. */
 const MCP_ORG_REMEDY =
   "Call the orgs_list tool to see the available organization ids.";
 
 export function resolveMcpOrgScope(
   args: Record<string, unknown>,
   apiKey: string,
-  cfg: Pick<config.Config, "orgId">
+  cfg: Pick<config.Config, "orgId">,
+  opts: { allowAlias?: boolean } = {}
 ): McpOrgScopeResult {
+  // `org` (alias), as the CLI's --org (postgresai #543). Only the tools that
+  // opt in (list_issues, view_issue) read it; every other tool ignores it, as
+  // before. Sent as x-pgai-org; the server resolves and authorizes it.
+  if (opts.allowAlias) {
+    const alias =
+      args.org !== undefined && args.org !== null && `${args.org}`.trim() !== "" ? `${args.org}`.trim() : undefined;
+    if (alias !== undefined) {
+      const fail = (text: string): McpOrgScopeResult => ({ error: { content: [{ type: "text", text }], isError: true } });
+      const hasOrgId = args.org_id !== undefined && args.org_id !== null && `${args.org_id}`.trim() !== "";
+      if (hasOrgId) return fail("Pass either org or org_id, not both.");
+      try {
+        assertHeaderSafeAlias(alias, "org", "org_id");
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+      return { orgScope: { alias, source: "--org" } };
+    }
+  }
+
   // Validate exactly as the CLI's --org-id does. A bare Number() accepts
   // 9007199254740993 (rounding it to a DIFFERENT org), 0x10, 1e400 and -5, and
   // this value goes on the wire as x-pgai-org-id.

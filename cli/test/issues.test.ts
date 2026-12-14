@@ -1,5 +1,5 @@
 import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
-import { describeNotifyOutcome, createIssue, updateIssue, updateIssueComment, fetchIssues, fetchIssuesPage, parseContentRangeTotal, issuesPageSummary, fetchIssue, recordIssueView, cliViewVia, withVisibleHiddenFlag, issueRequestHeaders, presentIssue, issueStatusLabel, type SeenByEntry } from "../lib/issues";
+import { describeNotifyOutcome, createIssue, updateIssue, updateIssueComment, fetchIssues, fetchIssuesPage, parseContentRangeTotal, issuesPageSummary, fetchIssue, recordIssueView, cliViewVia, withVisibleHiddenFlag, issueRequestHeaders, presentIssue, issueStatusLabel, parseIssuePriorities, parseUpdatedAfter, parseIssuesSort, issuePriorityFromLabels, presentIssueListItem, type SeenByEntry } from "../lib/issues";
 
 // Mock fetch globally
 const originalFetch = globalThis.fetch;
@@ -592,9 +592,12 @@ describe("hidden issues (platform-all #562)", () => {
     globalThis.fetch = originalFetch;
   });
 
-  test("fetchIssues requests the is_hidden column", async () => {
+  test("fetchIssues requests the is_hidden column on GET /issues fallback", async () => {
     let capturedUrl = "";
-    globalThis.fetch = mock((url: string) => {
+    globalThis.fetch = mock((url: string, options?: RequestInit) => {
+      if (options?.method === "POST" && url.endsWith("/rpc/issues_list")) {
+        return Promise.resolve(new Response(JSON.stringify({ code: "PGRST202" }), { status: 404 }));
+      }
       capturedUrl = url;
       return Promise.resolve(
         new Response(JSON.stringify([]), {
@@ -664,12 +667,12 @@ describe("hidden issues (platform-all #562)", () => {
     expect(issue?.is_hidden).toBe(true);
   });
 
-  test("--hidden-only filters server-side, and is absent otherwise", async () => {
-    const urls: string[] = [];
-    globalThis.fetch = mock((url: string) => {
-      urls.push(url);
+  test("--hidden-only filters server-side, and is false otherwise", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = mock((_url: string, options?: RequestInit) => {
+      bodies.push(JSON.parse(String(options?.body)));
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify({ items: [], total: 0 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         })
@@ -679,8 +682,8 @@ describe("hidden issues (platform-all #562)", () => {
     await fetchIssues({ apiKey: "k", apiBaseUrl: "https://api.example.com", hiddenOnly: true });
     await fetchIssues({ apiKey: "k", apiBaseUrl: "https://api.example.com" });
 
-    expect(new URL(urls[0]!).searchParams.get("is_hidden")).toBe("eq.true");
-    expect(new URL(urls[1]!).searchParams.has("is_hidden")).toBe(false);
+    expect(bodies[0]?.p_hidden_only).toBe(true);
+    expect(bodies[1]?.p_hidden_only).toBe(false);
   });
 
   test("withVisibleHiddenFlag keeps the flag only when true", () => {
@@ -725,7 +728,7 @@ describe("hidden-issue opt-in header (default-exclude)", () => {
     globalThis.fetch = mock((_url: string, options: RequestInit) => {
       captured = options.headers as Record<string, string>;
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify({ items: [], total: 0 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         })
@@ -899,15 +902,44 @@ describe("issues list paging: total and page summary", () => {
     globalThis.fetch = originalFetch;
   });
 
-  const respond = (body: unknown, status: number, contentRange?: string) => {
-    let captured: { url: string; headers: Record<string, string> } = { url: "", headers: {} };
+  const respondRpc = (body: unknown, status = 200) => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | null }> = [];
     globalThis.fetch = mock((url: string, options: RequestInit) => {
-      captured = { url, headers: options.headers as Record<string, string> };
+      calls.push({
+        url,
+        method: options.method ?? "GET",
+        headers: (options.headers as Record<string, string>) ?? {},
+        body: options.body ? JSON.parse(String(options.body)) : null,
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    }) as unknown as typeof fetch;
+    return calls;
+  };
+
+  /** Serves 404 for POST /rpc/issues_list (older server) and `body` for GET /issues. */
+  const respondFallback = (body: unknown, status: number, contentRange?: string) => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    globalThis.fetch = mock((url: string, options: RequestInit) => {
+      const method = options.method ?? "GET";
+      calls.push({ url, method, headers: (options.headers as Record<string, string>) ?? {} });
+      if (method === "POST" && url.endsWith("/rpc/issues_list")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: "PGRST202", message: "Could not find the function v1.issues_list" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (contentRange) headers["Content-Range"] = contentRange;
       return Promise.resolve(new Response(JSON.stringify(body), { status, headers }));
     }) as unknown as typeof fetch;
-    return () => captured;
+    return calls;
   };
 
   test("parseContentRangeTotal reads the total and nothing else", () => {
@@ -919,37 +951,197 @@ describe("issues list paging: total and page summary", () => {
     expect(parseContentRangeTotal(null)).toBeNull();
   });
 
-  test("fetchIssuesPage asks for 50 rows and the count in one Prefer header", async () => {
-    const captured = respond([{ id: "a" }], 200, "0-0/43");
-    const page = await fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" });
-    expect(new URL(captured().url).searchParams.get("limit")).toBe("50");
-    expect(captured().headers.Prefer).toBe("return=representation, count=exact");
-    // The hidden-issue opt-in is untouched.
-    expect(captured().headers["x-pgai-include-hidden"]).toBe("true");
+  test("fetchIssuesPage uses POST /rpc/issues_list with default params and no count=exact", async () => {
+    const calls = respondRpc({ items: [{ id: "a" }], total: 43 });
+    const page = await fetchIssuesPage({
+      apiKey: "k",
+      apiBaseUrl: "https://api.example.com/",
+      orgScope: { alias: "acme", source: "--org" },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.example.com/rpc/issues_list");
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.headers["Content-Type"]).toBe("application/json");
+    expect(calls[0]!.headers["access-token"]).toBe("k");
+    expect(calls[0]!.headers["x-pgai-include-hidden"]).toBe("true");
+    expect(calls[0]!.headers["x-pgai-org"]).toBe("acme");
+    expect(calls[0]!.headers.Prefer).toBe("return=representation");
+    expect(calls[0]!.body).toEqual({
+      p_org_id: null,
+      p_status: null,
+      p_hidden_only: false,
+      p_priorities: null,
+      p_updated_after: null,
+      p_sort: "id",
+      p_limit: 50,
+      p_offset: 0,
+      p_include_count: true,
+    });
     expect(page).toEqual({ items: [{ id: "a" }] as any, offset: 0, total: 43 });
   });
 
-  test("fetchIssuesPage turns a 416 for an offset past the end into an empty page", async () => {
-    respond({ code: "PGRST103", message: "Requested range not satisfiable" }, 416, "*/43");
+  test("fetchIssuesPage sends exact RPC JSON params for all filters, sort, status, orgId, and paging", async () => {
+    const calls = respondRpc({ items: [], total: 12 });
+    const pageOpen = await fetchIssuesPage({
+      apiKey: "k",
+      apiBaseUrl: "https://api.example.com",
+      orgId: 42,
+      status: "open",
+      hiddenOnly: true,
+      priorities: ["P1", "P2"],
+      updatedAfter: "2026-11-27T09:00:00.123456+00:00",
+      sort: "updated",
+      limit: 25,
+      offset: 50,
+    });
+    expect(calls[0]!.body).toEqual({
+      p_org_id: 42,
+      p_status: 0,
+      p_hidden_only: true,
+      p_priorities: ["P1", "P2"],
+      p_updated_after: "2026-11-27T09:00:00.123456+00:00",
+      p_sort: "updated",
+      p_limit: 25,
+      p_offset: 50,
+      p_include_count: true,
+    });
+    expect(pageOpen).toEqual({ items: [], offset: 50, total: 12 });
+
+    await fetchIssuesPage({
+      apiKey: "k",
+      apiBaseUrl: "https://api.example.com",
+      orgId: 0,
+      status: "closed",
+      priorities: [],
+      sort: "id",
+    });
+    expect(calls[1]!.body).toEqual({
+      p_org_id: 0,
+      p_status: 1,
+      p_hidden_only: false,
+      p_priorities: null,
+      p_updated_after: null,
+      p_sort: "id",
+      p_limit: 50,
+      p_offset: 0,
+      p_include_count: true,
+    });
+  });
+
+  test("fetchIssuesPage handles empty-page total and null total from RPC", async () => {
+    respondRpc({ items: [], total: 0 });
+    expect(await fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+    });
+
+    respondRpc({ items: [], total: null });
+    expect(await fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).toEqual({
+      items: [],
+      offset: 0,
+      total: null,
+    });
+  });
+
+  test("fetchIssuesPage rejects a malformed 200 RPC payload", async () => {
+    respondRpc([]);
+    await expect(fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).rejects.toThrow(
+      /Failed to parse issues response/
+    );
+
+    respondRpc({ total: 5 });
+    await expect(fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).rejects.toThrow(
+      /Failed to parse issues response/
+    );
+  });
+
+  test("fetchIssuesPage debug logging masks access-token", async () => {
+    respondRpc({ items: [], total: 0 });
+    const logs: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    try {
+      await fetchIssuesPage({
+        apiKey: "pai_secret_token_value_1234567890",
+        apiBaseUrl: "https://api.example.com",
+        debug: true,
+      });
+    } finally {
+      console.error = origError;
+    }
+    const joined = logs.join("\n");
+    expect(joined).toContain("/rpc/issues_list");
+    expect(joined).not.toContain("pai_secret_token_value_1234567890");
+  });
+
+  test("fetchIssuesPage falls back to GET /issues on 404 (older server) including case-insensitive priority or=", async () => {
+    const calls = respondFallback([{ id: "a" }], 200, "0-0/43");
+    const page = await fetchIssuesPage({
+      apiKey: "k",
+      apiBaseUrl: "https://api.example.com",
+      orgId: 7,
+      status: "open",
+      hiddenOnly: true,
+      priorities: ["P1", "P2"],
+      updatedAfter: "2026-11-27T09:00:00.123456+00:00",
+      sort: "updated",
+      limit: 50,
+      offset: 0,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.url).toBe("https://api.example.com/rpc/issues_list");
+    expect(calls[1]!.method).toBe("GET");
+    const q = new URL(calls[1]!.url).searchParams;
+    expect(q.get("limit")).toBe("50");
+    expect(q.get("offset")).toBe("0");
+    expect(q.get("org_id")).toBe("eq.7");
+    expect(q.get("status")).toBe("eq.0");
+    expect(q.get("is_hidden")).toBe("eq.true");
+    expect(q.get("updated_at")).toBe("gt.2026-11-27T09:00:00.123456+00:00");
+    expect(q.get("order")).toBe("updated_at.desc,id.desc");
+    expect(q.get("or")).toBe(
+      '(labels.cs.[{"name":"P1"}],labels.cs.[{"name":"p1"}],labels.cs.[{"name":"P2"}],labels.cs.[{"name":"p2"}])'
+    );
+    expect(calls[1]!.headers.Prefer).toBe("return=representation, count=exact");
+    expect(calls[1]!.headers["x-pgai-include-hidden"]).toBe("true");
+    expect(page).toEqual({ items: [{ id: "a" }] as any, offset: 0, total: 43 });
+  });
+
+  test("fetchIssuesPage does NOT fall back on non-404 RPC errors (401, 403, 500)", async () => {
+    for (const status of [401, 403, 500]) {
+      const calls = respondRpc({ message: `err ${status}` }, status);
+      await expect(fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).rejects.toThrow(
+        /Failed to fetch issues/
+      );
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  test("fetchIssuesPage turns a 416 for an offset past the end into an empty page on GET /issues fallback", async () => {
+    respondFallback({ code: "PGRST103", message: "Requested range not satisfiable" }, 416, "*/43");
     const page = await fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com", offset: 60 });
     expect(page).toEqual({ items: [], offset: 60, total: 43 });
   });
 
-  test("fetchIssuesPage keeps a 416 that is not about the offset an error", async () => {
-    respond({ message: "range" }, 416);
+  test("fetchIssuesPage keeps a 416 that is not about the offset an error on GET /issues fallback", async () => {
+    respondFallback({ message: "range" }, 416);
     await expect(fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).rejects.toThrow(/Failed to fetch issues/);
-    respond({ message: "range" }, 416, "*/43");
+    respondFallback({ message: "range" }, 416, "*/43");
     await expect(fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com", offset: 10 })).rejects.toThrow(/Failed to fetch issues/);
   });
 
-  test("fetchIssuesPage gives a null total when the server sends none", async () => {
-    respond([], 200);
+  test("fetchIssuesPage gives a null total when the fallback server sends no Content-Range", async () => {
+    respondFallback([], 200);
     const page = await fetchIssuesPage({ apiKey: "k", apiBaseUrl: "https://api.example.com" });
     expect(page.total).toBeNull();
   });
 
   test("fetchIssues still returns the bare array", async () => {
-    respond([{ id: "a" }], 200, "0-0/1");
+    respondRpc({ items: [{ id: "a" }], total: 1 });
     expect(await fetchIssues({ apiKey: "k", apiBaseUrl: "https://api.example.com" })).toEqual([{ id: "a" }] as any);
   });
 
@@ -969,7 +1161,14 @@ describe("issues list paging: total and page summary", () => {
       "Showing none of 120 open issues: --offset 200 is past the end."
     );
     expect(issuesPageSummary({ shown: 0, offset: 0, total: 0, status: "open" })).toBe("No open issues.");
-    // An empty page that is not past the end (--limit 0) is not blamed on the offset.
+    // The filters are named, so "no match" does not read as "no issues".
+    expect(issuesPageSummary({ shown: 0, offset: 0, total: 0, status: "open", priorities: ["P1", "P2"] })).toBe(
+      "No open P1/P2 issues."
+    );
+    expect(issuesPageSummary({ shown: 3, offset: 0, total: 3, priorities: ["P1"], updatedAfter: "2026-11-01T00:00:00Z" })).toBe(
+      "Showing 1–3 of 3 P1 issues updated after 2026-11-01T00:00:00Z."
+    );
+    // An empty page that is not past the end is not blamed on the offset.
     expect(issuesPageSummary({ shown: 0, offset: 0, total: 43, status: "open" })).toBe("Showing none of 43 open issues.");
     expect(issuesPageSummary({ shown: 3, offset: 0, total: 3, status: "open", hiddenOnly: true })).toBe(
       "Showing 1–3 of 3 hidden open issues."
@@ -978,5 +1177,66 @@ describe("issues list paging: total and page summary", () => {
     expect(issuesPageSummary({ shown: 50, offset: 0, total: 120 }, (n, v) => `${n}=${v}`)).toBe(
       "Showing 1–50 of 120 issues. Use offset=50 for the next page, or limit=120 for all."
     );
+  });
+});
+
+describe("list filters and list rows (postgresai #543)", () => {
+  test("parseIssuePriorities", () => {
+    expect(parseIssuePriorities("p1, P2,P2")).toEqual(["P1", "P2"]);
+    expect(parseIssuePriorities(["P3"])).toEqual(["P3"]);
+    expect(() => parseIssuePriorities("")).toThrow("priority must list P1, P2 or P3");
+    expect(() => parseIssuePriorities("P1,urgent")).toThrow("not 'URGENT'");
+  });
+
+  test("parseUpdatedAfter sends a time with an offset unchanged, microseconds kept", () => {
+    // PostgREST gives microseconds; cutting them to milliseconds would make
+    // gt.<an issue's updated_at> match that issue again.
+    expect(parseUpdatedAfter("2026-11-27T09:00:00.123456+00:00", "updated-after")).toBe("2026-11-27T09:00:00.123456+00:00");
+    expect(parseUpdatedAfter("2026-11-01T09:00:00-05:30", "updated-after")).toBe("2026-11-01T09:00:00-05:30");
+    expect(parseUpdatedAfter("2026-11-01T09:00:00+15:59", "updated-after")).toBe("2026-11-01T09:00:00+15:59");
+    expect(parseUpdatedAfter("2026-11-01T09:00:00Z", "updated-after")).toBe("2026-11-01T09:00:00Z");
+  });
+
+  test("parseUpdatedAfter: a bare date is midnight UTC; a time without an offset is UTC", () => {
+    expect(parseUpdatedAfter("2026-11-01", "updated-after")).toBe("2026-11-01T00:00:00Z");
+    expect(parseUpdatedAfter("2026-11-01T10:00", "updated-after")).toBe("2026-11-01T10:00Z");
+    expect(parseUpdatedAfter(" 2026-11-01T10:00:05.5 ", "updated-after")).toBe("2026-11-01T10:00:05.5Z");
+  });
+
+  test("parseUpdatedAfter refuses anything but a full ISO date or time", () => {
+    for (const bad of [
+      "5", "yesterday", "", "2026-13-45", "2026-02-30", "2026-11-01 junk 10:00", "2026-11-01T25:00",
+      "2026-11-01T10:61", "2026-11-01Z", "2026-11-01T10:00+5", "2026-11-01T10:00:00.123456+00:00x",
+      "2026-11-01T10:00:00+16:00", "2026-11-01T10:00:00-23:00", // Postgres takes offsets up to ±15:59
+    ]) {
+      expect(() => parseUpdatedAfter(bad, "updated-after")).toThrow("ISO date");
+    }
+  });
+
+  test("parseIssuesSort", () => {
+    expect(parseIssuesSort("Updated")).toBe("updated");
+    expect(parseIssuesSort("id")).toBe("id");
+    expect(() => parseIssuesSort("created")).toThrow("sort must be id or updated");
+  });
+
+  test("issuePriorityFromLabels picks the most urgent P label in any letter case", () => {
+    expect(issuePriorityFromLabels([{ name: "P3" }, { name: "P1" }])).toBe("P1");
+    expect(issuePriorityFromLabels([{ name: "p2" }, { name: "p1" }])).toBe("P1");
+    expect(issuePriorityFromLabels([{ name: " p2 " }])).toBe("P2");
+    expect(issuePriorityFromLabels([{ name: "indexes" }])).toBeNull();
+    expect(issuePriorityFromLabels(null)).toBeNull();
+    expect(issuePriorityFromLabels(["P2"])).toBe("P2");
+    expect(issuePriorityFromLabels(["p3"])).toBe("P3");
+  });
+
+  test("presentIssueListItem: label names, priority, status word, no is_hidden=false", () => {
+    const row = presentIssueListItem({
+      id: "a", title: "T", status: 0, created_at: "c", updated_at: "u", project_id: null, comment_count: 0,
+      labels: [{ id: "x", name: "P2", color: "#000" }], is_hidden: false,
+    });
+    expect(row).toEqual({
+      id: "a", title: "T", status: "open", priority: "P2", labels: ["P2"], created_at: "c", updated_at: "u",
+      project_id: null, comment_count: 0,
+    } as any);
   });
 });

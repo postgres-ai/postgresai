@@ -131,7 +131,119 @@ export interface IssueComment {
   data: unknown | null;
 }
 
-export type IssueListItem = Pick<Issue, "id" | "title" | "status" | "created_at" | "is_hidden">;
+export type IssueListItem = Pick<
+  Issue,
+  "id" | "title" | "status" | "created_at" | "updated_at" | "project_id" | "comment_count" | "is_hidden"
+> & {
+  /** v1.issues.labels: [{id, name, color}] from the issue's labels. */
+  labels?: IssueLabel[] | null;
+};
+
+/** One entry of v1.issues.labels (public.get_issue_labels). */
+export interface IssueLabel {
+  id?: string;
+  name: string;
+  color?: string;
+}
+
+/**
+ * The issue's priority from its labels: the most urgent of P1, P2, P3, or
+ * null (postgresai #543). CheckupLoop issues get their P label from the bot
+ * when published.
+ */
+export function issuePriorityFromLabels(labels: unknown): IssuePriority | null {
+  if (!Array.isArray(labels)) return null;
+  const names = new Set(
+    labels.map((l) =>
+      (l && typeof l === "object" ? String((l as IssueLabel).name ?? "") : String(l)).trim().toUpperCase()
+    )
+  );
+  return ISSUE_PRIORITIES.find((p) => names.has(p)) ?? null;
+}
+
+/**
+ * A list row as `issues list` and `list_issues` print it: label names instead
+ * of label objects, and the priority read from them.
+ */
+export function presentIssueListItem(row: IssueListItem) {
+  const labels = Array.isArray(row.labels)
+    ? row.labels.map((l) => (l && typeof l === "object" ? String(l.name) : String(l)))
+    : [];
+  return presentIssue({
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    priority: issuePriorityFromLabels(row.labels),
+    labels,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    project_id: row.project_id,
+    comment_count: row.comment_count,
+    is_hidden: row.is_hidden,
+  });
+}
+
+export const ISSUE_PRIORITIES = ["P1", "P2", "P3"] as const;
+export type IssuePriority = (typeof ISSUE_PRIORITIES)[number];
+
+/**
+ * "P1,p2" or ["P1","P2"] -> ["P1","P2"]. Throws on anything else, before any
+ * request is sent (postgresai #543).
+ */
+export function parseIssuePriorities(value: string | string[]): IssuePriority[] {
+  const parts = (Array.isArray(value) ? value : value.split(","))
+    .map((v) => String(v).trim().toUpperCase())
+    .filter((v) => v !== "");
+  if (parts.length === 0) throw new Error("priority must list P1, P2 or P3");
+  for (const p of parts) {
+    if (!(ISSUE_PRIORITIES as readonly string[]).includes(p)) {
+      throw new Error(`priority must be P1, P2 or P3, not '${p}'`);
+    }
+  }
+  return [...new Set(parts)] as IssuePriority[];
+}
+
+const UPDATED_AFTER_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Check an updated-after value and return what to send (postgresai #543).
+ * `name` is the argument name for the error: "updated-after" for the CLI,
+ * "updated_after" for MCP.
+ * A time with an offset goes out unchanged. PostgREST gives microseconds, and
+ * a rounded value would match that issue again.
+ * A bare date is midnight UTC. A time without an offset is UTC.
+ * Any other value throws before a request is sent.
+ * This filter cannot watch for changes: a newly published issue keeps its
+ * creation time as updated_at, and a new comment does not change updated_at.
+ */
+export function parseUpdatedAfter(value: string, name: string): string {
+  const raw = String(value).trim();
+  const fail = () =>
+    new Error(
+      `${name} must be an ISO date or time, e.g. 2026-11-01 or 2026-11-01T09:00:00Z (no offset = UTC), not '${raw}'`
+    );
+  const m = UPDATED_AFTER_RE.exec(raw);
+  if (!m) throw fail();
+  const [, y, mo, d, hh, mi, ss, offset] = m;
+  const day = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d)));
+  if (day.getUTCFullYear() !== Number(y) || day.getUTCMonth() !== Number(mo) - 1 || day.getUTCDate() !== Number(d)) {
+    throw fail();
+  }
+  if (hh !== undefined && (Number(hh) > 23 || Number(mi) > 59 || (ss !== undefined && Number(ss) > 59))) throw fail();
+  // Postgres takes UTC offsets up to ±15:59.
+  if (offset !== undefined && (Number(offset.slice(1, 3)) > 15 || Number(offset.slice(4, 6)) > 59)) throw fail();
+  if (hh === undefined) return `${raw}T00:00:00Z`;
+  return offset === undefined ? `${raw}Z` : raw;
+}
+
+export type IssuesSort = "id" | "updated";
+
+export function parseIssuesSort(value: string): IssuesSort {
+  const v = String(value).trim().toLowerCase();
+  if (v === "id" || v === "updated") return v;
+  throw new Error(`sort must be id or updated, not '${value}'`);
+}
 
 export type IssueDetail = Pick<Issue, "id" | "title" | "description" | "status" | "created_at" | "author_display_name" | "is_hidden"> & {
   action_items: IssueActionItemSummary[];
@@ -195,6 +307,12 @@ export interface FetchIssuesParams {
   limit?: number;
   offset?: number;
   hiddenOnly?: boolean;
+  /** Only issues with one of these P labels (postgresai #543). */
+  priorities?: IssuePriority[];
+  /** Only issues updated after this time (ISO; see parseUpdatedAfter). */
+  updatedAfter?: string;
+  /** "id" (default, newest created first) or "updated" (last updated first). */
+  sort?: IssuesSort;
   debug?: boolean;
 }
 
@@ -225,16 +343,28 @@ export function parseContentRangeTotal(header: string | null): number | null {
  * The line that tells the caller where this page sits in the whole list, so
  * a short page is never mistaken for the complete list:
  * "Showing 1–50 of 120 open issues. Use --offset 50 for the next page, or
- * --limit 120 for all." `option` renders a parameter for the caller's
- * surface (CLI flag or MCP argument). Null when the total is unknown.
+ * --limit 120 for all." The line names every filter ("No open P1/P2
+ * issues."), so no match does not read as no issues. `option` renders a
+ * parameter for the caller's surface (CLI flag or MCP argument). Null when
+ * the total is unknown.
  */
 export function issuesPageSummary(
-  page: { shown: number; offset: number; total: number | null; status?: "open" | "closed"; hiddenOnly?: boolean },
+  page: {
+    shown: number;
+    offset: number;
+    total: number | null;
+    status?: "open" | "closed";
+    hiddenOnly?: boolean;
+    priorities?: IssuePriority[];
+    updatedAfter?: string;
+  },
   option: (name: "offset" | "limit", value: number) => string = (name, value) => `--${name} ${value}`
 ): string | null {
-  const { shown, offset, total, status, hiddenOnly } = page;
+  const { shown, offset, total, status, hiddenOnly, priorities, updatedAfter } = page;
   if (total === null) return null;
-  const noun = [hiddenOnly ? "hidden" : "", status ?? "", "issues"].filter(Boolean).join(" ");
+  const noun =
+    [hiddenOnly ? "hidden" : "", status ?? "", (priorities ?? []).join("/"), "issues"].filter(Boolean).join(" ") +
+    (updatedAfter ? ` updated after ${updatedAfter}` : "");
   if (total === 0) return `No ${noun}.`;
   if (shown === 0 && offset >= total) {
     return `Showing none of ${total} ${noun}: ${option("offset", offset)} is past the end.`;
@@ -249,25 +379,101 @@ export function issuesPageSummary(
   return line;
 }
 
+/** The columns `issues list` asks for (postgresai #543: updated_at, labels, project_id, comment_count). */
+const ISSUE_LIST_COLUMNS = "id,title,status,created_at,updated_at,labels,project_id,comment_count,is_hidden";
+
 export async function fetchIssues(params: FetchIssuesParams): Promise<IssueListItem[]> {
   return (await fetchIssuesPage(params)).items;
 }
 
 /** One page of issues plus the total matching the filters. */
 export async function fetchIssuesPage(params: FetchIssuesParams): Promise<IssuesPage> {
-  const { apiKey, apiBaseUrl, orgScope, orgId, status, limit = DEFAULT_ISSUES_LIMIT, offset = 0, hiddenOnly, debug } = params;
+  const { apiKey, apiBaseUrl, orgScope, orgId, status, hiddenOnly, priorities, updatedAfter, sort, debug } = params;
   if (!apiKey) {
     throw new Error("API key is required");
   }
+  // v1.issues_list answers 400 for a limit outside 1..500 or a negative
+  // offset, so send values in that range. A value that is not a number gets
+  // the default.
+  const requestedLimit = Math.trunc(params.limit ?? DEFAULT_ISSUES_LIMIT);
+  const limit = Number.isNaN(requestedLimit)
+    ? DEFAULT_ISSUES_LIMIT
+    : Math.min(Math.max(requestedLimit, 1), MAX_ISSUES_PER_REQUEST);
+  const offset = Number.isFinite(params.offset) ? Math.max(Math.trunc(params.offset!), 0) : 0;
 
   const base = normalizeBaseUrl(apiBaseUrl);
+
+  // Try the indexed POST /rpc/issues_list endpoint first (platform-all #1375),
+  // which returns { items, total } using Index Only Scan without PostgREST's
+  // count=exact overhead. On 404 (older server without the RPC), transparently
+  // fall back to GET /issues below.
+  const rpcUrl = `${base}/rpc/issues_list`;
+  const rpcHeaders: Record<string, string> = {
+    ...issueRequestHeaders(apiKey, orgScope),
+    "Content-Type": "application/json",
+  };
+  const rpcBody = JSON.stringify({
+    p_org_id: typeof orgId === "number" ? orgId : null,
+    p_status: status === "open" ? IssueStatus.OPEN : status === "closed" ? IssueStatus.CLOSED : null,
+    p_hidden_only: Boolean(hiddenOnly),
+    p_priorities: priorities && priorities.length > 0 ? priorities : null,
+    p_updated_after: updatedAfter || null,
+    p_sort: sort === "updated" ? "updated" : "id",
+    p_limit: limit,
+    p_offset: offset,
+    p_include_count: true,
+  });
+
+  if (debug) {
+    const debugHeaders: Record<string, string> = { ...rpcHeaders, "access-token": maskSecret(apiKey) };
+    console.error(`Debug: Resolved API base URL: ${base}`);
+    console.error(`Debug: POST URL: ${rpcUrl}`);
+    console.error(`Debug: Auth scheme: access-token`);
+    console.error(`Debug: Request headers: ${JSON.stringify(debugHeaders)}`);
+    console.error(`Debug: Request body: ${rpcBody}`);
+  }
+
+  const rpcResponse = await fetch(rpcUrl, {
+    method: "POST",
+    headers: rpcHeaders,
+    body: rpcBody,
+  });
+  const rpcData = await rpcResponse.text();
+
+  if (debug) {
+    console.error(`Debug: Response status: ${rpcResponse.status}`);
+    console.error(`Debug: Response headers: ${JSON.stringify(Object.fromEntries(rpcResponse.headers.entries()))}`);
+  }
+
+  if (rpcResponse.ok) {
+    try {
+      const parsed = JSON.parse(rpcData);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) {
+        throw new Error("unexpected shape");
+      }
+      const total = typeof parsed.total === "number" && Number.isFinite(parsed.total) ? parsed.total : null;
+      return { items: parsed.items as IssueListItem[], offset, total };
+    } catch {
+      throw new Error(`Failed to parse issues response: ${rpcData}`);
+    }
+  }
+
+  if (rpcResponse.status !== 404) {
+    throw new Error(formatHttpError("Failed to fetch issues", rpcResponse.status, rpcData));
+  }
+
+  if (debug) {
+    console.error(`Debug: POST /rpc/issues_list returned 404; falling back to GET /issues`);
+  }
+
+  // Fallback for older servers without v1.issues_list RPC: GET /issues.
   const url = new URL(`${base}/issues`);
   // is_hidden is assumed present on v1.issues (platform migration
   // 20260803_issue_hidden_flag, on main since 2026-08-06). There is no
   // capability probe: against an endpoint older than that, PostgREST answers
   // 42703 and `issues list` fails outright rather than just losing the flag.
-  url.searchParams.set("select", "id,title,status,created_at,is_hidden");
-  url.searchParams.set("order", "id.desc");
+  url.searchParams.set("select", ISSUE_LIST_COLUMNS);
+  url.searchParams.set("order", sort === "updated" ? "updated_at.desc,id.desc" : "id.desc");
   url.searchParams.set("limit", String(limit));
   url.searchParams.set("offset", String(offset));
   if (typeof orgId === "number") {
@@ -282,6 +488,17 @@ export async function fetchIssuesPage(params: FetchIssuesParams): Promise<Issues
     url.searchParams.set("status", "eq.0");
   } else if (status === "closed") {
     url.searchParams.set("status", "eq.1");
+  }
+  if (updatedAfter) {
+    url.searchParams.set("updated_at", `gt.${updatedAfter}`);
+  }
+  if (priorities && priorities.length > 0) {
+    // labels is a jsonb array of {id, name, color}: containment matches a
+    // label by name. Orgs may use lowercase p1/p2/p3 labels (platform-all #1340),
+    // so match both upper and lower case for each requested priority.
+    const has = (name: string) => `labels.cs.[{"name":"${name}"}]`;
+    const clauses = priorities.flatMap((p) => [has(p), has(p.toLowerCase())]);
+    url.searchParams.set("or", `(${clauses.join(",")})`);
   }
 
   const headers: Record<string, string> = issueRequestHeaders(apiKey, orgScope);
@@ -302,13 +519,13 @@ export async function fetchIssuesPage(params: FetchIssuesParams): Promise<Issues
     method: "GET",
     headers,
   });
+  const data = await response.text();
 
   if (debug) {
     console.error(`Debug: Response status: ${response.status}`);
     console.error(`Debug: Response headers: ${JSON.stringify(Object.fromEntries(response.headers.entries()))}`);
   }
 
-  const data = await response.text();
   const total = parseContentRangeTotal(response.headers.get("content-range"));
 
   // With count=exact, PostgREST answers an offset past the last row with 416

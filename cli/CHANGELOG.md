@@ -21,6 +21,19 @@
 
 ### Added
 
+- For AI agents that watch issues (https://gitlab.com/postgres-ai/postgresai/-/work_items/543): `pgai issues list`
+  and MCP `list_issues` rows now carry `priority` (P1, P2, P3 or null, read from the issue's P labels), `labels`
+  (names), `updated_at`, `project_id` and `comment_count`. New filters: `--priority P1,P2` (any of the listed P
+  labels; `priority` shows the most urgent one), `--updated-after <ISO time>` (no offset = UTC; a value with an offset
+  is sent unchanged) and `--sort updated` (last updated first; the default order is unchanged); MCP `priority`,
+  `updated_after`, `sort`. `--updated-after` is not a watch method: a newly published issue keeps its creation time
+  and new comments do not change `updated_at`; to watch, list without it and compare `updated_at` and
+  `comment_count` per id. MCP `list_issues` and `view_issue` accept `org` (alias), as `--org`; other tools ignore it.
+  Listing never marks an issue as seen. The page line names the active filters ("No open P1/P2 issues.").
+  The list calls `POST /rpc/issues_list` (https://gitlab.com/postgres-ai/platform-all/-/merge_requests/1680); on a
+  404 it uses `GET /issues`. A limit above 500 asks for 500, below 1 for 1; a negative offset asks for 0.
+  The postgresai skill offers to keep watching the organization's issues after the first report.
+
 - Offline EXPLAIN plan insights via `pgai plan analyze` (and offline MCP tool `analyze_explain_plan`), `pgprism` diagnostics/timing/buffers and `--llm` Markdown output in `pgai joe explain|plan|result`, and `pgai joe add-query` (plus MCP tools `joe_add_query`, `joe_explain`, `joe_result`, tagging `context.source` as `cli` or `agent`); `joe add-query` / `joe_add_query` requires the [platform-all migration](https://gitlab.com/postgres-ai/platform-all/-/merge_requests/1622) `api/` release.
 - DBLab 5 CLI surface (https://gitlab.com/postgres-ai/database-lab/-/work_items/823,
   https://gitlab.com/postgres-ai/database-lab/-/work_items/824, https://gitlab.com/postgres-ai/database-lab/-/work_items/825):

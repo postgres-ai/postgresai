@@ -31,6 +31,12 @@ import {
   createActionItem,
   updateActionItem,
   presentIssue,
+  presentIssueListItem,
+  parseIssuePriorities,
+  parseUpdatedAfter,
+  parseIssuesSort,
+  type IssuePriority,
+  type IssuesSort,
   type ConfigChange,
 } from "./issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, parseFlexibleDate, ReportKindUnsupportedError, type ReportKind } from "./reports";
@@ -93,6 +99,12 @@ const ORG_ID_TOOL_PROPERTY = {
     description:
       "Organization ID. Optional with a per-organization token (uses the stored org); REQUIRED with a global token, which can reach every organization the user belongs to and will not assume one. Use orgs_list / `pgai orgs` to discover valid values.",
   },
+} as const;
+
+/** The org by alias, as the CLI's --org (postgresai #543). list_issues and view_issue only. */
+const ORG_ALIAS_TOOL_PROPERTY = {
+  type: "string",
+  description: "Organization alias, as in the Console URL and `pgai --org` (use this or org_id, not both).",
 } as const;
 
 export interface McpToolRequest {
@@ -475,7 +487,7 @@ export async function handleToolCall(
       // Under a global token org_id is REQUIRED with no silent cfg fallback
       // (issue #250): a default that spans every org the user can reach is
       // exactly how content lands in the wrong organization.
-      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      const scope = resolveMcpOrgScope(args, apiKey, cfg, { allowAlias: true });
       if (scope.error) return scope.error;
       const orgId = scope.orgId;
       const statusArg = args.status ? String(args.status) : undefined;
@@ -485,19 +497,33 @@ export async function handleToolCall(
       const limit = args.limit !== undefined ? Number(args.limit) : undefined;
       const offset = args.offset !== undefined ? Number(args.offset) : undefined;
       const hiddenOnly = Boolean(args.hidden_only);
-      // Staff-only in effect, mirroring `issues list --hidden-only`: fetchIssuesPage
-      // adds the server-side is_hidden=eq.true filter, which returns nothing for
-      // a non-staff key (hidden rows are filtered out for them upstream anyway).
-      const page = await fetchIssuesPage({ apiKey, apiBaseUrl, orgId, orgScope: scope.orgScope, status, limit, offset, hiddenOnly, debug });
-      // Same "render is_hidden only when true" rule as `issues list`: a non-staff
-      // MCP client can only ever get is_hidden=false, and emitting that false would
-      // itself disclose the hidden-issue mechanism. Drop it unless it is true.
-      const trimmed = page.items.map((issue) => presentIssue(issue));
+      // List filters (#543), checked before any request as in `issues list`.
+      let priorities: IssuePriority[] | undefined;
+      let updatedAfter: string | undefined;
+      let sort: IssuesSort | undefined;
+      try {
+        if (args.priority !== undefined && args.priority !== null) {
+          priorities = parseIssuePriorities(Array.isArray(args.priority) ? args.priority.map(String) : String(args.priority));
+        }
+        if (args.updated_after !== undefined && args.updated_after !== null) updatedAfter = parseUpdatedAfter(String(args.updated_after), "updated_after");
+        if (args.sort !== undefined && args.sort !== null) sort = parseIssuesSort(String(args.sort));
+      } catch (err) {
+        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+      }
+      // Staff-only in effect, as `issues list --hidden-only`: fetchIssuesPage
+      // asks the server for hidden rows only (p_hidden_only, or is_hidden=eq.true
+      // on the GET /issues fallback). A non-staff key gets no rows.
+      const page = await fetchIssuesPage({ apiKey, apiBaseUrl, orgId, orgScope: scope.orgScope, status, limit, offset, hiddenOnly, priorities, updatedAfter, sort, debug });
+      // Same rows as `issues list`: label names, priority from them, and the
+      // "render is_hidden only when true" rule (a non-staff client can only get
+      // false, and emitting it would disclose the hidden-issue mechanism).
+      // List only: never records "seen by" (that is view_issue).
+      const trimmed = page.items.map(presentIssueListItem);
       const content = [{ type: "text", text: JSON.stringify(trimmed, null, 2) }];
       // The CLI prints this line on stderr, which an MCP client never sees, so
       // it rides as a second block; the first stays the bare JSON array.
       const summary = issuesPageSummary(
-        { shown: page.items.length, offset: page.offset, total: page.total, status, hiddenOnly },
+        { shown: page.items.length, offset: page.offset, total: page.total, status, hiddenOnly, priorities, updatedAfter },
         (name, value) => `${name}=${value}`
       );
       if (summary) content.push({ type: "text", text: summary });
@@ -512,7 +538,7 @@ export async function handleToolCall(
       // Under a global token the org must be named explicitly; without it the
       // server cannot scope the request and rejects it (#250/#327). The MCP
       // process never runs the CLI preAction hook, so the scope is threaded here.
-      const scope = resolveMcpOrgScope(args, apiKey, cfg);
+      const scope = resolveMcpOrgScope(args, apiKey, cfg, { allowAlias: true });
       if (scope.error) return scope.error;
       const issue = await fetchIssue({ apiKey, apiBaseUrl, issueId, orgScope: scope.orgScope, debug });
       if (!issue) {
@@ -1503,7 +1529,7 @@ export function mcpTools() {
         idempotentHint: true,
         openWorldHint: true,
       },
-      description: "List issues from PostgresAI API. Returns a JSON array with id, title, status (open/closed), created_at, and is_hidden only when true; a second text block provides pagination guidance when available. Pass a returned id as issue_id to view_issue for details/comments or list_action_items for actions.",
+      description: "List issues from PostgresAI API (same as CLI 'issues list'). Returns a JSON array with id, title, status (open/closed), priority, labels, created_at, updated_at, project_id, comment_count, and is_hidden only when true; a second text block provides pagination guidance when available. Listing does not mark issues as seen. Pass a returned id as issue_id to view_issue for details/comments or list_action_items for actions.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1512,6 +1538,13 @@ export function mcpTools() {
           limit: { type: "number", description: `Max number of issues to return (default: ${DEFAULT_ISSUES_LIMIT}; the API returns at most ${MAX_ISSUES_PER_REQUEST}). A second text block says which rows of how many were returned and how to get the rest.` },
           offset: { type: "number", description: "Number of issues to skip (default: 0)" },
           hidden_only: { type: "boolean", description: "List only hidden issues (PostgresAI staff; same as CLI --hidden-only)" },
+          org: ORG_ALIAS_TOOL_PROPERTY,
+          priority: {
+            anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+            description: "Only issues with any of these P labels: 'P1', 'P1,P2' or ['P1','P2']. Each row's priority is its most urgent P label (P1/P2/P3/null), so an issue labelled P1 and P2 matches 'P2' but shows priority P1.",
+          },
+          updated_after: { type: "string", description: "Only issues updated after this ISO date or time, e.g. '2026-11-01T09:00:00Z' (no offset = UTC; sent unchanged). Not a watch method: a newly published issue keeps its creation time as updated_at, and new comments do not change updated_at. To watch, list without it and compare updated_at and comment_count per id." },
+          sort: { type: "string", enum: ["id", "updated"], description: "'id' (default: newest created first) or 'updated' (last updated first)." },
           debug: { type: "boolean", description: "Enable verbose debug logs" },
         },
         additionalProperties: false,
@@ -1531,6 +1564,7 @@ export function mcpTools() {
         properties: {
           issue_id: { type: "string", description: "Issue ID (UUID)" },
           ...ORG_ID_TOOL_PROPERTY,
+          org: ORG_ALIAS_TOOL_PROPERTY,
           debug: { type: "boolean", description: "Enable verbose debug logs" },
         },
         required: ["issue_id"],

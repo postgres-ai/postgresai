@@ -107,7 +107,7 @@ describe("MCP Server", () => {
       globalThis.fetch = mock((url: string, options?: RequestInit) => {
         capturedHeaders = options?.headers as Record<string, string> | undefined;
         return Promise.resolve(
-          new Response(JSON.stringify([]), {
+          new Response(JSON.stringify({ items: [], total: 0 }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -136,7 +136,7 @@ describe("MCP Server", () => {
       globalThis.fetch = mock((url: string, options?: RequestInit) => {
         capturedHeaders = options?.headers as Record<string, string> | undefined;
         return Promise.resolve(
-          new Response(JSON.stringify([]), {
+          new Response(JSON.stringify({ items: [], total: 0 }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -167,7 +167,7 @@ describe("MCP Server", () => {
       globalThis.fetch = mock((url: string, options?: RequestInit) => {
         capturedHeaders = options?.headers as Record<string, string> | undefined;
         return Promise.resolve(
-          new Response(JSON.stringify([]), {
+          new Response(JSON.stringify({ items: [], total: 0 }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -193,13 +193,22 @@ describe("MCP Server", () => {
         defaultProject: null,
         projectName: null,
       });
-      let captured: { url: string; headers: Record<string, string> } = { url: "", headers: {} };
+      let captured: { url: string; method?: string; headers: Record<string, string>; body: Record<string, unknown> | null } = {
+        url: "",
+        headers: {},
+        body: null,
+      };
       globalThis.fetch = mock((url: string, options: RequestInit) => {
-        captured = { url, headers: options.headers as Record<string, string> };
+        captured = {
+          url,
+          method: options.method,
+          headers: options.headers as Record<string, string>,
+          body: options.body ? JSON.parse(String(options.body)) : null,
+        };
         return Promise.resolve(
-          new Response(JSON.stringify([{ id: "issue-1", title: "First", status: 0 }]), {
+          new Response(JSON.stringify({ items: [{ id: "issue-1", title: "First", status: 0 }], total: 120 }), {
             status: 200,
-            headers: { "Content-Type": "application/json", "Content-Range": "0-0/120" },
+            headers: { "Content-Type": "application/json" },
           })
         );
       }) as unknown as typeof fetch;
@@ -207,8 +216,12 @@ describe("MCP Server", () => {
       const response = await handleToolCall(createRequest("list_issues", { status: "open" }));
 
       expect(response.isError).toBeUndefined();
-      expect(new URL(captured.url).searchParams.get("limit")).toBe("50");
-      expect(captured.headers.Prefer).toBe("return=representation, count=exact");
+      expect(captured.url).toMatch(/\/rpc\/issues_list$/);
+      expect(captured.method).toBe("POST");
+      expect(captured.body?.p_limit).toBe(50);
+      expect(captured.body?.p_status).toBe(0);
+      expect(captured.body?.p_include_count).toBe(true);
+      expect(captured.headers.Prefer).toBe("return=representation");
       expect(JSON.parse(response.content[0].text)).toHaveLength(1);
       expect(response.content[1].text).toBe(
         "Showing 1–1 of 120 open issues. Use offset=1 for the next page, or limit=120 for all."
@@ -227,7 +240,7 @@ describe("MCP Server", () => {
         projectName: null,
       });
       globalThis.fetch = mock(() =>
-        Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } }))
+        Promise.resolve(new Response(JSON.stringify({ items: [], total: null }), { status: 200, headers: { "Content-Type": "application/json" } }))
       ) as unknown as typeof fetch;
 
       const response = await handleToolCall(createRequest("list_issues"));
@@ -253,7 +266,7 @@ describe("MCP Server", () => {
 
       globalThis.fetch = mock(() =>
         Promise.resolve(
-          new Response(JSON.stringify(mockIssues), {
+          new Response(JSON.stringify({ items: mockIssues, total: mockIssues.length }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -486,7 +499,7 @@ describe("MCP Server", () => {
       const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(cfgReturn);
       globalThis.fetch = mock(() =>
         Promise.resolve(
-          new Response(JSON.stringify(mockIssues), {
+          new Response(JSON.stringify({ items: mockIssues, total: mockIssues.length }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -533,16 +546,15 @@ describe("MCP Server", () => {
       readConfigSpy.mockRestore();
     });
 
-    test("list_issues hidden_only applies the server-side is_hidden=eq.true filter", async () => {
+    test("list_issues hidden_only applies the server-side p_hidden_only filter", async () => {
       // Feature parity with `issues list --hidden-only`: the MCP tool threads
-      // hidden_only into fetchIssues, which adds the PostgREST filter. Absent the
-      // flag, no is_hidden filter is sent.
+      // hidden_only into fetchIssuesPage, which sends p_hidden_only to the RPC.
       const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(cfgReturn);
-      const seenUrls: string[] = [];
-      globalThis.fetch = mock((url: string | URL) => {
-        seenUrls.push(url.toString());
+      const seenBodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = mock((_url: string | URL, options?: RequestInit) => {
+        seenBodies.push(JSON.parse(String(options?.body)));
         return Promise.resolve(
-          new Response(JSON.stringify([]), {
+          new Response(JSON.stringify({ items: [], total: 0 }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           })
@@ -552,9 +564,9 @@ describe("MCP Server", () => {
       await handleToolCall(createRequest("list_issues", { hidden_only: true }));
       await handleToolCall(createRequest("list_issues"));
 
-      expect(seenUrls).toHaveLength(2);
-      expect(new URL(seenUrls[0]!).searchParams.get("is_hidden")).toBe("eq.true");
-      expect(new URL(seenUrls[1]!).searchParams.has("is_hidden")).toBe(false);
+      expect(seenBodies).toHaveLength(2);
+      expect(seenBodies[0]!.p_hidden_only).toBe(true);
+      expect(seenBodies[1]!.p_hidden_only).toBe(false);
 
       readConfigSpy.mockRestore();
     });
@@ -3067,7 +3079,12 @@ describe("MCP Server", () => {
       ];
       const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(cfgReturn);
       globalThis.fetch = mock(() =>
-        Promise.resolve(new Response(JSON.stringify(mockIssues), { status: 200, headers: { "Content-Type": "application/json" } }))
+        Promise.resolve(
+          new Response(JSON.stringify({ items: mockIssues, total: mockIssues.length }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        )
       ) as unknown as typeof fetch;
 
       const response = await handleToolCall(createRequest("list_issues"));
@@ -3091,6 +3108,173 @@ describe("MCP Server", () => {
       expect(response.isError).toBeUndefined();
       expect(JSON.parse(getResponseText(response)).issue.status).toBe("closed");
       readConfigSpy.mockRestore();
+    });
+  });
+
+
+  describe("list_issues for agents that watch issues (postgresai #543)", () => {
+    const cfg = () =>
+      spyOn(config, "readConfig").mockReturnValue({
+        apiKey: "test-key",
+        baseUrl: null,
+        storageBaseUrl: null,
+        orgId: null,
+        defaultProject: null,
+        projectName: null,
+      });
+    const capture = (rows: unknown[] = [], total: number | null = null) => {
+      const calls: { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | null }[] = [];
+      globalThis.fetch = mock((url: string, options: RequestInit) => {
+        const method = options.method ?? "GET";
+        const body = options.body ? JSON.parse(String(options.body)) : null;
+        calls.push({ url, method, headers: options.headers as Record<string, string>, body });
+        const payload = url.endsWith("/rpc/issues_list") ? { items: rows, total } : rows;
+        return Promise.resolve(
+          new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })
+        );
+      }) as unknown as typeof fetch;
+      return calls;
+    };
+
+    test("priority, updated_after and sort go to the server; rows carry priority and label names", async () => {
+      const spy = cfg();
+      const calls = capture([
+        { id: "i1", title: "T", status: 0, created_at: "c", updated_at: "u", project_id: 3, comment_count: 1,
+          labels: [{ id: "l", name: "p1", color: "#f00" }], is_hidden: false },
+      ]);
+      const response = await handleToolCall(
+        createRequest("list_issues", { priority: ["P1", "P2"], updated_after: "2026-11-01", sort: "updated" })
+      );
+      expect(response.isError).toBeUndefined();
+      expect(calls[0].url).toMatch(/\/rpc\/issues_list$/);
+      expect(calls[0].method).toBe("POST");
+      expect(calls[0].body).toMatchObject({
+        p_priorities: ["P1", "P2"],
+        p_updated_after: "2026-11-01T00:00:00Z",
+        p_sort: "updated",
+      });
+      expect(JSON.parse(getResponseText(response))[0]).toMatchObject({ priority: "P1", labels: ["p1"], updated_at: "u" });
+      spy.mockRestore();
+    });
+
+    test("a bad filter is an error that names the MCP argument, and sends nothing", async () => {
+      const spy = cfg();
+      const calls = capture();
+      for (const [args, msg] of [
+        [{ priority: "P4" }, "priority must be P1, P2 or P3, not 'P4'"],
+        [{ priority: ["P1", "urgent"] }, "priority must be P1, P2 or P3, not 'URGENT'"],
+        [{ sort: "created" }, "sort must be id or updated, not 'created'"],
+        [{ updated_after: "last week" }, "updated_after must be an ISO date or time"],
+      ] as const) {
+        const response = await handleToolCall(createRequest("list_issues", args));
+        expect(response.isError).toBe(true);
+        expect(getResponseText(response)).toContain(msg);
+      }
+      expect(calls).toHaveLength(0);
+      spy.mockRestore();
+    });
+
+    test("limit and offset are kept in the range the API takes (1..500, offset >= 0)", async () => {
+      const spy = cfg();
+      const calls = capture();
+      await handleToolCall(createRequest("list_issues", { limit: 1000, offset: -5 }));
+      await handleToolCall(createRequest("list_issues", { limit: 0.5 }));
+      // Not a number: the default, not a null p_limit (which the API refuses).
+      await handleToolCall(createRequest("list_issues", { limit: "many", offset: "x" }));
+      expect(calls.map((c) => [c.body?.p_limit, c.body?.p_offset])).toEqual([[500, 0], [1, 0], [50, 0]]);
+      spy.mockRestore();
+    });
+
+    test("the page summary names the filters", async () => {
+      const spy = cfg();
+      capture([], 0);
+      const response = await handleToolCall(createRequest("list_issues", { priority: "P1", updated_after: "2026-11-01" }));
+      expect(response.content[1].text).toBe("No P1 issues updated after 2026-11-01T00:00:00Z.");
+      spy.mockRestore();
+    });
+
+    test("org (alias) is sent as x-pgai-org, for list_issues and view_issue", async () => {
+      const spy = cfg();
+      const calls = capture([{ id: "i1", title: "T", status: 0, created_at: "c" }]);
+      await handleToolCall(createRequest("list_issues", { org: "demo-org" }));
+      expect(calls[0].headers["x-pgai-org"]).toBe("demo-org");
+      expect(calls[0].body?.p_org_id).toBeNull();
+      const view = await handleToolCall(createRequest("view_issue", { issue_id: "i1", org: "demo-org" }));
+      expect(view.isError).toBeUndefined();
+      expect(calls.length).toBeGreaterThan(1);
+      expect(calls.slice(1).every((c) => c.headers["x-pgai-org"] === "demo-org")).toBe(true);
+      spy.mockRestore();
+    });
+
+    test("org and org_id together are refused before any request", async () => {
+      const spy = cfg();
+      const calls = capture();
+      const response = await handleToolCall(createRequest("list_issues", { org: "demo-org", org_id: 5 }));
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("either org or org_id");
+      expect(calls).toHaveLength(0);
+      spy.mockRestore();
+    });
+
+    test("global token: org alone is enough for list_issues (no org_id)", async () => {
+      const spy = spyOn(config, "readConfig").mockReturnValue({
+        apiKey: "pai_global_test",
+        baseUrl: null,
+        storageBaseUrl: null,
+        orgId: null,
+        defaultProject: null,
+        projectName: null,
+      });
+      const calls = capture();
+      const response = await handleToolCall(createRequest("list_issues", { org: "demo-org" }));
+      expect(response.isError).toBeUndefined();
+      expect(calls[0].headers["x-pgai-org"]).toBe("demo-org");
+      expect(calls[0].headers["x-pgai-org-id"]).toBeUndefined();
+      spy.mockRestore();
+    });
+
+    test("a non-ASCII org alias is refused with MCP wording, before any request", async () => {
+      const spy = cfg();
+      const calls = capture();
+      const response = await handleToolCall(createRequest("list_issues", { org: "dеmo" })); // Cyrillic е
+      expect(response.isError).toBe(true);
+      expect(getResponseText(response)).toContain("org contains characters that cannot be sent in a header");
+      expect(getResponseText(response)).toContain("org_id");
+      expect(getResponseText(response)).not.toContain("--org");
+      expect(calls).toHaveLength(0);
+      spy.mockRestore();
+    });
+
+    test("other tools ignore org as before: create_issue with a per-org token uses the stored org", async () => {
+      const spy = spyOn(config, "readConfig").mockReturnValue({
+        apiKey: "test-key",
+        baseUrl: null,
+        storageBaseUrl: null,
+        orgId: 42,
+        defaultProject: null,
+        projectName: null,
+      });
+      const calls: { headers: Record<string, string>; body?: string }[] = [];
+      globalThis.fetch = mock((url: string, options?: RequestInit) => {
+        calls.push({ headers: options?.headers as Record<string, string>, body: options?.body as string });
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: "new-issue" }), { status: 200, headers: { "Content-Type": "application/json" } })
+        );
+      }) as unknown as typeof fetch;
+      const response = await handleToolCall(createRequest("create_issue", { title: "T", org: "demo-org" }));
+      expect(response.isError).toBeFalsy();
+      expect(JSON.parse(calls[0].body!).org_id).toBe(42);
+      expect(calls[0].headers["x-pgai-org"]).toBeUndefined();
+      spy.mockRestore();
+    });
+
+    test("list_issues never records a view (seen by)", async () => {
+      const spy = cfg();
+      const calls = capture([{ id: "i1", title: "T", status: 0, created_at: "c" }]);
+      await handleToolCall(createRequest("list_issues", {}));
+      expect(calls[0].url).toMatch(/\/rpc\/issues_list$/);
+      expect(calls.some((c) => c.url.includes("issue_view_record"))).toBe(false);
+      spy.mockRestore();
     });
   });
 

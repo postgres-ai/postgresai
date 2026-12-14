@@ -49,7 +49,7 @@ const HIDDEN_ISSUE_ID = "22222222-2222-2222-2222-222222222222";
 // Hidden now, but visible once before (platform-all #837: first_visible_at set).
 const REHIDDEN_ISSUE_ID = "33333333-3333-3333-3333-333333333333";
 
-async function startFakeApi(opts: { rejectHiddenWrites?: boolean; seenBy?: boolean; noFirstVisibleAt?: boolean; listRows?: number } = {}) {
+async function startFakeApi(opts: { rejectHiddenWrites?: boolean; seenBy?: boolean; noFirstVisibleAt?: boolean; listRows?: number; legacyList?: boolean } = {}) {
   const requests: Array<{
     method: string;
     pathname: string;
@@ -209,7 +209,51 @@ async function startFakeApi(opts: { rejectHiddenWrites?: boolean; seenBy?: boole
         );
       }
 
-      // GET /issues — `issues list`, `issues view`, and `issues update --attach`
+      // POST /rpc/issues_list — indexed issues listing (platform-all #1375).
+      // When opts.legacyList is true, omit this route so it falls through to
+      // 404 and exercises the GET /issues fallback.
+      if (!opts.legacyList && req.method === "POST" && url.pathname.endsWith("/rpc/issues_list")) {
+        // The checks of v1.issues_list (platform-all !1680, issues_list.sql:91-101).
+        const pLimit = bodyJson?.p_limit;
+        const pOffset = bodyJson?.p_offset;
+        if (!Number.isInteger(pLimit) || pLimit < 1 || pLimit > 500 || !Number.isInteger(pOffset) || pOffset < 0) {
+          return new Response(
+            JSON.stringify({ code: "PT400", message: "Bad Request", details: "Invalid limit or offset parameter." }),
+            { status: 400, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (opts.listRows !== undefined) {
+          const all = Array.from({ length: opts.listRows }, (_, i) => ({
+            id: `00000000-0000-0000-0000-${String(opts.listRows! - i).padStart(12, "0")}`,
+            title: `Issue ${opts.listRows! - i}`,
+            status: 0,
+            created_at: "2025-01-01T00:00:00Z",
+            is_hidden: false,
+          }));
+          const items = all.slice(pOffset, pOffset + pLimit);
+          const total = bodyJson?.p_include_count === false ? null : all.length;
+          return new Response(JSON.stringify({ items, total }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const rows = [
+          {
+            id: ORDINARY_ISSUE_ID, title: "Ordinary", status: 0, created_at: "2025-01-01T00:00:00Z",
+            updated_at: "2025-01-03T00:00:00Z", project_id: 7, comment_count: 2,
+            labels: [{ id: "l-1", name: "P2", color: "#d97706" }, { id: "l-2", name: "indexes", color: "#888888" }],
+            is_hidden: false,
+          },
+          { id: HIDDEN_ISSUE_ID, title: "Staff-only", status: 0, created_at: "2025-01-02T00:00:00Z", is_hidden: true },
+        ];
+        const items = bodyJson?.p_hidden_only === true ? rows.filter((r) => r.is_hidden) : rows;
+        return new Response(
+          JSON.stringify({ items, total: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      // GET /issues — legacy `issues list` fallback, `issues view`, and `issues update --attach`
       // (which fetches the existing description).
       if (req.method === "GET" && url.pathname.endsWith("/issues")) {
         const idParam = url.searchParams.get("id") || "";
@@ -244,7 +288,12 @@ async function startFakeApi(opts: { rejectHiddenWrites?: boolean; seenBy?: boole
         }
         if (!idParam) {
           const rows = [
-            { id: ORDINARY_ISSUE_ID, title: "Ordinary", status: 0, created_at: "2025-01-01T00:00:00Z", is_hidden: false },
+            {
+              id: ORDINARY_ISSUE_ID, title: "Ordinary", status: 0, created_at: "2025-01-01T00:00:00Z",
+              updated_at: "2025-01-03T00:00:00Z", project_id: 7, comment_count: 2,
+              labels: [{ id: "l-1", name: "P2", color: "#d97706" }, { id: "l-2", name: "indexes", color: "#888888" }],
+              is_hidden: false,
+            },
             { id: HIDDEN_ISSUE_ID, title: "Staff-only", status: 0, created_at: "2025-01-02T00:00:00Z", is_hidden: true },
           ];
           const hiddenOnly = url.searchParams.get("is_hidden") === "eq.true";
@@ -1395,9 +1444,9 @@ describe("hidden-issue flag reaches CLI output only when true (platform-all #562
 
       // The filter must be server-side: assert the CLI actually sent it,
       // rather than inferring it from what the fake chose to return.
-      const req = api.requests.find((x) => x.method === "GET" && x.pathname.endsWith("/issues"));
+      const req = api.requests.find((x) => x.method === "POST" && x.pathname.endsWith("/rpc/issues_list"));
       expect(req).toBeTruthy();
-      expect(new URLSearchParams(req!.search).get("is_hidden")).toBe("eq.true");
+      expect(req!.bodyJson.p_hidden_only).toBe(true);
 
       const out = JSON.parse(r.stdout.trim());
       expect(out).toHaveLength(1);
@@ -1561,14 +1610,14 @@ describe("hidden-issue flag reaches CLI output only when true (platform-all #562
 describe("issue status: label + open-by-default (postgresai #367)", () => {
   const env = (baseUrl: string) => isolatedEnv({ PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: baseUrl });
   const issuesReq = (api: Awaited<ReturnType<typeof startFakeApi>>) =>
-    api.requests.find((x) => x.method === "GET" && x.pathname.endsWith("/issues"));
+    api.requests.find((x) => x.method === "POST" && x.pathname.endsWith("/rpc/issues_list"));
 
   test("issues list defaults to open issues and prints status as a word", async () => {
     const api = await startFakeApi();
     try {
       const r = await runCliAsync(["issues", "list"], env(api.baseUrl));
       expect(r.status).toBe(0);
-      expect(new URLSearchParams(issuesReq(api)!.search).get("status")).toBe("eq.0");
+      expect(issuesReq(api)!.bodyJson.p_status).toBe(0);
 
       const out = JSON.parse(r.stdout.trim());
       expect(out[0].status).toBe("open");
@@ -1583,7 +1632,7 @@ describe("issue status: label + open-by-default (postgresai #367)", () => {
     try {
       const r = await runCliAsync(["issues", "list", "--status", "closed"], env(api.baseUrl));
       expect(r.status).toBe(0);
-      expect(new URLSearchParams(issuesReq(api)!.search).get("status")).toBe("eq.1");
+      expect(issuesReq(api)!.bodyJson.p_status).toBe(1);
     } finally {
       api.stop();
     }
@@ -1594,7 +1643,7 @@ describe("issue status: label + open-by-default (postgresai #367)", () => {
     try {
       const r = await runCliAsync(["issues", "list", "--status", "all"], env(api.baseUrl));
       expect(r.status).toBe(0);
-      expect(new URLSearchParams(issuesReq(api)!.search).has("status")).toBe(false);
+      expect(issuesReq(api)!.bodyJson.p_status).toBeNull();
     } finally {
       api.stop();
     }
@@ -1628,7 +1677,7 @@ describe("issue status: label + open-by-default (postgresai #367)", () => {
 describe("issues list: page size and total", () => {
   const env = (baseUrl: string) => isolatedEnv({ PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: baseUrl });
   const issuesReq = (api: Awaited<ReturnType<typeof startFakeApi>>) =>
-    api.requests.find((x) => x.method === "GET" && x.pathname.endsWith("/issues"));
+    api.requests.find((x) => x.method === "POST" && x.pathname.endsWith("/rpc/issues_list"));
 
   test("asks for 50 rows and the total, and says the page is not the whole list", async () => {
     const api = await startFakeApi({ listRows: 120 });
@@ -1636,8 +1685,9 @@ describe("issues list: page size and total", () => {
       const r = await runCliAsync(["issues", "list", "--json"], env(api.baseUrl));
       expect(r.status).toBe(0);
       const req = issuesReq(api)!;
-      expect(new URLSearchParams(req.search).get("limit")).toBe("50");
-      expect(req.headers["prefer"]).toBe("return=representation, count=exact");
+      expect(req.bodyJson.p_limit).toBe(50);
+      expect(req.bodyJson.p_include_count).toBe(true);
+      expect(req.headers["prefer"]).toBe("return=representation");
       // stdout stays the bare array; the line goes to stderr.
       expect(JSON.parse(r.stdout.trim())).toHaveLength(50);
       expect(r.stdout).not.toContain("Showing");
@@ -1668,6 +1718,30 @@ describe("issues list: page size and total", () => {
       expect(r.status).toBe(0);
       expect(JSON.parse(r.stdout.trim())).toHaveLength(120);
       expect(r.stderr.trim()).toBe("Showing 1–120 of 120 open issues.");
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("--limit above 500 asks for 500, as the API allows, and is not an error", async () => {
+    const api = await startFakeApi({ listRows: 620 });
+    try {
+      const r = await runCliAsync(["issues", "list", "--json", "--limit", "600"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(issuesReq(api)!.bodyJson.p_limit).toBe(500);
+      expect(JSON.parse(r.stdout.trim())).toHaveLength(500);
+      expect(r.stderr.trim()).toBe("Showing 1–500 of 620 open issues. Use --offset 500 for the next page.");
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("the line names the filters, so no match is not read as no issues", async () => {
+    const api = await startFakeApi({ listRows: 0 });
+    try {
+      const r = await runCliAsync(["issues", "list", "--priority", "P1,P2"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(r.stderr.trim()).toBe("No open P1/P2 issues.");
     } finally {
       api.stop();
     }
@@ -1710,13 +1784,124 @@ describe("issues list: page size and total", () => {
   });
 
   test("a server that gives no total gets no line", async () => {
-    // The default fake sends no Content-Range, like a proxy that strips it.
-    const api = await startFakeApi();
+    // The RPC always sends a total. The GET /issues fallback of the default
+    // fake sends no Content-Range, as a proxy that strips it does.
+    const api = await startFakeApi({ legacyList: true });
     try {
       const r = await runCliAsync(["issues", "list", "--json"], env(api.baseUrl));
       expect(r.status).toBe(0);
       expect(JSON.parse(r.stdout.trim())).toHaveLength(2);
       expect(r.stderr).not.toContain("Showing");
+    } finally {
+      api.stop();
+    }
+  });
+});
+
+describe("issues list for agents that watch issues (postgresai #543)", () => {
+  const env = (baseUrl: string) => isolatedEnv({ PGAI_API_KEY: "test-key", PGAI_API_BASE_URL: baseUrl });
+  const listReq = (api: Awaited<ReturnType<typeof startFakeApi>>) =>
+    api.requests.find((x) => x.method === "POST" && x.pathname.endsWith("/rpc/issues_list"));
+  const fallbackListReq = (api: Awaited<ReturnType<typeof startFakeApi>>) =>
+    api.requests.find((x) => x.method === "GET" && x.pathname.endsWith("/issues"));
+
+  test("rows carry priority, label names, updated_at, project_id and comment_count", async () => {
+    const api = await startFakeApi();
+    try {
+      const r = await runCliAsync(["issues", "list", "--json"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(listReq(api)).toBeTruthy();
+      const rows = JSON.parse(r.stdout.trim());
+      expect(rows[0]).toMatchObject({
+        priority: "P2",
+        labels: ["P2", "indexes"],
+        updated_at: "2025-01-03T00:00:00Z",
+        project_id: 7,
+        comment_count: 2,
+      });
+      // A row without labels: priority null, labels empty.
+      expect(rows[1].priority).toBeNull();
+      expect(rows[1].labels).toEqual([]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("--priority, --updated-after and --sort updated go to the server", async () => {
+    const api = await startFakeApi();
+    try {
+      const r = await runCliAsync(
+        ["issues", "list", "--priority", "p1,P2", "--updated-after", "2026-11-27T09:00:00.123456+00:00", "--sort", "updated"],
+        env(api.baseUrl)
+      );
+      expect(r.status).toBe(0);
+      expect(listReq(api)!.bodyJson).toMatchObject({
+        p_priorities: ["P1", "P2"],
+        // Unchanged, microseconds and offset included.
+        p_updated_after: "2026-11-27T09:00:00.123456+00:00",
+        p_sort: "updated",
+      });
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("one --priority sends uppercase priority to RPC; the default order is id", async () => {
+    const api = await startFakeApi();
+    try {
+      const r = await runCliAsync(["issues", "list", "--priority", "P1"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(listReq(api)!.bodyJson).toMatchObject({
+        p_priorities: ["P1"],
+        p_sort: "id",
+      });
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("falls back to GET /issues on 404 from an older server, keeping case-insensitive priority or=", async () => {
+    const api = await startFakeApi({ legacyList: true });
+    try {
+      const r = await runCliAsync(["issues", "list", "--priority", "P1"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(listReq(api)).toBeTruthy();
+      const q = new URLSearchParams(fallbackListReq(api)!.search);
+      const select = q.get("select")!.split(",");
+      for (const col of ["updated_at", "labels", "project_id", "comment_count"]) expect(select).toContain(col);
+      expect(q.get("or")).toBe('(labels.cs.[{"name":"P1"}],labels.cs.[{"name":"p1"}])');
+      expect(q.has("labels")).toBe(false);
+      expect(q.get("order")).toBe("id.desc");
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("bad --priority, --updated-after or --sort: an error and no request", async () => {
+    const api = await startFakeApi();
+    try {
+      for (const [args, msg] of [
+        [["--priority", "P4"], "--priority must be P1, P2 or P3, not 'P4'"],
+        [["--updated-after", "yesterday"], "--updated-after must be an ISO date or time"],
+        [["--updated-after", "2026-02-30"], "--updated-after must be an ISO date or time"],
+        [["--sort", "created"], "--sort must be id or updated, not 'created'"],
+      ] as const) {
+        const r = await runCliAsync(["issues", "list", ...args], env(api.baseUrl));
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(msg);
+      }
+      expect(listReq(api)).toBeUndefined();
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("issues list never records a view (seen by)", async () => {
+    const api = await startFakeApi({ seenBy: true });
+    try {
+      const r = await runCliAsync(["issues", "list"], env(api.baseUrl));
+      expect(r.status).toBe(0);
+      expect(api.requests.filter((q) => q.pathname.endsWith("/rpc/issue_view_record"))).toHaveLength(0);
     } finally {
       api.stop();
     }
