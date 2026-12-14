@@ -697,7 +697,8 @@ Do not expose this MCP server to an agent processing untrusted text (issue bodie
 ### Issues management (`issues` group)
 
 ```bash
-npx pgai issues list                                       # List OPEN issues (shows: id, title, status, created_at; is_hidden only when set)
+npx pgai issues list                                       # List OPEN issues (shows: id, title, status, priority, labels, created_at, updated_at, project_id, comment_count; is_hidden only when set)
+npx pgai issues list --priority P1,P2 --sort updated --updated-after 2026-11-01T09:00:00Z  # P1/P2 issues updated since a time (no offset = UTC). --priority matches any listed P label; priority shows the most urgent one. Not for watching: a newly published issue keeps its creation time and new comments do not change updated_at; to watch, list without --updated-after and compare updated_at and comment_count per id
 npx pgai issues list --status closed                       # Only closed issues (--status all for both)
 npx pgai issues list --hidden-only                         # Only hidden issues (PostgresAI staff)
 npx pgai issues list --offset 50                           # Next page (50 per page by default, --limit up to 500)
@@ -716,6 +717,10 @@ npx pgai issues files download <url> [-o <path>]           # Download a file
 #   --debug          Enable debug output
 #   --json           Output raw JSON (overrides default YAML)
 ```
+
+`issues list` and MCP `list_issues` call `POST /rpc/issues_list` (https://gitlab.com/postgres-ai/platform-all/-/merge_requests/1680).
+If the server answers 404, they use `GET /issues`.
+A `--limit` above 500 asks for 500, below 1 for 1. A negative `--offset` asks for 0.
 
 #### Hidden issues (PostgresAI staff)
 

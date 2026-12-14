@@ -17,7 +17,7 @@ import { Client } from "pg";
 import { startMcpServer, MCP_SURFACES, normalizeMcpSurface, type McpSurface } from "../lib/mcp-server";
 import { createMcpHttpHandler, serveMcpHttp, platformTokenVerifier, createPlatformApiKeyChecker, formatHostForUrl, protectedResourceMetadataUrl } from "../lib/mcp-http-server";
 import { createPlatformBackend } from "../lib/dblab-mcp";
-import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PER_REQUEST, fetchIssueComments, createIssueComment, fetchIssue, recordIssueView, cliViewVia, createIssue, updateIssue, describeNotifyOutcome, checkNotifyPossible, updateIssueComment, fetchActionItem, fetchActionItems, createActionItem, updateActionItem, presentIssue, type ConfigChange } from "../lib/issues";
+import { fetchIssuesPage, issuesPageSummary, DEFAULT_ISSUES_LIMIT, MAX_ISSUES_PER_REQUEST, fetchIssueComments, createIssueComment, fetchIssue, recordIssueView, cliViewVia, createIssue, updateIssue, describeNotifyOutcome, checkNotifyPossible, updateIssueComment, fetchActionItem, fetchActionItems, createActionItem, updateActionItem, presentIssue, presentIssueListItem, parseIssuePriorities, parseUpdatedAfter, parseIssuesSort, type IssuePriority, type IssuesSort, type ConfigChange } from "../lib/issues";
 import { fetchReports, fetchAllReports, fetchReportFiles, fetchReportFileData, renderMarkdownForTerminal, parseFlexibleDate, formatReportsForTerminal, type ReportKind } from "../lib/reports";
 import { boxWords, CancelledError, dropMonitoringRole, clickhouseKeyHeld, LOOKUP_MS, NOT_CONFIRMED, STILL_CREATING, STILL_IN_PROGRESS, STOPPED_LOOKING, caNote, connect, connectStatus, httpStatus, pickPlace, planArg, type DeployOptions, resultLines, stepProgress, stepViewEnd, listedDatabase, errorText, databaseName, disconnectBilling, disconnecting, detectCloudProvider, parseClickhouseKey, parseUrl, platformDeps, progressText, providerArg, PROVIDERS, stateOf, type ConnectResult, type Database, type Provider, type Status, type SupabaseProject, supabaseProjectRows, terminalText, privateLinkOf, privateLinkFailure, overPrivateLink, stackTeardown, verifiedWords } from "../lib/connect";
 import {
@@ -8745,9 +8745,12 @@ withOrgOptions(issues.command("list"))
   .option("--limit <n>", `max number of issues to return (default: ${DEFAULT_ISSUES_LIMIT}; the API returns at most ${MAX_ISSUES_PER_REQUEST})`, parseInt)
   .option("--offset <n>", "number of issues to skip (default: 0)", parseInt)
   .option("--hidden-only", "list only hidden issues (PostgresAI staff)")
+  .option("--priority <list>", "only issues with any of these P labels, e.g. P1 or P1,P2 (each row's priority is its most urgent P label)")
+  .option("--updated-after <time>", "only issues updated after this ISO date or time, e.g. 2026-11-01T09:00:00Z; no offset = UTC. Not for watching: a newly published issue keeps its creation time, and new comments do not change updated_at")
+  .option("--sort <order>", "id (default: newest created first) or updated (last updated first)")
   .option("--debug", "enable debug output")
   .option("--json", "output raw JSON")
-  .action(async (opts: OrgOptions & { status?: string; limit?: number; offset?: number; hiddenOnly?: boolean; debug?: boolean; json?: boolean }) => {
+  .action(async (opts: OrgOptions & { status?: string; limit?: number; offset?: number; hiddenOnly?: boolean; priority?: string; updatedAfter?: string; sort?: string; debug?: boolean; json?: boolean }) => {
     const spinner = createTtySpinner(process.stdout.isTTY ?? false, "Fetching issues...");
     try {
       const rootOpts = program.opts<CliOptions>();
@@ -8784,6 +8787,22 @@ withOrgOptions(issues.command("list"))
         return;
       }
 
+      // List filters (#543). Checked before any request, so a typo never
+      // lists everything.
+      let priorities: IssuePriority[] | undefined;
+      let updatedAfter: string | undefined;
+      let sort: IssuesSort | undefined;
+      try {
+        if (opts.priority !== undefined) priorities = parseIssuePriorities(opts.priority);
+        if (opts.updatedAfter !== undefined) updatedAfter = parseUpdatedAfter(opts.updatedAfter, "updated-after");
+        if (opts.sort !== undefined) sort = parseIssuesSort(opts.sort);
+      } catch (err) {
+        spinner.stop();
+        console.error(`--${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+        return;
+      }
+
       const page = await fetchIssuesPage({
         apiKey,
         apiBaseUrl,
@@ -8793,23 +8812,16 @@ withOrgOptions(issues.command("list"))
         limit: opts.limit,
         offset: opts.offset,
         hiddenOnly: !!opts.hiddenOnly,
+        priorities,
+        updatedAfter,
+        sort,
         debug: !!opts.debug,
       });
       spinner.stop();
       const result = page.items;
-      const trimmed = Array.isArray(result)
-        ? (result as any[]).map((r) =>
-            // Route through the same helper as `issues view` so the status
-            // label and the "render is_hidden only when true" rule live in one place.
-            presentIssue({
-              id: (r as any).id,
-              title: (r as any).title,
-              status: (r as any).status,
-              created_at: (r as any).created_at,
-              is_hidden: (r as any).is_hidden,
-            })
-          )
-        : result;
+      // Same row shape as list_issues: label names and the priority read
+      // from them (#543); presentIssue keeps the status word and is_hidden rule.
+      const trimmed = Array.isArray(result) ? result.map(presentIssueListItem) : result;
       printResult(trimmed, opts.json);
       // Where this page sits in the whole list, on every call: stdout stays
       // the bare array, and an agent reading both streams learns whether it
@@ -8820,6 +8832,8 @@ withOrgOptions(issues.command("list"))
         total: page.total,
         status: statusFilter,
         hiddenOnly: !!opts.hiddenOnly,
+        priorities,
+        updatedAfter,
       });
       if (summary) console.error(summary);
     } catch (err) {

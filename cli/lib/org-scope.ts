@@ -56,11 +56,11 @@ function emptyFlagGuard(value: unknown, flag: string): string | undefined {
  * it reach Headers() surfaces as "could not reach <url>", blaming the network
  * for a homoglyph in the alias.
  */
-function assertHeaderSafeAlias(alias: string): void {
+export function assertHeaderSafeAlias(alias: string, flag = "--org", idFlag = "--org-id"): void {
   if (!/^[\x20-\x7e]+$/.test(alias)) {
     throw new OrgScopeError(
-      `--org contains characters that cannot be sent in a header (got '${alias}'). ` +
-        "Check for a non-ASCII lookalike, or select the organization with --org-id."
+      `${flag} contains characters that cannot be sent in a header (got '${alias}'). ` +
+        `Check for a non-ASCII lookalike, or select the organization with ${idFlag}.`
     );
   }
 }
