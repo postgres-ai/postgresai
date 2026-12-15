@@ -2,7 +2,7 @@
 
 Supported database versions: **PostgreSQL 14-19**.
 
-CLI and 33-tool MCP server (+ 18 DBLab/Joe tools via `--surface dblab|all`) for PostgresAI: free PostgreSQL 17-19 engineering skills (`npx pgai skills`), continuous Postgres health analysis, Cliffs & Walls problem forecasting, enterprise Active Session History (ASH / AAS), AI-assisted root-cause analysis (RCA), and thin-cloned database experiments (DBLab / Joe). Monitoring runs on open-source v4 Parquet + DuckDB SQL telemetry (`pgai-mon`).
+CLI and 39-tool MCP server (+ 18 DBLab/Joe tools via `--surface dblab|all`) for PostgresAI: free PostgreSQL 17-19 engineering skills (`npx pgai skills`), continuous Postgres health analysis, Cliffs & Walls problem forecasting, enterprise Active Session History (ASH / AAS), AI-assisted root-cause analysis (RCA), and thin-cloned database experiments (DBLab / Joe). Monitoring runs on open-source v4 Parquet + DuckDB SQL telemetry (`pgai-mon`).
 
 ## Agent skills
 
@@ -49,7 +49,7 @@ Point your agent to [PostgresAI SKILL.md](https://gitlab.com/postgres-ai/postgre
 
 ### MCP setup
 
-Register the 33-tool stdio MCP server with one command (pass `--surface dblab` for the 18 DBLab/Joe tools, or `--surface all` for all 50; requires Node.js 18+ and `npx` in your client's `PATH`; no global npm install needed):
+Register the 39-tool stdio MCP server with one command (pass `--surface dblab` for the 18 DBLab/Joe tools, or `--surface all` for all 56; requires Node.js 18+ and `npx` in your client's `PATH`; no global npm install needed):
 
 ```bash
 # Interactive menu
@@ -607,6 +607,23 @@ npx pgai@latest cliffs simulate --upgrade-to 19 --project prod-main --org acme
 
 See the [Cliffs & Walls CLI guide](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md) and [docs](https://postgres.ai/docs/monitoring/cliffs-and-walls) for all flags (`--instance`, `--db`, `--days`, `--since`, `--as-of`, `--platform`, `--all`, `--json`).
 
+### Forge (`forge` group)
+
+Request database experiments for a Console issue, follow them, and download their results. Requires Forge Private Beta access.
+
+```bash
+npx pgai forge request --issue <issue-id> --prompt "Compare shared_buffers 4GB and 8GB" --max-usd 10
+npx pgai forge runs --issue <issue-id>
+npx pgai forge run <run-id>                                    # status, cost, links to the archives
+npx pgai forge cancel <run-id>                                 # while it is still queued; organization admins
+npx pgai forge artifacts <run-id>                              # list the archived files
+npx pgai forge artifacts <run-id> --get flamegraph.svg --out flamegraph.svg
+```
+
+- `request` spends money, up to `--max-usd`. If no confirmation arrives, it is not repeated: the error prints the command that retries with the same `--idempotency-key`, which never starts a second run.
+- `artifacts` waits up to `--timeout-s` (default 120). If that is not enough, the error prints the command that keeps waiting for the same job (`--job-id`). Binary files need `--out` at a terminal.
+- A run can have several archives. `artifacts` reads the one that `forge run` marks as the default and says so on stderr; `--instance <id>` reads another.
+
 ### MCP server (`mcp` group)
 
 ```bash
@@ -636,7 +653,7 @@ discover the available ids. Errors of the monitoring tools (`deploy_monitoring`,
 the `*_monitoring_instance*` tools, `list_projects`, `billing_status`) come back
 as the same JSON as their results: `{ status: "failed", next }`.
 
-Tools exposed (33; arguments and results: [docs/mcp-tools.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/mcp-tools.md); `test/mcp-cli-parity.test.ts` keeps this list equal to `tools/list`):
+Tools exposed (39; arguments and results: [docs/mcp-tools.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/mcp-tools.md); `test/mcp-cli-parity.test.ts` keeps this list equal to `tools/list`):
 - `orgs_list`: organizations the token can reach (no `org_id`); call first with a global token
 - `analyze_explain_plan`: `pgai plan analyze`: offline `pgprism` analysis of EXPLAIN JSON/text
 - `joe_add_query`: `pgai joe add-query`: upload query, plan, stats, PG version, and table context
@@ -651,6 +668,12 @@ Tools exposed (33; arguments and results: [docs/mcp-tools.md](https://gitlab.com
 - `set_monitoring_instance`: `pgai mon instances set --vcpus`
 - `list_projects`: `pgai projects`: the `project` values `mon_sql` / `mon_dashboard` take
 - `billing_status`: `pgai billing status`
+- `forge_runs_list`: `pgai forge runs`: list past and active Forge Private Beta waves
+- `forge_run_get`: `pgai forge run`: show one Forge wave and the Console links of its archives
+- `forge_run_request`: `pgai forge request`: submit a Forge wave request with a USD spend cap
+- `forge_run_cancel`: `pgai forge cancel`: cancel a Forge wave that is still queued (organization admins)
+- `forge_artifacts_list`: `pgai forge artifacts`: list archived monitoring artifacts for a Forge run
+- `forge_artifact_get`: `pgai forge artifacts --get`: fetch one archived Forge artifact by path
 - `list_walls_and_cliffs`: `pgai cliffs` ([cliffs.md](https://gitlab.com/postgres-ai/postgresai/-/blob/main/cli/docs/cliffs.md))
 - `inspect_wall_or_cliff`: `pgai cliffs inspect`
 - `simulate_upgrade_cliffs`: `pgai cliffs simulate`

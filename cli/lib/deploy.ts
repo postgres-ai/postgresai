@@ -27,6 +27,8 @@ export interface ApiParams {
   debug?: boolean;
   /** The org to act in; default: the invocation's (--org / --org-id). The MCP server passes its own (postgresai#597). */
   orgScope?: OrgScope;
+  /** Bounds one request, up to the default bound (for a caller with its own deadline). */
+  timeoutMs?: number;
 }
 
 /** POST {base}/rpc/<fn> with the CLI's access-token; throws HttpStatusError on non-2xx. */
@@ -70,7 +72,7 @@ export async function callDeployRpc<T>(
     console.error(`Debug: body ${redactTextSecrets(redactSecretsForLog(maskDbUrlInBody(payload)))}`);
   }
 
-  const timeout = requestTimeoutSignal(120_000); // a deploy call checks the source DB first
+  const timeout = requestTimeoutSignal(params.timeoutMs ?? 120_000); // a deploy call checks the source DB first
   let response: Response;
   try {
     response = await fetch(url, { method: "POST", headers, body: payload, signal: timeout.signal });

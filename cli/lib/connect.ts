@@ -1616,7 +1616,7 @@ const continueCommand = (opts: ConnectOptions, url: string) =>
   opts.agent ? (url ? "call deploy_monitoring again with ip_allowed: true" : "call deploy_monitoring with this database's database_url and ip_allowed: true")
   : `pgai mon deploy ${url ? quoteArg(maskConnectionString(url)) : "<database URL>"} --yes --ip-allowed`;
 
-const quoteArg = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+export const quoteArg = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
 
 const heldUntil = (iso?: string | null) => (iso ? iso.replace(/T(\d\d:\d\d).*$/, " $1 UTC") : "");
 

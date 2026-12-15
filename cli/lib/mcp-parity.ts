@@ -18,6 +18,13 @@ export const CLI_MCP_PARITY: Record<string, Parity> = {
   "billing status": { tool: "billing_status" },
   projects: { tool: "list_projects" },
 
+  // Forge Private Beta
+  "forge runs": { tool: "forge_runs_list" },
+  "forge run": { tool: "forge_run_get" },
+  "forge request": { tool: "forge_run_request" },
+  "forge cancel": { tool: "forge_run_cancel" },
+  "forge artifacts": { tool: "forge_artifacts_list" },
+
   // PostgresAI Cloud monitoring
   "mon deploy": { tool: "deploy_monitoring" },
   "mon instances list": { tool: "list_monitoring_instances" },
@@ -185,4 +192,5 @@ export const CLI_MCP_PARITY: Record<string, Parity> = {
 /** Tools with no single `pgai` command, and why. */
 export const MCP_ONLY_TOOLS: Record<string, string> = {
   query_monitoring: "one tool for a read-only monitoring query in SQL (pgai mon sql) or PromQL (pgai promql), the dialect picked by the query",
+  forge_artifact_get: "fetches one archived Forge artifact by run_id and path (in the CLI, pgai forge artifacts <run-id> --get <path>)",
 };
