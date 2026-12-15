@@ -40,13 +40,14 @@ With `read_only: true`, or `serve` on an `s3://` store, there is no store thread
 compaction and no ingest route.
 
 On SIGTERM or Ctrl-C the server stops accepting requests, flushes the WAL to Parquet, and on
-an S3 store uploads and commits once more and releases the writer lease.
+an S3 store uploads and commits once more and releases the writer lease. When the last flush or
+the upload fails, `run` exits non-zero; a failed flush does not stop the upload.
 
 ## Module map
 
 | Role | Module | One line |
 |---|---|---|
-| Entry | `main.rs` | Commands (`run`, `serve`, `query`, `load`, `load-logs`, `compact`, crash-test helpers), thread and task start-up, stop order. |
+| Entry | `main.rs` | Commands (`run`, `serve`, `query`, `load`, `load-logs`, `compact`, `upload-artifacts`, crash-test helpers), thread and task start-up, stop order. |
 | | `lib.rs` | Module list and the `Msg` type sent to the store thread. |
 | | `config.rs` | The YAML config, its defaults, and the environment overrides. |
 | Producers | `collector.rs` | Runs the SQL of `metrics.yml` per source and database; emits samples with pgwatch's names and labels. |
@@ -67,6 +68,7 @@ an S3 store uploads and commits once more and releases the writer lease.
 | | `registry.rs` | Series registry: one row per series ever seen, so the `series` view needs no dedupe. |
 | | `bucket.rs` | S3 write path: upload, conditional commit, fencing, garbage collection, local eviction. |
 | | `objstore.rs` | S3 read path: planned range GETs, prefetch window, local chunk cache. |
+| | `artifacts.rs` | Uploads a directory of files with a manifest to `artifacts/`; reads them back for `GET /artifacts`. |
 | | `tools.rs` | Loader for VictoriaMetrics exports and jsonlog files; crash-test writer and verifier. |
 | Read | `query.rs` | HTTP routes, the reader (DuckDB session, views, lock-down), the read-only check, limits. |
 | | `auth.rs` | Bearer tokens and basic auth; what the read-only token may do. |
@@ -151,7 +153,9 @@ client ─► POST /sql ─► auth ─► result cache ─► admission ─► 
    in the old snapshot and leaves in this delta (same kind and day), the output and its inputs are
    skipped (`kept_replaced`). The server polls the catalog every 500 ms, not only when requests arrive,
    so a merge is judged against the snapshot just before it (a merge landing in the same poll as
-   its inputs' flush stays conservative). Equal-timestamp samples are evaluated in a canonical order, so a
+   its inputs' flush stays conservative). A read-only server re-reads the catalog every
+   `http.s3.catalog_ttl_ms`, so a store that another process still writes invalidates the same way,
+   and one that no longer changes keeps its entries. Equal-timestamp samples are evaluated in a canonical order, so a
    merge cannot change an answer through file order.
    The parent compares file snapshots once per catalog generation; entries store no file
    lists and their dependency metadata counts toward the cache byte limit.
@@ -272,7 +276,10 @@ The reader writes CSV as a JSON string in its pipe envelope so embedded newlines
 the parent decodes it before caching or serving it. The response format is part of the cache key.
 
 Other routes: `GET /schema` (views, columns, metric dictionary), `GET /health` (counters and
-state as JSON), `GET /ingest/stats`, `GET /scrape/targets`.
+state as JSON), `GET /ingest/stats`, `GET /scrape/targets`, `GET /artifacts` (the manifest of
+uploaded files) and `GET /artifacts/{path}` (one file, at most 10 MiB). The two artifact routes
+bypass DuckDB and admission, serve two requests at once (then `busy`), and on an object store read
+the bucket without the local overlay.
 
 On an `s3://` store DuckDB never sees the bucket. The Rust table functions read S3 with
 range GETs. The small kinds the views need (series, query texts, objects, plans, logs) are
@@ -298,6 +305,7 @@ Local store directory:
   series_month/date=YYYY-MM-DD/M-<id>.parquet   series of a month
   rollup_1d/month=YYYY-MM/D-<id>.parquet        1 d rollup
   rollup_1h_month/month=YYYY-MM/H-<id>.parquet  1 h rollup, one file per month
+  artifacts/manifest.json, artifacts/<path>     `upload-artifacts`; not in the catalog, never expired
 ```
 
 Kinds with level files: `samples`, `series`, `logs`, `plan_events`, `plan_defs`,
@@ -311,7 +319,7 @@ read), `data_epoch`, and on S3 the `writer` lease.
 
 S3 bucket, under the prefix of `s3://bucket/prefix`: the same `catalog.json` and the same
 relative Parquet paths. There is no WAL in the bucket. The writer keeps a local directory
-(`store.s3.local_dir`, default `/var/lib/pgai-mon`) with the layout above: the WAL, files not
+(`work_dir`, else `store.s3.local_dir`, default `/var/lib/pgai-mon`) with the layout above: the WAL, files not
 uploaded yet, and committed files of the last `store.s3.keep_local_days` days.
 
 The `writer` lease in the bucket's catalog names the one process that may commit: `id`,

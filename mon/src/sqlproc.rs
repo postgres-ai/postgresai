@@ -160,7 +160,7 @@ struct Req {
 /// When the remote catalog was last read (the reader's start loads it too).
 static CATALOG_READ: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-fn reload_catalog(shared: &Shared, ttl_ms: u64) {
+pub fn reload_catalog(shared: &Shared, ttl_ms: u64) {
     if crate::objstore::is_remote(&shared.root) {
         let mut g = CATALOG_READ.lock().unwrap();
         if g.is_some_and(|t| t.elapsed().as_millis() < ttl_ms as u128) {
@@ -173,7 +173,7 @@ fn reload_catalog(shared: &Shared, ttl_ms: u64) {
         match crate::catalog::load_remote(&shared.root) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("sql-worker: catalog not reloaded: {e:#}");
+                eprintln!("store: catalog not reloaded: {e:#}");
                 return;
             }
         }

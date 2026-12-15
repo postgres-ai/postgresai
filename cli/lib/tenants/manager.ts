@@ -13,7 +13,7 @@ import * as yaml from "js-yaml";
 import { CredentialsEndpoint, ipv4In } from "./creds";
 import { readerExitCode, summarize, TenantHost, stoppedAfterUpload } from "./docker";
 import { Journal } from "./journal";
-import { type Action, type DesiredSet, type DesiredTenant, plan, rolloutBatches, versionFor, rolloutKey, backToHealthy, withPendingTakeover, uidHeldBy } from "./plan";
+import { type Action, type DesiredSet, type DesiredTenant, type JournalEntry, plan, rolloutBatches, versionFor, rolloutKey, backToHealthy, withPendingTakeover, uidHeldBy } from "./plan";
 import { HostChannel } from "./platform";
 import { reportDue } from "./reports";
 import { assumeRole, type AwsCreds, baseCreds, s3DeletePrefix, secretString, tenantS3Policy } from "./sts";
@@ -90,6 +90,24 @@ export const ROLLOUT_CANARY_SOAK_MS = 10 * 60_000;
 /** A frozen tenant's reader stops this long after its last Console job; it gets this long to warm. */
 export const READER_IDLE_MS = 30 * 60_000;
 export const READER_WARM_MS = 120_000;
+/** A reader nobody has queued jobs for is still checked this often: its job runner can claim them unseen. */
+export const READER_CHECK_MS = 15_000;
+/** A dead reader is started again this long after its last start, doubling with every further death. */
+export const READER_RETRY_MS = 30_000;
+export const READER_RETRY_MAX_MS = 5 * 60_000;
+/** A reader that ran this long starts counting its deaths anew. */
+export const READER_STABLE_MS = 10 * 60_000;
+
+interface FrozenReader {
+  last: number; // the last pass that saw Console jobs waiting
+  state: "down" | "warming" | "up";
+  startedAt: number;
+  checkedAt: number;
+  deaths: number;
+  retryAt: number;
+  /** How the warm-up ended; null while it runs. */
+  warm: { alive: boolean; text: string } | null;
+}
 
 /** No collection for this long (after the first 10 minutes of a tenant) is degraded. */
 export const DEGRADED_AFTER_MS = 10 * 60_000;
@@ -204,6 +222,7 @@ export class TenantManager {
     let nextReport = 0;
     while (!this.stopping) {
       let wait = 5000;
+      const woken = new Promise<void>((r) => (this.wake = r));
       try {
         const s = await this.channel.sync(firstPass ? null : known);
         wait = s.next_poll_ms ?? 5000;
@@ -239,7 +258,7 @@ export class TenantManager {
       this.startDueCheckups();
       await this.stepRollout().catch((e) => log(`rollout step failed: ${(e as Error).message}`));
       await this.serveFrozen().catch((e) => log(`frozen poll failed: ${(e as Error).message}`));
-      await sleep(wait);
+      await Promise.race([sleep(wait), woken]);
     }
     log("stopping");
     await this.creds.close();
@@ -288,38 +307,98 @@ export class TenantManager {
    * Frozen tenants (staff froze them: no collection) still answer the
    * Console: while the platform has jobs for one, its read-only reader and
    * its own job runner run; READER_IDLE_MS after the last job they stop.
+   * One pass only takes steps (stepReader): it never waits for a reader to warm,
+   * so a broken tenant does not hold up the others.
    */
-  private readersUp = new Map<string, number>();
+  private readersUp = new Map<string, FrozenReader>();
+  /** Ends the loop's sleep: a warm-up ended and its job runner can start. */
+  private wake: () => void = () => {};
 
   private async serveFrozen(): Promise<void> {
     const frozen = [...this.journal.entries.values()].filter((j) => j.applied_state === "frozen");
     if (!frozen.length && !this.readersUp.size) return;
     const now = Date.now();
-    const { tenants } = await this.channel.frozenJobPoll();
-    for (const id of tenants) {
-      const j = this.journal.entries.get(id);
-      if (!j || j.applied_state !== "frozen") continue;
-      if (!this.readersUp.has(id)) {
-        const uid = UID_BASE + j.uid_number;
-        await this.host.startReader(uid, this.composePath(uid));
-        // A cold reader's first query over S3 can exceed the job's 15 s: warm it
-        // before the job runner can claim the Console's job.
-        const warm = await this.warmReader(uid);
-        await this.host.startReader(uid, this.composePath(uid), "instance-jobs");
-        log(`reader of frozen ${id} started for Console jobs (${warm})`);
-      }
-      this.readersUp.set(id, now);
+    const waiting = new Set((await this.channel.frozenJobPoll()).tenants);
+    for (const id of waiting) {
+      if (this.journal.entries.get(id)?.applied_state !== "frozen") continue;
+      const r = this.readersUp.get(id);
+      if (r) r.last = now;
+      else this.readersUp.set(id, { last: now, state: "down", startedAt: 0, checkedAt: 0, deaths: 0, retryAt: 0, warm: null });
     }
-    for (const [id, last] of this.readersUp) {
+    for (const [id, r] of this.readersUp) {
       const j = this.journal.entries.get(id);
-      if (j && j.applied_state === "frozen" && now - last < READER_IDLE_MS) continue;
-      this.readersUp.delete(id);
-      if (j && j.applied_state === "frozen") {
-        const uid = UID_BASE + j.uid_number;
+      if (!j || j.applied_state !== "frozen") {
+        this.readersUp.delete(id);
+        continue;
+      }
+      const uid = UID_BASE + j.uid_number;
+      if (now - r.last >= READER_IDLE_MS) {
+        this.readersUp.delete(id);
         await this.host.stopReader(uid, this.composePath(uid)).catch((e) => log(`reader stop ${id}: ${(e as Error).message}`));
         log(`reader of frozen ${id} stopped (idle)`);
+        continue;
       }
+      await this.stepReader(id, uid, r, waiting.has(id)).catch((e) => log(`reader of frozen ${id}: ${(e as Error).message}`));
     }
+  }
+
+  /** The next step of one frozen tenant's reader: start it, let its job runner in once warm, or notice its death. */
+  private async stepReader(id: string, uid: number, r: FrozenReader, waiting: boolean): Promise<void> {
+    const file = this.composePath(uid);
+    if (r.state === "up") {
+      if (!waiting && Date.now() - r.checkedAt < READER_CHECK_MS) return;
+      r.checkedAt = Date.now();
+      const states = await this.host.psOrNull(uid, file);
+      const dead = states && ["pgai-mon-reader", "instance-jobs"].filter((s) => !states.some((x) => x.service === s && x.state === "running"));
+      if (!dead?.length) return;
+      this.readerFailed(id, r, `${dead.join(" and ")} not running: see docker logs`);
+    }
+    if (r.state === "warming") {
+      if (!r.warm) return;
+      const { alive, text } = r.warm;
+      if (alive) {
+        r.state = "up";
+        r.checkedAt = Date.now();
+      } else this.readerFailed(id, r, text);
+      // also without a reader (a run with no stored data): the Console's jobs then fail at once
+      // instead of waiting for their expiry
+      await this.host.startReader(uid, file, "instance-jobs");
+      if (alive) log(`reader of frozen ${id} started for Console jobs (${text})`);
+      return;
+    }
+    if (Date.now() < r.retryAt) return;
+    try {
+      // a replaced machine: the rebuilt journal knows the tenant, its files are gone
+      const t = this.desired?.tenants.find((x) => x.tenant_id === id);
+      if (t && !fs.existsSync(file)) await this.prepareFrozen(t);
+      // A cold reader's first query over S3 can exceed the job's 15 s: warm it before
+      // the job runner can claim the Console's job (after a death it still runs).
+      if (r.deaths) await this.host.stopReader(uid, file);
+      await this.host.startReader(uid, file);
+    } catch (e) {
+      this.readerFailed(id, r, (e as Error).message);
+      if (fs.existsSync(file)) await this.host.startReader(uid, file, "instance-jobs");
+      return;
+    }
+    r.state = "warming";
+    r.startedAt = Date.now();
+    r.warm = null;
+    void this.warmReader(uid, () => this.readersUp.get(id) === r)
+      .catch((e) => ({ alive: false, text: (e as Error).message }))
+      .then((warm) => {
+        r.warm = warm;
+        this.wake();
+      });
+  }
+
+  /** Down until retryAt. One that ran for a while comes back at once, one that cannot start backs off. */
+  private readerFailed(id: string, r: FrozenReader, why: string): void {
+    const now = Date.now();
+    const ran = r.state === "up" ? now - r.startedAt : 0;
+    r.deaths = ran >= READER_STABLE_MS ? 1 : r.deaths + 1;
+    r.retryAt = now - ran + Math.min(READER_RETRY_MS * 2 ** (r.deaths - 1), READER_RETRY_MAX_MS);
+    r.state = "down";
+    log(`reader of frozen ${id}: ${why}; next start in ${Math.max(0, Math.ceil((r.retryAt - now) / 1000))} s`);
   }
 
   /**
@@ -414,16 +493,19 @@ export class TenantManager {
     r.idx++;
   }
 
-  /** Queries the reader until it answers (up to READER_WARM_MS): it then has the catalog and series cached. */
-  private async warmReader(uid: number): Promise<string> {
+  /**
+   * Queries the reader until it answers (up to READER_WARM_MS): it then has the catalog and series
+   * cached. Runs beside the loop: it only reads, and ends when the tenant's reader is not `wanted`.
+   */
+  private async warmReader(uid: number, wanted: () => boolean): Promise<{ alive: boolean; text: string }> {
     const started = Date.now();
     const tok = fs.readFileSync(`${configDir(this.cfg.host, uid)}/mon-read.token`, "utf8").trim();
-    while (Date.now() - started < READER_WARM_MS && !this.stopping) {
+    while (Date.now() - started < READER_WARM_MS && !this.stopping && wanted()) {
       const ip = await this.host.ip(uid, "pgai-mon-reader");
       if (!ip) {
         // exited (a bad config, an unreachable store): waiting out the budget helps nobody
         const code = readerExitCode(await this.host.ps(uid, this.composePath(uid)));
-        if (code !== null) return `the reader exited (code ${code}): see docker logs ${projectName(uid)}-pgai-mon-reader-1`;
+        if (code !== null) return { alive: false, text: `the reader exited (code ${code}): see docker logs ${projectName(uid)}-pgai-mon-reader-1` };
       }
       if (ip) {
         try {
@@ -433,14 +515,14 @@ export class TenantManager {
             body: "SELECT count(*) FROM series",
             signal: AbortSignal.timeout(60_000),
           });
-          if (r.ok) return `warm in ${Math.round((Date.now() - started) / 1000)} s`;
+          if (r.ok) return { alive: true, text: `warm in ${Math.round((Date.now() - started) / 1000)} s` };
         } catch {
           // not listening yet, or still loading
         }
       }
       await sleep(2000);
     }
-    return "not warm: jobs may time out on the first try";
+    return { alive: true, text: "not warm: jobs may time out on the first try" };
   }
 
   /** Running on the rollout target and collected within DEGRADED_AFTER_MS (non-active/removed tenants no longer gate rollouts). */
@@ -455,12 +537,30 @@ export class TenantManager {
     return last > 0 && Date.now() - last < DEGRADED_AFTER_MS;
   }
 
+  /**
+   * Frozen tenants seen stopped: only startTenant starts their writer again, so Docker is not
+   * asked about each of them on every pass (archived runs take no slot: there can be hundreds).
+   */
+  private stoppedFrozen = new Set<string>();
+
+  private async writerState(id: string, j: JournalEntry): Promise<{ running: boolean; fenced: boolean }> {
+    if (j.applied_state === "frozen" && this.stoppedFrozen.has(id)) return { running: false, fenced: false };
+    const uid = UID_BASE + j.uid_number;
+    const states = await this.host.psOrNull(uid, this.composePath(uid));
+    const s = summarize(states ?? []);
+    // only a real answer counts, and a fenced writer must stay visible (it is never started by itself)
+    if (j.applied_state === "frozen" && states && !s.running && !s.fenced) this.stoppedFrozen.add(id);
+    // a reader left running by the previous manager process: watched and stopped when idle, as our own
+    if (j.applied_state === "frozen" && !s.running && !this.readersUp.has(id)
+      && states?.some((x) => (x.service === "pgai-mon-reader" || x.service === "instance-jobs") && x.state === "running")) {
+      this.readersUp.set(id, { last: Date.now(), state: "up", startedAt: Date.now(), checkedAt: 0, deaths: 0, retryAt: 0, warm: null });
+    }
+    return s;
+  }
+
   private async running() {
     const m = new Map<string, { tenant_id: string; running: boolean; fenced: boolean }>();
-    for (const [id, j] of this.journal.entries) {
-      const s = summarize(await this.host.ps(UID_BASE + j.uid_number, this.composePath(UID_BASE + j.uid_number)));
-      m.set(id, { tenant_id: id, ...s });
-    }
+    for (const [id, j] of this.journal.entries) m.set(id, { tenant_id: id, ...(await this.writerState(id, j)) });
     return m;
   }
 
@@ -501,6 +601,8 @@ export class TenantManager {
       case "start":
       case "restart":
         return this.startTenant(a.tenant, a.kind === "start" ? a.takeover : false, versionOverride);
+      case "prepare":
+        return this.prepareFrozen(a.tenant);
       case "stop": {
         const uid = UID_BASE + a.tenant.uid_number;
         const wasRunning = summarize(await this.host.ps(uid, this.composePath(uid))).running;
@@ -526,6 +628,8 @@ export class TenantManager {
       case "delete":
         return this.deleteTenant(a.tenant_id);
       case "refresh_box_token":
+        // a frozen tenant on a replaced machine: the rebuilt journal knows it, its files are gone
+        if (a.tenant.state === "frozen" && !fs.existsSync(this.composePath(UID_BASE + a.tenant.uid_number))) return this.prepareFrozen(a.tenant);
         return this.refreshBoxToken(a.tenant);
       case "orphan":
         log(`orphan ${a.tenant_id}: not in the desired set; reported, not removed`);
@@ -605,6 +709,45 @@ export class TenantManager {
   }
 
   private async startTenant(t: DesiredTenant, takeover: boolean, versionOverride?: string): Promise<void> {
+    const { uid, version, prev, boxTokenVersion } = await this.writeTenant(t, takeover, versionOverride);
+    this.stoppedFrozen.delete(t.tenant_id);
+    // an unfrozen tenant's reader answers to the same name as its writer: gone first
+    if (this.readersUp.delete(t.tenant_id) || prev?.applied_state === "frozen") {
+      await this.host.stopReader(uid, this.composePath(uid)).catch((e) => log(`reader stop ${t.tenant_id}: ${(e as Error).message}`));
+    }
+    await this.host.up(uid, this.composePath(uid));
+    this.journal.entries.set(t.tenant_id, {
+      tenant_id: t.tenant_id,
+      uid_number: t.uid_number,
+      applied_generation: t.generation,
+      applied_state: "active",
+      version,
+      committed_version: prev?.committed_version ?? null,
+      box_token_version: boxTokenVersion,
+      // a restart keeps the report schedule; a new tenant waits for data
+      started_at: prev?.started_at ?? new Date().toISOString(),
+      last_report_at: prev?.last_report_at ?? null,
+    });
+    log(`started ${t.tenant_id} as uid ${uid} on ${version}${takeover ? " (takeover)" : ""}`);
+  }
+
+  /** A tenant frozen from the start (an archived run): its files only, serveFrozen starts the reader. */
+  private async prepareFrozen(t: DesiredTenant): Promise<void> {
+    const { uid, version, prev, boxTokenVersion } = await this.writeTenant(t, false);
+    this.journal.entries.set(t.tenant_id, {
+      tenant_id: t.tenant_id,
+      uid_number: t.uid_number,
+      applied_generation: t.generation,
+      applied_state: "frozen",
+      version,
+      committed_version: prev?.committed_version ?? null,
+      box_token_version: boxTokenVersion,
+    });
+    log(`prepared frozen ${t.tenant_id} as uid ${uid} on ${version}`);
+  }
+
+  /** The tenant's user, directories, config files and credentials; starts nothing. */
+  private async writeTenant(t: DesiredTenant, takeover: boolean, versionOverride?: string) {
     const holder = uidHeldBy(this.journal.entries, t.tenant_id, t.uid_number);
     if (holder) throw new Error(`uid ${UID_BASE + t.uid_number} still belongs to ${holder} on this machine; not started (no data is shared between tenants)`);
     const uid = UID_BASE + t.uid_number;
@@ -647,24 +790,7 @@ export class TenantManager {
     else if (fs.readFileSync(pgwatchPath, "utf8") !== pgwatch) this.host.rewriteInPlace(pgwatchPath, pgwatch);
     this.host.writeFile(this.composePath(uid), composeFile(h, spec), 0, 0o600);
     this.creds.set(this.credSource(t, uid, credsToken, secrets));
-    // an unfrozen tenant's reader answers to the same name as its writer: gone first
-    if (this.readersUp.delete(t.tenant_id) || prev?.applied_state === "frozen") {
-      await this.host.stopReader(uid, this.composePath(uid)).catch((e) => log(`reader stop ${t.tenant_id}: ${(e as Error).message}`));
-    }
-    await this.host.up(uid, this.composePath(uid));
-    this.journal.entries.set(t.tenant_id, {
-      tenant_id: t.tenant_id,
-      uid_number: t.uid_number,
-      applied_generation: t.generation,
-      applied_state: "active",
-      version,
-      committed_version: prev?.committed_version ?? null,
-      box_token_version: secrets.box_token_version,
-      // a restart keeps the report schedule; a new tenant waits for data
-      started_at: prev?.started_at ?? new Date().toISOString(),
-      last_report_at: prev?.last_report_at ?? null,
-    });
-    log(`started ${t.tenant_id} as uid ${uid} on ${version}${takeover ? " (takeover)" : ""}`);
+    return { uid, version, prev, boxTokenVersion: secrets.box_token_version };
   }
 
   private async refreshBoxToken(t: DesiredTenant): Promise<void> {
@@ -680,6 +806,7 @@ export class TenantManager {
   }
 
   private async deleteTenant(tenantId: string): Promise<void> {
+    this.readersUp.delete(tenantId); // or a failed delete would bring its reader back
     const j = this.journal.entries.get(tenantId)!;
     const uid = UID_BASE + j.uid_number;
     await this.host.down(uid, this.composePath(uid));
@@ -715,7 +842,7 @@ export class TenantManager {
     const tenants = [];
     for (const [id, j] of this.journal.entries) {
       const uid = UID_BASE + j.uid_number;
-      const s = j.applied_state === "deleted" ? { running: false, fenced: false } : summarize(await this.host.ps(uid, this.composePath(uid)));
+      const s = j.applied_state === "deleted" ? { running: false, fenced: false } : await this.writerState(id, j);
       const hl = s.running ? await this.health(uid) : null;
       const lastCollect = lastCollectMs(hl);
       const commitAge = lastCommitAgeS(hl);

@@ -536,6 +536,11 @@ pub fn read_capped(p: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
         f.take(max).read_to_end(&mut v)?;
         return Ok(v);
     }
+    read_object_capped(p, max)
+}
+
+/// `read_capped` of a remote path from the object store itself, never from the overlay.
+pub fn read_object_capped(p: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
     let (r, key) = remote_of(p)?;
     let shown = p.display().to_string();
     let b = r.run(move |r| async move {

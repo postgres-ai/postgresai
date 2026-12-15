@@ -96,8 +96,19 @@ impl BucketCfg {
     }
 }
 
-/// Local working directory of an object-store store when `store.s3.local_dir` is not set.
+/// Local working directory of an object-store store when neither `work_dir` nor
+/// `store.s3.local_dir` is set.
 pub const DEFAULT_LOCAL_DIR: &str = "/var/lib/pgai-mon";
+
+/// Resolve the local WAL/staging working directory for a remote store:
+/// top-level `work_dir` (config or `--work-dir`) wins, then `store.s3.local_dir`,
+/// then `DEFAULT_LOCAL_DIR`.
+pub fn resolve_local_dir(work_dir: Option<&Path>, s3_local_dir: Option<&Path>) -> PathBuf {
+    work_dir
+        .or(s3_local_dir)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_LOCAL_DIR))
+}
 
 /// Kinds whose files cover a month (`day` is the month's first day).
 pub(crate) const MONTH_KINDS: &[&str] = &[

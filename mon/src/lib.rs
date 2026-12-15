@@ -8,6 +8,7 @@ pub const VERSION: &str = match option_env!("PGAI_MON_VERSION") {
 };
 
 pub mod admission;
+pub mod artifacts;
 pub mod auth;
 pub mod bucket;
 pub mod catalog;
@@ -42,7 +43,7 @@ pub enum Msg {
     Rec(model::Record),
     /// Append, then acknowledge once durable (backpressure for bulk producers).
     RecAck(model::Record, tokio::sync::oneshot::Sender<()>),
-    Flush(Option<tokio::sync::oneshot::Sender<()>>),
+    Flush(Option<tokio::sync::oneshot::Sender<Result<(), String>>>),
 }
 
 pub mod dictionary;

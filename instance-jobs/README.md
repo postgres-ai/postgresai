@@ -26,7 +26,7 @@ twenty minutes) report the container unhealthy. One that reached no verdict (a
 dropped connection, a 5xx, a 429) retries after 2s, doubling to a one-minute
 ceiling, and reports unhealthy once such a run has lasted five minutes.
 
-Four job kinds on the monitoring channel, in two groups. The DBLab and Joe
+Six job kinds on the monitoring channel, in three groups. The DBLab and Joe
 channels have one each of their own, `dblab_call` and `joe_call` -- see **The
 DBLab channel** and **The Joe channel** below.
 
@@ -76,6 +76,23 @@ anything but a single read-only statement (`not_read_only`), and that refusal,
 like a syntax or binder error, comes back as `invalid_args` carrying the
 store's own message. A result is trimmed to an 850000-byte budget and flagged
 `truncated` rather than refused — see **Caps on a query result** below.
+
+**Artifacts** — the files `pgai-mon upload-artifacts` put next to the store
+(flamegraphs, ASH dumps, logs), read with `GET /artifacts` and
+`GET /artifacts/<path>`. Never applied to anything either.
+
+| kind | args | result |
+|---|---|---|
+| `artifacts_list` | `{}` | `{schema, uploaded_at, files: [{path, bytes, size_bytes, sha256, content_type, kind}]}` |
+| `artifact_get` | `{"path": "<path from the list>"}` | `{path, content, content_type, bytes, size_bytes, encoding}` |
+
+`encoding` is `base64` for a file that is not UTF-8 text or holds a NUL byte,
+and absent otherwise. A result shares the 1,000,000-byte budget of a `sql`
+result but is never cut: a file that does not fit is sent as `gzip+base64` (gzip,
+then base64; `bytes` stays the original size). If that does not fit either, or
+the file is over 10 MiB, the job fails with class `result_too_large`.
+A missing file is `not_found`; a path that is not plain and relative is
+`invalid_args`.
 
 `promql_instant` and `promql_range` are refused by name with failure class
 `not_supported` ("use sql"): the store has no PromQL API. Any other kind this

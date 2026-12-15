@@ -27,9 +27,9 @@ pub fn store_thread(mut core: StoreCore, mut rx: tokio::sync::mpsc::Receiver<Msg
                     let _ = a.send(());
                 }
                 Msg::Flush(a) => {
-                    core.flush().unwrap();
+                    let r = core.flush().map(|_| ()).map_err(|e| format!("{e:#}"));
                     if let Some(a) = a {
-                        let _ = a.send(());
+                        let _ = a.send(r);
                     }
                 }
             }
@@ -69,7 +69,7 @@ impl Server {
     pub async fn flush(&self) {
         let (a, b) = tokio::sync::oneshot::channel();
         self.tx.send(Msg::Flush(Some(a))).await.unwrap();
-        b.await.unwrap();
+        b.await.unwrap().unwrap();
     }
 
     /// Run SQL on the reader; rows as JSON arrays.

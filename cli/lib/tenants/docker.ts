@@ -5,6 +5,7 @@
  */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import { isIPv4 } from "node:net";
 import * as path from "node:path";
 import { projectName } from "./template";
 
@@ -121,10 +122,14 @@ export class TenantHost {
   }
 
   async ps(uid: number, composePath: string): Promise<ServiceState[]> {
+    return (await this.psOrNull(uid, composePath)) ?? [];
+  }
+
+  /** `ps`, but null when Docker did not answer: an empty list then says nothing about the containers. */
+  async psOrNull(uid: number, composePath: string): Promise<ServiceState[] | null> {
     if (!fs.existsSync(composePath)) return [];
     const r = await this.compose(uid, composePath, ["ps", "-a", "--format", "json"]);
-    if (r.code !== 0) return [];
-    return parsePs(r.stdout);
+    return r.code === 0 ? parsePs(r.stdout) : null;
   }
 
   /** The tenant network's IPv4 subnets (CIDRs); none before its first up. */
@@ -133,11 +138,14 @@ export class TenantHost {
     return r.code === 0 ? r.stdout.split(/\s+/).filter((s) => /^\d+\.\d+\.\d+\.\d+\/\d+$/.test(s)) : [];
   }
 
-  /** The container's IP on the tenant's network, for the manager's own /health reads. */
+  /**
+   * The container's IPv4 address on the tenant's network, for the manager's own /health and /sql
+   * calls. Null when it is not running: Docker 29 then prints `invalid IP`, older ones nothing.
+   */
   async ip(uid: number, service: string): Promise<string | null> {
     const r = await this.run("docker", ["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", `${projectName(uid)}-${service}-1`]);
     const ip = r.stdout.trim();
-    return r.code === 0 && ip ? ip : null;
+    return r.code === 0 && isIPv4(ip) ? ip : null;
   }
 }
 

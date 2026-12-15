@@ -48,6 +48,14 @@ describe("tenant host commands", () => {
     await expect(new TenantHost(f.run).up(70001, "/nonexistent")).rejects.toThrow("pull access denied");
   });
 
+  test("ip: only a real IPv4 address (Docker 29 prints `invalid IP` for an exited container)", async () => {
+    const ip = (stdout: string, code = 0) => new TenantHost(fakeRunner({ "docker inspect": { code, stdout } }).run).ip(70001, "pgai-mon-reader");
+    expect(await ip("172.18.0.2\n")).toBe("172.18.0.2");
+    expect(await ip("invalid IP\n")).toBeNull();
+    expect(await ip("\n")).toBeNull();
+    expect(await ip("", 1)).toBeNull();
+  });
+
   test("an in-place rewrite keeps the inode a container has bind-mounted", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tm-"));
     const file = path.join(dir, "pgwatch-config");

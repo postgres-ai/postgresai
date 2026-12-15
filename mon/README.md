@@ -208,6 +208,11 @@ $B load --store DIR --input export.jsonl
 $B load-logs --store DIR --input /path/to/pglog
 # compact now (stop run/serve first)
 $B compact --store DIR --all
+
+# upload the files of an experiment (flamegraphs, ASH dumps, logs) next to the metrics
+$B upload-artifacts --store s3://bucket/prefix --dir ./results
+curl -s -H "$H" localhost:8765/artifacts                  # the list: path, bytes, sha256, content_type, kind
+curl -s -H "$H" localhost:8765/artifacts/cpu.svg          # one file
 ```
 
 `$B --help` and `$B <command> --help` list every command and option, including the
@@ -228,6 +233,20 @@ datasource shows only the status line of a failed request, so a panel names the 
 `csv`) fail with `result_too_large` (413) at the row or chart byte limit; they never return a
 partial chart. `rows` and `columnar` return whole rows up to their limits with `truncated: true`.
 
+### Artifacts
+
+`upload-artifacts` copies the files under `--dir` to `artifacts/` under the store root (`--subdir`
+changes the name, but the HTTP routes serve `artifacts/` only), then writes
+`artifacts/manifest.json`. It skips, with one line on stderr each, symlinks, names starting with
+`.`, names with `\`, `:`, `'` or a control character, and a top-level `manifest.json`. A second
+upload replaces the list; files that are no longer in it stay in the store.
+
+`GET /artifacts` returns the manifest (an empty `files` list when nothing was uploaded) and
+`GET /artifacts/<path>` one file of at most 10 MiB; a larger one is refused with
+`result_too_large` (413). Both need the same credentials as `/sql`. At most two such requests are
+served at once; another one gets `busy` (429). On an S3 store they read the bucket, never the
+writer's local directory: after a switch from a local store to S3, upload the files again.
+
 ## Config
 
 YAML, loaded by `run --config`. `store_dir` is the only required key (the environment
@@ -241,6 +260,7 @@ Top level:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `store_dir` | path or `s3://bucket/prefix` | required | Root of the store. |
+| `work_dir` | path | none | Local working directory of an S3 store, for example one per experiment run. Wins over `store.s3.local_dir`; `run --work-dir` wins over both. A local store ignores it. |
 | `metrics_yml` | path | `mon/metrics.yml` | Metric definitions (pgwatch format). Relative to the working directory. |
 | `preset` | string | `full` | Preset in `metrics.yml` that gives the metric list and intervals. |
 | `sources` | list | empty | Monitored nodes, inline. See the next table. |
@@ -289,7 +309,7 @@ Top level:
 | `row_group_size` | 122,880 | Rows per Parquet row group. |
 | `retention_days` | 0 | Days of samples, series, rollups, logs and plan events kept. 0 keeps everything. |
 | `texts_retention_days` | 0 | Days of query texts kept. 0 keeps everything. |
-| `s3.local_dir` | `/var/lib/pgai-mon` | Local working directory of an S3 store. |
+| `s3.local_dir` | `/var/lib/pgai-mon` | Local working directory of an S3 store, unless `work_dir` is set. |
 | `s3.upload_interval_s` | 300 | Seconds between commits to the bucket. |
 | `s3.lease_intervals` | 3 | A writer silent for this many upload intervals may be taken over. |
 | `s3.takeover` | `false` | Start even when another writer's lease is fresh. |
@@ -346,7 +366,7 @@ ancestor quota or CPU affinity limits it further.
 | `s3.inflight_mb` | 8 | Prefetch window. |
 | `s3.coalesce_kb` | 256 | Merge two planned ranges into one GET across a gap up to this. |
 | `s3.cache_dir`, `s3.cache_gb` | none, 2.0 | Local cache of fetched chunks and its size. |
-| `s3.catalog_ttl_ms` | 30,000 | How often a reader re-reads `catalog.json` from the bucket. |
+| `s3.catalog_ttl_ms` | 30,000 | How often a reader re-reads `catalog.json` from the bucket. A read-only server answers from the old catalog for at most this long. |
 | `s3.footer_mb` | 8 | Raw footers kept in memory. |
 | `s3.gets_warn` | 64 | A query with more GETs gets a warning in its reply. |
 | `s3.window_soft_pct` | 85 | The prefetch window shrinks so RSS stays under this share of the cap. 0: off. |
@@ -481,7 +501,8 @@ prefix holds no store, the working directory has no catalog and `<local_dir>/sto
 store (the compose layout), `run` moves that store into the working directory before it starts,
 and the first commit uploads it; a name present in both places refuses the start and moves
 nothing. A clean stop releases the lease with its last commit, so a new machine on the same
-prefix starts at once. A copy or an older snapshot of a writer's directory counts as another
+prefix starts at once. When the last flush or that commit fails, `run` exits non-zero and the data
+stays in the working directory. A copy or an older snapshot of a writer's directory counts as another
 writer while that writer's lease is fresh. At start the store must answer within 30 s, or the process exits with the
 reason (credentials, region, network). A writer whose commit finds another owner exits with
 code 4; started again on the same directory once the store is free, it adopts the owner's

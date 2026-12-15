@@ -14,6 +14,7 @@ use crate::metricdefs::MetricsFile;
 use crate::store::{empty_select, samples_raw_select, Shared, KINDS};
 use duckdb::Connection;
 use serde::Serialize;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -1645,7 +1646,11 @@ pub struct AppState {
     pub adm: Arc<crate::admission::Admission>,
     pub cache: Arc<crate::qcache::QueryCache>,
     pub shared: Shared,
+    /// Artifact requests served at once; each may hold `artifacts::DEFAULT_MAX_BYTES` or more.
+    pub artifact_slots: Arc<tokio::sync::Semaphore>,
 }
+
+const ARTIFACT_SLOTS: usize = 2;
 
 impl AppState {
     pub fn new(backend: Backend, cfg: HttpCfg, shared: Shared) -> Self {
@@ -1670,6 +1675,7 @@ impl AppState {
             cache: Arc::new(crate::qcache::QueryCache::new(0, 0, "")),
             cfg,
             shared,
+            artifact_slots: Arc::new(tokio::sync::Semaphore::new(ARTIFACT_SLOTS)),
         }
     }
 
@@ -1889,6 +1895,91 @@ async fn get_health(State(st): State<AppState>) -> Response {
     Json(health(&st).await).into_response()
 }
 
+fn artifact_err_response(e: crate::artifacts::ArtifactError) -> Response {
+    let (status, kind) = match &e {
+        crate::artifacts::ArtifactError::InvalidPath(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
+        crate::artifacts::ArtifactError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        crate::artifacts::ArtifactError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "result_too_large"),
+        crate::artifacts::ArtifactError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "error": {
+                "type": kind,
+                "message": e.to_string(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// An artifact response body: it keeps its slot until the client has it or goes away.
+struct ArtifactBody(Vec<u8>, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
+impl AsRef<[u8]> for ArtifactBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Run `read` on the blocking pool in one of the artifact slots; 429 `busy` when none is free.
+async fn read_in_slot(
+    st: &AppState,
+    read: impl FnOnce(&Path) -> Result<(Vec<u8>, &'static str), crate::artifacts::ArtifactError> + Send + 'static,
+) -> Result<(axum::body::Body, &'static str), Response> {
+    let Ok(slot) = st.artifact_slots.clone().try_acquire_owned() else {
+        let why = format!("{ARTIFACT_SLOTS} artifact requests are running; retry later");
+        return Err(err_response(QueryError::new("busy", why)));
+    };
+    let root = crate::bucket::read_root(&st.shared.root);
+    let task = tokio::task::spawn_blocking(move || {
+        read(&root).map(|(bytes, content_type)| {
+            let body = bytes::Bytes::from_owner(ArtifactBody(bytes, slot));
+            (axum::body::Body::from(body), content_type)
+        })
+    });
+    match task.await {
+        Ok(r) => r.map_err(artifact_err_response),
+        Err(e) => Err(artifact_err_response(crate::artifacts::ArtifactError::Other(
+            anyhow::anyhow!("artifact task panicked: {e}"),
+        ))),
+    }
+}
+
+async fn get_artifacts(State(st): State<AppState>) -> Response {
+    let read = |root: &Path| {
+        let manifest = crate::artifacts::read_manifest(root)?;
+        let bytes = serde_json::to_vec(&manifest).map_err(|e| crate::artifacts::ArtifactError::Other(e.into()))?;
+        Ok((bytes, "application/json"))
+    };
+    match read_in_slot(&st, read).await {
+        Ok((body, content_type)) => ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn get_artifact(State(st): State<AppState>, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    let read = move |root: &Path| crate::artifacts::read_artifact(root, &path, crate::artifacts::DEFAULT_MAX_BYTES);
+    match read_in_slot(&st, read).await {
+        Ok((body, content_type)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (
+                    axum::http::header::HeaderName::from_static("content-security-policy"),
+                    "sandbox",
+                ),
+                (
+                    axum::http::header::HeaderName::from_static("x-content-type-options"),
+                    "nosniff",
+                ),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(r) => r,
+    }
+}
+
 /// The body of GET /health: the process's counters and current values (selfmon.rs also
 /// writes them as `pgai_mon_*` series).
 pub async fn health(st: &AppState) -> serde_json::Value {
@@ -1976,6 +2067,8 @@ pub fn router(state: AppState) -> Router {
         .route("/sql", post(post_sql))
         .route("/schema", get(get_schema))
         .route("/health", get(get_health))
+        .route("/artifacts", get(get_artifacts))
+        .route("/artifacts/{*path}", get(get_artifact))
         .with_state(state)
 }
 
