@@ -21,6 +21,14 @@
 
 ### Added
 
+- `pgai forge` (https://gitlab.com/postgres-ai/postgresai/-/work_items/609), for organizations with Forge Private Beta
+  access: `runs` and `run <run-id>` show experiment runs, `request` asks for a new one for a Console issue with a spend
+  cap (`--max-usd`), `cancel <run-id>` cancels one that is still queued (organization admins), and `artifacts <run-id>`
+  lists the archived files or downloads one (`--get <path>`, `--out <file>`; `--instance <id>` when a run has several
+  archives). `request` always sends an idempotency key; when no confirmation arrives it is not repeated, and the error prints the
+  retry that cannot start a second run. MCP tools: `forge_runs_list`, `forge_run_get`, `forge_run_request` (the agent asks
+  the user to approve the prompt and the cap first), `forge_run_cancel`, `forge_artifacts_list`, `forge_artifact_get`.
+
 - For AI agents that watch issues (https://gitlab.com/postgres-ai/postgresai/-/work_items/543): `pgai issues list`
   and MCP `list_issues` rows now carry `priority` (P1, P2, P3 or null, read from the issue's P labels), `labels`
   (names), `updated_at`, `project_id` and `comment_count`. New filters: `--priority P1,P2` (any of the listed P

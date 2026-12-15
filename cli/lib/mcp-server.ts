@@ -47,6 +47,21 @@ import { vcpusArg } from "./deploy-surface";
 import { DBLAB_MCP_TOOLS, isDblabMcpTool, handleDblabToolCall, createPlatformBackend, createDirectEngineBackend, type DblabMcpBackend } from "./dblab-mcp";
 import { billingStatus } from "./billing";
 import {
+  FORGE_PROVIDERS,
+  MAX_ARTIFACT_TIMEOUT_S,
+  MCP_ARTIFACT_TIMEOUT_S,
+  cancelForgeRun,
+  createForgeRun,
+  getForgeArtifact,
+  getForgeRun,
+  listForgeArtifacts,
+  listForgeRuns,
+  parseForgeProvider,
+  parseIdempotencyKey,
+  parseMaxUsd,
+  parseTimeoutSeconds,
+} from "./forge";
+import {
   addJoeQuery,
   executeJoeCommand,
   formatJoeOutput,
@@ -402,6 +417,68 @@ export async function handleToolCall(
         // The CLI's exit codes: 0 a card on file, 3 none (the user's to add), 1 not known.
         return jsonReply(status, status.has_payment_method === null);
       }
+    }
+
+    // Thin Forge Private Beta tools (postgresai#609) -- Console RPCs only.
+    if (
+      toolName === "forge_runs_list" ||
+      toolName === "forge_run_get" ||
+      toolName === "forge_run_request" ||
+      toolName === "forge_run_cancel" ||
+      toolName === "forge_artifacts_list" ||
+      toolName === "forge_artifact_get"
+    ) {
+      // Only an org_id given here: the saved one can belong to another token's organization.
+      const scope = resolveMcpOrgScope(args, apiKey, { orgId: null });
+      if (scope.error) return scope.error;
+      const forgeApi = { apiKey, apiBaseUrl, debug, orgScope: scope.orgScope };
+
+      if (toolName === "forge_runs_list") {
+        const issueId = args.issue_id === undefined || args.issue_id === null ? undefined : String(args.issue_id);
+        return jsonReply(await listForgeRuns(forgeApi, { issueId, orgId: scope.orgId }));
+      }
+      if (toolName === "forge_run_get") {
+        return jsonReply(await getForgeRun(forgeApi, String(args.run_id ?? ""), uiBaseUrl));
+      }
+      if (toolName === "forge_run_request") {
+        const maxUsd = parseMaxUsd(args.max_usd as number | string | undefined, "max_usd");
+        const provider = parseForgeProvider(args.provider as string | undefined, "provider");
+        const idempotencyKey = parseIdempotencyKey(args.idempotency_key as string | undefined, "idempotency_key");
+        return jsonReply(
+          await createForgeRun(
+            forgeApi,
+            {
+              issueId: String(args.issue_id ?? ""),
+              prompt: String(args.prompt ?? ""),
+              maxUsd,
+              provider,
+              idempotencyKey,
+              orgId: scope.orgId,
+              surface: "mcp",
+            },
+            uiBaseUrl,
+          ),
+        );
+      }
+      if (toolName === "forge_run_cancel") {
+        return jsonReply(await cancelForgeRun(forgeApi, String(args.run_id ?? ""), uiBaseUrl));
+      }
+      // Which archive was used comes after the JSON, as a text of its own.
+      const notices: string[] = [];
+      const pollOpts = {
+        jobId: args.job_id === undefined || args.job_id === null ? undefined : String(args.job_id),
+        instanceId: args.instance_id === undefined || args.instance_id === null ? undefined : String(args.instance_id),
+        timeoutS: parseTimeoutSeconds(args.timeout_s as number | string | undefined, "timeout_s", MCP_ARTIFACT_TIMEOUT_S),
+        surface: "mcp" as const,
+        onNotice: (text: string) => notices.push(text),
+      };
+      const reply = jsonReply(
+        toolName === "forge_artifacts_list"
+          ? await listForgeArtifacts(forgeApi, String(args.run_id ?? ""), pollOpts)
+          : await getForgeArtifact(forgeApi, String(args.run_id ?? ""), String(args.path ?? ""), pollOpts),
+      );
+      reply.content.push(...notices.map((text) => ({ type: "text", text })));
+      return reply;
     }
 
     // `pgai mon deploy`, same steps and JSON; it does not wait for the box (a tool
@@ -1976,6 +2053,117 @@ export function mcpTools() {
           ...ORG_ID_TOOL_PROPERTY,
           debug: { type: "boolean", description: "Enable verbose debug logs" },
         },
+        additionalProperties: false,
+      },
+    },
+    // Forge Private Beta Tools (thin Console RPC client)
+    {
+      name: "forge_runs_list",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "List past and active Forge Private Beta waves for the organization (same as `pgai forge runs --json`). Returns a JSON array with id, status, cloud_provider, actual_cost_usd, estimated_cost_usd, max_cost_cap_usd, wave_number, monitoring_instance_id, and issue_id. Optionally filter by issue_id. Use forge_run_get for full details and the Console Monitoring Archive URL.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ...ORG_ID_TOOL_PROPERTY,
+          issue_id: { type: "string", description: "Optional Console issue ID to filter Forge runs" },
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "forge_run_get",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Fetch details for a single Forge Private Beta wave by run_id (same as `pgai forge run <run-id> --json`). Returns JSON with status, cloud_provider, actual_cost_usd, estimated_cost_usd, max_cost_cap_usd, issue_id, monitoring_instance_id, the canonical Console Monitoring Archive URL when a monitoring instance is assigned, and archives: every archived monitoring instance of the run with instance_id, name, data_through (null until it is finished) and archive_url. Follow up with forge_artifacts_list to inspect archived artifacts.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          run_id: { type: "string", description: "Forge run ID (from forge_runs_list or forge_run_request)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["run_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "forge_run_request",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      description: "Submit a new Forge wave request linked to a Console issue, with a USD spend cap (same as `pgai forge request --json`). It spends the organization's money: first show the user the exact prompt and max_usd, and call this tool only after they explicitly approve both. Requires Forge Private Beta access. If the reply is lost, the error gives the idempotency_key to retry with, so that no second run starts. Returns the created Forge run JSON; poll status with forge_run_get.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          issue_id: { type: "string", description: "Linked Console issue ID" },
+          prompt: { type: "string", description: "Experiment request prompt for the Forge wave" },
+          max_usd: { type: "number", exclusiveMinimum: 0, description: "Maximum USD spend cap (must be > 0, up to 4 decimal places)" },
+          provider: { type: "string", enum: [...FORGE_PROVIDERS], description: "Optional cloud provider (hetzner, aws, or gcp)" },
+          idempotency_key: { type: "string", description: "Optional key that makes a retry return the same run instead of starting another (default: generated)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["issue_id", "prompt", "max_usd"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "forge_run_cancel",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      description: "Cancel a Forge Private Beta wave that is still queued (same as `pgai forge cancel <run-id> --json`). It cannot be undone, so call it only when the user asks for it. Only an organization admin can cancel, and a wave that has started, finished or is already cancelled is refused. Returns the run JSON with status cancelled.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          run_id: { type: "string", description: "Forge run ID (from forge_runs_list or forge_run_request)" },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["run_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "forge_artifacts_list",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: `List archived custom monitoring artifacts for a Forge Private Beta run (same as \`pgai forge artifacts <run-id> --json\`), such as flamegraph.svg, ash.svg, pgbench.log, and observe.json. Waits up to timeout_s (default ${MCP_ARTIFACT_TIMEOUT_S}, under the 60 s limit of many MCP clients); if the archive needs longer, the error gives a job_id: call again with it to keep waiting. When the run has several archives and instance_id is omitted, a second text names the one used and the others. Fetch one artifact with forge_artifact_get.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          run_id: { type: "string", description: "Forge run ID" },
+          instance_id: { type: "string", description: "Which of the run's archives (archives[].instance_id from forge_run_get). Default: the run's monitoring_instance_id" },
+          job_id: { type: "string", description: "Optional existing artifact job UUID to resume polling without re-enqueueing" },
+          timeout_s: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_ARTIFACT_TIMEOUT_S,
+            description: `Poll timeout in seconds (1-${MAX_ARTIFACT_TIMEOUT_S}, default ${MCP_ARTIFACT_TIMEOUT_S})`,
+          },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["run_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "forge_artifact_get",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: `Fetch one archived custom artifact from a Forge Private Beta run by run_id and path (for example flamegraph.svg, ash.svg, pgbench.log, or observe.json). Returns JSON with content as text, or as base64 with encoding "base64" for a binary file; writes no local files. Waits up to timeout_s (default ${MCP_ARTIFACT_TIMEOUT_S}, under the 60 s limit of many MCP clients); if the archive needs longer, the error gives a job_id: call again with it to keep waiting.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          run_id: { type: "string", description: "Forge run ID" },
+          path: { type: "string", description: "Artifact path from forge_artifacts_list (e.g., flamegraph.svg, observe.json)" },
+          instance_id: { type: "string", description: "Which of the run's archives (archives[].instance_id from forge_run_get). Default: the run's monitoring_instance_id" },
+          job_id: { type: "string", description: "Optional existing artifact job UUID to resume polling without re-enqueueing" },
+          timeout_s: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_ARTIFACT_TIMEOUT_S,
+            description: `Poll timeout in seconds (1-${MAX_ARTIFACT_TIMEOUT_S}, default ${MCP_ARTIFACT_TIMEOUT_S})`,
+          },
+          ...ORG_ID_TOOL_PROPERTY,
+          debug: { type: "boolean", description: "Enable verbose debug logs" },
+        },
+        required: ["run_id", "path"],
         additionalProperties: false,
       },
     },

@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpServer } from "../lib/mcp-server";
 
-test("tools/list exposes all 33 tools with explicit safety hints and useful descriptions", async () => {
+test("tools/list exposes all 39 tools with explicit safety hints and useful descriptions", async () => {
   // Exercise the registered tools/list handler without stdio, credentials, or API calls.
   let listTools: (() => unknown) | undefined;
   const register = spyOn(Server.prototype, "setRequestHandler").mockImplementation((schema, handler) => {
@@ -15,7 +15,7 @@ test("tools/list exposes all 33 tools with explicit safety hints and useful desc
     expect(listTools).toBeDefined();
     const { tools } = ListToolsResultSchema.parse(await listTools!());
     // [readOnlyHint, idempotentHint, destructiveHint?, openWorldHint?]; openWorldHint defaults to true.
-    // delete_monitoring_instance + download_file are destructive; analyze_explain_plan runs offline.
+    // delete_monitoring_instance, download_file + forge_run_cancel are destructive; analyze_explain_plan runs offline.
     const expected: Record<string, [boolean, boolean, boolean?, boolean?]> = {
       orgs_list: [true, true],
       analyze_explain_plan: [true, true, false, false],
@@ -35,11 +35,14 @@ test("tools/list exposes all 33 tools with explicit safety hints and useful desc
       list_monitoring_instances: [true, true], monitoring_instance_status: [true, true],
       delete_monitoring_instance: [false, false, true], set_monitoring_instance: [false, true],
       list_projects: [true, true], billing_status: [true, true],
+      forge_runs_list: [true, true], forge_run_get: [true, true],
+      forge_run_request: [false, false], forge_artifacts_list: [true, true],
+      forge_artifact_get: [true, true], forge_run_cancel: [false, true, true],
       list_walls_and_cliffs: [true, true], inspect_wall_or_cliff: [true, true],
       simulate_upgrade_cliffs: [true, true], query_monitoring: [true, true],
     };
     expect(tools.map(tool => tool.name).sort()).toEqual(Object.keys(expected).sort());
-    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(19);
+    expect(tools.filter(tool => tool.annotations?.readOnlyHint).length).toBe(23);
     for (const tool of tools) {
       const [readOnlyHint, idempotentHint, destructiveHint = false, openWorldHint = true] = expected[tool.name]!;
       expect(tool.annotations).toEqual({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint });
@@ -71,6 +74,14 @@ test("tools/list exposes all 33 tools with explicit safety hints and useful desc
     const deploy = tools.find(t => t.name === "deploy_monitoring")!.inputSchema.properties!;
     for (const arg of ["supabase_project", "name", "reset_password"]) expect(deploy).toHaveProperty(arg);
     expect((tools.find(t => t.name === "monitoring_instance_status")!.inputSchema.properties!.wait_seconds as { maximum: number }).maximum).toBe(50);
+    const forgeRequestProps = tools.find(t => t.name === "forge_run_request")!.inputSchema.properties!;
+    expect(forgeRequestProps).toHaveProperty("idempotency_key");
+    for (const toolName of ["forge_artifacts_list", "forge_artifact_get"]) {
+      const props = tools.find(t => t.name === toolName)!.inputSchema.properties!;
+      expect(props).toHaveProperty("job_id");
+      expect(props).toHaveProperty("instance_id");
+      expect((props.timeout_s as { maximum: number }).maximum).toBe(900);
+    }
   } finally {
     register.mockRestore();
     connect.mockRestore();
