@@ -1095,6 +1095,15 @@ func TestEveryFailureIsClassified(t *testing.T) {
 		{fmt.Errorf("%w: json", errUnencodableResult),
 			"the collected result could not be encoded", "unencodable_result"},
 		{&collect.UpstreamError{StatusCode: 503}, "metric store returned 503", "store_error"},
+		// Worded for the artifact kinds only: the same 413 of a sql job keeps its text.
+		{&collect.UpstreamError{StatusCode: 413, StoreType: "result_too_large"},
+			"metric store returned 413", "store_error"},
+		{fmt.Errorf("%w: %w", collect.ErrArtifactTooLarge, &collect.UpstreamError{StatusCode: 413}),
+			"the file is too large to open here", "result_too_large"},
+		{fmt.Errorf("%w: %w", collect.ErrArtifactListTooLarge, &collect.UpstreamError{StatusCode: 413}),
+			"the file list is too large to open here", "result_too_large"},
+		{fmt.Errorf("%w: %w", collect.ErrArtifactNotFound, &collect.UpstreamError{StatusCode: 404}),
+			"the file was not found", "not_found"},
 		// THE STATUS IS PART OF THE CLASS on the two call channels (#402): a
 		// deleted clone's 404 and a broken engine's 500 both arrive inside an
 		// HTTP 200 as `status: failed`, and the Console had no way to tell them

@@ -9,6 +9,10 @@ use std::path::PathBuf;
 pub struct Config {
     /// Root of the store (WAL, Parquet, catalog).
     pub store_dir: PathBuf,
+    /// Optional per-run local WAL/staging working directory for remote stores.
+    /// Overrides the default `/var/lib/pgai-mon` and `store.s3.local_dir`.
+    #[serde(default)]
+    pub work_dir: Option<PathBuf>,
     /// pgwatch metrics.yml, read unchanged.
     #[serde(default = "d_metrics_yml")]
     pub metrics_yml: PathBuf,
@@ -606,13 +610,14 @@ impl Config {
     }
 
     /// `env` (the value of `PGAI_MON_STORE`), when set and not empty, replaces `store_dir`. An
-    /// object-store `store_dir` without `store.s3.local_dir` works in `bucket::DEFAULT_LOCAL_DIR`.
+    /// object-store `store_dir` uses `work_dir`, then `store.s3.local_dir`, then `bucket::DEFAULT_LOCAL_DIR`.
     pub fn with_store_env(mut self, env: Option<String>) -> Self {
         if let Some(v) = env.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             self.store_dir = PathBuf::from(v);
         }
-        if crate::objstore::is_remote(&self.store_dir) && self.store.s3.local_dir.is_none() {
-            self.store.s3.local_dir = Some(PathBuf::from(crate::bucket::DEFAULT_LOCAL_DIR));
+        if crate::objstore::is_remote(&self.store_dir) {
+            let local = crate::bucket::resolve_local_dir(self.work_dir.as_deref(), self.store.s3.local_dir.as_deref());
+            self.store.s3.local_dir = Some(local);
         }
         self
     }
@@ -693,6 +698,15 @@ mod tests {
             cfg("store_dir: s3://a/b\n", Some("/local")).store_dir,
             PathBuf::from("/local")
         );
+        // top-level work_dir isolates a remote store's local WAL/staging dir without store.s3.local_dir
+        let c = cfg("store_dir: /x\nwork_dir: /tmp/run-42\n", Some("s3://bkt/mon"));
+        assert_eq!(c.work_dir, Some(PathBuf::from("/tmp/run-42")));
+        assert_eq!(c.store.s3.local_dir, Some(PathBuf::from("/tmp/run-42")));
+        let c = cfg(
+            "store_dir: /x\nwork_dir: /tmp/run-99\nstore:\n  s3:\n    local_dir: /old/wd\n",
+            Some("s3://bkt/mon"),
+        );
+        assert_eq!(c.store.s3.local_dir, Some(PathBuf::from("/tmp/run-99")));
     }
 
     /// The file `pgai mon local-install --demo` writes (instances.demo.yml), as is.

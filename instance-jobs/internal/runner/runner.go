@@ -1383,6 +1383,12 @@ func classifyFailure(err error) (string, string) {
 		return "not supported: use sql (the metric store answers SQL, not PromQL)", "not_supported"
 	case errors.Is(err, collect.ErrWindowTooLong):
 		return "collection window is too long", "window_too_long"
+	case errors.Is(err, collect.ErrArtifactTooLarge):
+		return "the file is too large to open here", "result_too_large"
+	case errors.Is(err, collect.ErrArtifactListTooLarge):
+		return "the file list is too large to open here", "result_too_large"
+	case errors.Is(err, collect.ErrArtifactNotFound):
+		return "the file was not found", "not_found"
 	// Before the two arms below, which say "collection": a dblab_call is not
 	// one, and the text is what its caller is shown. The CLASS is unchanged --
 	// the platform stores and aggregates on that, and a timeout is a timeout

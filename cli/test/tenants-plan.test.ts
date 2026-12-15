@@ -77,6 +77,29 @@ describe("tenant reconcile plan", () => {
     ]);
   });
 
+  test("a tenant frozen from the start is prepared once; a suspended one we never created is not touched", () => {
+    const frozen = t("t1", { state: "frozen" });
+    expect(plan(set([frozen, t("t2", { state: "suspended" })]), new Map(), new Map())).toEqual([{ kind: "prepare", tenant: frozen }]);
+    expect(plan(set([frozen]), new Map([j("t1", { applied_state: "frozen" })]), new Map([r("t1", { running: false })]))).toEqual([]);
+  });
+
+  test("an archived run deleted before we saw it is prepared, then deleted; any other unknown one is not touched", () => {
+    const run = t("t1", { state: "deleting", archived: true });
+    expect(plan(set([run, t("t2", { state: "deleting" })]), new Map(), new Map())).toEqual([{ kind: "prepare", tenant: run }]);
+    expect(plan(set([run]), new Map([j("t1", { applied_state: "frozen" })]), new Map())).toEqual([{ kind: "delete", tenant_id: "t1" }]);
+  });
+
+  test("a frozen tenant gets a rotated box token", () => {
+    const frozen = t("t1", { state: "frozen", box_token_version: 2 });
+    const down = new Map([r("t1", { running: false })]);
+    expect(plan(set([frozen]), new Map([j("t1", { applied_state: "frozen" })]), down)).toEqual([{ kind: "refresh_box_token", tenant: frozen }]);
+    expect(plan(set([frozen]), new Map([j("t1", { applied_state: "frozen", box_token_version: 2 })]), down)).toEqual([]);
+    // also when its writer was fenced; an active fenced tenant is left alone
+    const fenced = new Map([r("t1", { running: false, fenced: true })]);
+    expect(plan(set([frozen]), new Map([j("t1", { applied_state: "frozen" })]), fenced)).toEqual([{ kind: "refresh_box_token", tenant: frozen }]);
+    expect(plan(set([t("t1", { box_token_version: 2 })]), new Map([j("t1")]), fenced)).toEqual([]);
+  });
+
   test("an empty set removes nothing; the missing tenants are orphans", () => {
     const a = plan(set([]), new Map([j("t1"), j("t2")]), new Map([r("t1"), r("t2")]));
     expect(a).toEqual([

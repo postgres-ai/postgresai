@@ -79,7 +79,8 @@ func (e *UpstreamError) Retryable() bool {
 }
 
 // Client queries the monitoring instance's own metric store, pgai-mon, directly:
-// one read-only SELECT per request to its /sql endpoint. The store sits on the
+// one read-only SELECT per request to its /sql endpoint, or a GET of its
+// /artifacts list or of one file under /artifacts/. The store sits on the
 // compose network, so none of the pull path's hostile-endpoint machinery
 // (Grafana datasource proxy, pinned datasource uid, dial-time SSRF guard, host
 // allowlist) exists here -- see instance-jobs/README.md. Redirects ARE refused,

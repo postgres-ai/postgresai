@@ -247,6 +247,10 @@ func Run(ctx context.Context, c *Client, kind string, args []byte, now time.Time
 		// Several queries in one job (the Console's dashboard panels): each
 		// answered on its own, in order, within one result budget.
 		return runSQLBatch(ctx, c, args)
+	case KindArtifactsList:
+		return runArtifactsList(ctx, c, args)
+	case KindArtifactGet:
+		return runArtifactGet(ctx, c, args)
 	case KindPromQLInstant, KindPromQLRange:
 		// Known, and refused by name: the store answers SQL only.
 		return Outcome{}, fmt.Errorf("%w (%s)", ErrPromQLNotSupported, kind)

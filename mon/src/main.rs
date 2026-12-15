@@ -24,6 +24,10 @@ enum Cmd {
     Run {
         #[arg(long)]
         config: PathBuf,
+        /// Local working directory (WAL, files not uploaded yet) of an object-store store.
+        /// Overrides `work_dir` and `store.s3.local_dir`; a local store ignores it.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
     },
     /// Serve SQL over an existing store (no collection). Compaction still runs.
     Serve {
@@ -172,6 +176,19 @@ enum Cmd {
         metrics_yml: Option<PathBuf>,
         sql: String,
     },
+    /// Upload experiment artifacts from a local directory to a store (s3://, file://, or local dir).
+    UploadArtifacts {
+        /// Store root: s3://bucket/prefix, file:///dir or a local directory.
+        #[arg(long)]
+        store: String,
+        /// Directory to upload, with its subdirectories. Symlinks, names starting with "." and
+        /// names with \, : or ' are skipped with a line on stderr.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Directory under the store root. GET /artifacts serves "artifacts" only.
+        #[arg(long, default_value = "artifacts")]
+        subdir: String,
+    },
     /// Internal (tests/kill9.rs): crash test writer: append deterministic samples and flush until killed.
     #[command(hide = true)]
     CrashtestWrite {
@@ -215,7 +232,14 @@ fn main() -> anyhow::Result<()> {
 fn main_cmd() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Run { config } => run(config::Config::load(&config)?),
+        Cmd::Run { config, work_dir } => {
+            let mut cfg = config::Config::load(&config)?;
+            if let Some(wd) = work_dir {
+                cfg.work_dir = Some(wd.clone());
+                cfg.store.s3.local_dir = Some(wd);
+            }
+            run(cfg)
+        }
         Cmd::Serve {
             store,
             listen,
@@ -276,6 +300,7 @@ fn main_cmd() -> anyhow::Result<()> {
             }
             let cfg = config::Config {
                 store_dir: store,
+                work_dir: None,
                 metrics_yml: metrics_yml.unwrap_or_else(|| PathBuf::from("/nonexistent")),
                 preset: "full".into(),
                 sources: vec![],
@@ -423,6 +448,11 @@ fn main_cmd() -> anyhow::Result<()> {
             println!("{}", serde_json::json!({ "load_logs": st }));
             Ok(())
         }
+        Cmd::UploadArtifacts { store, dir, subdir } => {
+            let manifest = artifacts::upload_dir(&store, &dir, &subdir)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
         Cmd::SqlWorker { spec } => sqlproc::child_main(&spec),
         Cmd::CrashtestWrite {
             store,
@@ -479,12 +509,7 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     // store_dir s3://bucket/prefix: the writer works in store.s3.local_dir and commits to the
     // bucket (bucket.rs); its reader reads the bucket with that directory as the overlay
     let bucket = if objstore::is_remote(&cfg.store_dir) && !cfg.read_only {
-        let local = cfg
-            .store
-            .s3
-            .local_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(bucket::DEFAULT_LOCAL_DIR));
+        let local = bucket::resolve_local_dir(cfg.work_dir.as_deref(), cfg.store.s3.local_dir.as_deref());
         let b = bucket::Bucket::open(
             &cfg.store_dir.to_string_lossy(),
             &local,
@@ -584,10 +609,20 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
         std::thread::Builder::new().name("store-ro".into()).spawn(move || {
             while let Some(m) = rx.blocking_recv() {
                 if let Msg::Flush(Some(a)) = m {
-                    let _ = a.send(());
+                    let _ = a.send(Ok(()));
                 }
             }
         })?;
+        // Another process may still write this store. The SQL worker re-reads the catalog on its
+        // own; the result cache is judged against this process's copy, so that must follow too.
+        // A thread of its own: no request waits for the read.
+        let (sh, every) = (shared.clone(), cfg.http.s3.catalog_ttl_ms.max(500));
+        std::thread::Builder::new()
+            .name("catalog-ro".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(every));
+                sqlproc::reload_catalog(&sh, 0);
+            })?;
         return serve_loop(cfg, mf, objects, shared, backend, tx, None, views_text, auth);
     };
     // Store thread: sole owner of the WAL and the flush path.
@@ -626,11 +661,12 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
                     let _ = ack.send(());
                 }
                 Msg::Flush(ack) => {
-                    if let Err(e) = core.flush() {
+                    let r = core.flush().map(|_| ()).map_err(|e| {
                         eprintln!("store: flush failed (data stays in WAL): {e}");
-                    }
+                        format!("{e:#}")
+                    });
                     if let Some(a) = ack {
-                        let _ = a.send(());
+                        let _ = a.send(r);
                     }
                 }
             }
@@ -717,7 +753,7 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     }
 
     let final_tx = tx.clone();
-    let res = serve_loop(
+    let mut res = serve_loop(
         cfg,
         mf,
         objects,
@@ -734,14 +770,27 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     // committed offsets).
     if let Some(b) = &bucket {
         let (a, r) = tokio::sync::oneshot::channel();
-        if final_tx.blocking_send(Msg::Flush(Some(a))).is_ok() {
-            let _ = r.blocking_recv();
+        let flushed = match final_tx.blocking_send(Msg::Flush(Some(a))) {
+            Err(_) => Err("store channel closed".to_string()),
+            Ok(()) => r.blocking_recv().unwrap_or_else(|_| Err("store thread dropped".into())),
+        };
+        // The first error is the exit status; a failed flush still uploads what earlier flushes
+        // wrote and releases the lease.
+        if let Err(e) = flushed {
+            let msg = format!(
+                "bucket: final WAL flush failed (data stays in {}): {e}",
+                b.local.display()
+            );
+            eprintln!("{msg}");
+            res = res.and(Err(anyhow::anyhow!(msg)));
         }
         if let Err(e) = b.release(&shared) {
-            eprintln!(
+            let msg = format!(
                 "bucket: final upload failed (data stays in {}): {e:#}",
                 b.local.display()
             );
+            eprintln!("{msg}");
+            res = res.and(Err(anyhow::anyhow!(msg)));
         }
     }
     res
@@ -852,8 +901,16 @@ fn serve_loop(
         };
         axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
         let (a, b) = tokio::sync::oneshot::channel();
-        let _ = tx.send(Msg::Flush(Some(a))).await;
-        let _ = b.await;
+        let flushed = match tx.send(Msg::Flush(Some(a))).await {
+            Err(_) => Err("store channel closed".to_string()),
+            Ok(()) => b.await.unwrap_or_else(|_| Err("store thread dropped".into())),
+        };
+        if let Err(e) = flushed {
+            let msg = format!("store: shutdown flush failed: {e}");
+            // With a bucket, `run` flushes once more and that flush decides.
+            anyhow::ensure!(writable && objstore::is_remote(&cfg.store_dir), msg);
+            eprintln!("{msg}; trying once more");
+        }
         anyhow::Ok(())
     })?;
     drop(store_thread);

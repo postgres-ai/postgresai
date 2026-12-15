@@ -11,7 +11,10 @@
  * - only tenants marked `suspended` / `frozen` are stopped, only `deleting` ones are
  *   deleted, at most MAX_DELETES_PER_SYNC per call;
  * - a local tenant missing from the set is reported as an orphan, never removed;
- * - a tenant the journal does not know is never touched (it was not created by us);
+ * - a tenant the journal does not know is never touched (it was not created by us), except
+ *   a frozen one: its reader is prepared, nothing is started (an archived run is frozen
+ *   from the start, platform-all#1468), and an archived run that is already being deleted:
+ *   its files in the store are removed;
  * - a fenced tenant (its pgai-mon exited 4) is never restarted automatically.
  */
 
@@ -26,6 +29,8 @@ export interface DesiredTenant {
   rds: { region: string; instance_id: string } | null;
   extra_ports: number[];
   box_token_version: number;
+  /** An archived run (platform-all#1468): its data is in the store without this host having written it. */
+  archived?: boolean;
 }
 
 export interface DesiredSet {
@@ -63,6 +68,7 @@ export interface RunningTenant {
 
 export type Action =
   | { kind: "create"; tenant: DesiredTenant }
+  | { kind: "prepare"; tenant: DesiredTenant }
   | { kind: "start"; tenant: DesiredTenant; takeover: boolean }
   | { kind: "restart"; tenant: DesiredTenant }
   | { kind: "stop"; tenant: DesiredTenant; to: "suspended" | "frozen" }
@@ -96,18 +102,26 @@ export function plan(
       if (j && j.applied_state !== "deleted" && deletes < MAX_DELETES_PER_SYNC) {
         actions.push({ kind: "delete", tenant_id: t.tenant_id });
         deletes++;
+      } else if (!j && t.archived) {
+        // deleted before this host ever saw it: prepared now, so that the next pass deletes its files
+        actions.push({ kind: "prepare", tenant: t });
       }
       continue;
     }
 
     if (!j) {
       if (t.state === "active") actions.push({ kind: "create", tenant: t });
-      // a suspended/frozen tenant we never created has nothing to stop
+      else if (t.state === "frozen") actions.push({ kind: "prepare", tenant: t });
+      // a suspended tenant we never created has nothing to stop
       continue;
     }
 
     if (r?.fenced) {
-      // another writer took the lease: never fight it automatically
+      // another writer took the lease: never fight it automatically. A frozen tenant's reader
+      // writes nothing, and its job runner still needs the rotated token.
+      if (t.state === "frozen" && j.applied_state === "frozen" && t.box_token_version !== j.box_token_version) {
+        actions.push({ kind: "refresh_box_token", tenant: t });
+      }
       continue;
     }
 
@@ -116,6 +130,9 @@ export function plan(
       // reader is served from it) (REV !626)
       if (r?.running || j.applied_state !== t.state) {
         actions.push({ kind: "stop", tenant: t, to: t.state });
+      } else if (t.state === "frozen" && t.box_token_version !== j.box_token_version) {
+        // its job runner, started on demand, polls with this token
+        actions.push({ kind: "refresh_box_token", tenant: t });
       }
       continue;
     }
