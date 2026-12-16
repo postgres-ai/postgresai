@@ -6,62 +6,38 @@
   },
   "metadata": {
     "description": "Free PostgreSQL 17-19 engineering skills and AI-native PostgresAI monitoring",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "plugins": [
     {
       "name": "postgres-skills",
-      "source": "./",
-      "strict": false,
+      "source": "./plugins/postgres-skills",
       "description": "Standalone free PostgreSQL 17-19 engineering skills (migrations, query tuning, schema design, operations, testing, core hacking) with zero platform tooling required",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": {
         "name": "PostgresAI"
       },
-      "license": "Apache-2.0",
-      "skills": [
-        "./skills/postgres-migrations",
-        "./skills/postgres-query-tuning",
-        "./skills/postgres-schema-design",
-        "./skills/postgres-operations",
-        "./skills/postgres-testing",
-        "./skills/postgres-hacking"
-      ]
+      "license": "Apache-2.0"
     },
     {
       "name": "pgai",
-      "source": "./",
-      "strict": false,
+      "source": "./plugins/pgai",
       "description": "Free PostgreSQL 17-19 skills (migrations, query tuning, schema design, operations, testing, core hacking) plus PostgresAI monitoring, health checks, and root cause analysis",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": {
         "name": "PostgresAI"
       },
-      "license": "Apache-2.0",
-      "skills": [
-        "./skills/postgres-migrations",
-        "./skills/postgres-query-tuning",
-        "./skills/postgres-schema-design",
-        "./skills/postgres-operations",
-        "./skills/postgres-testing",
-        "./skills/postgres-hacking",
-        "./skills/postgresai"
-      ]
+      "license": "Apache-2.0"
     },
     {
       "name": "dblab",
-      "source": "./",
-      "strict": false,
+      "source": "./plugins/dblab",
       "description": "DBLab + Joe for agents: Cloud DBLab setup with a human yes on billing, safe migration loops, Joe optimization evidence bundles, Supabase auth-as and inbox",
-      "version": "1.0.0",
+      "version": "1.2.0",
       "author": {
         "name": "PostgresAI"
       },
-      "license": "Apache-2.0",
-      "skills": [
-        "./skills/dblab-cloud-setup",
-        "./skills/dblab-daily-agent"
-      ]
+      "license": "Apache-2.0"
     }
   ]
 }

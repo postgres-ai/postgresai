@@ -1,0 +1,14 @@
+{
+  "name": "postgres-skills",
+  "version": "1.2.0",
+  "description": "Standalone free PostgreSQL 17-19 engineering skills (migrations, query tuning, schema design, operations, testing, core hacking) with zero platform tooling required",
+  "author": {
+    "name": "PostgresAI",
+    "email": "team@postgres.ai",
+    "url": "https://postgres.ai"
+  },
+  "homepage": "https://postgres.ai",
+  "repository": "https://github.com/postgres-ai/postgresai",
+  "license": "Apache-2.0",
+  "icon": "./assets/icon.png"
+}

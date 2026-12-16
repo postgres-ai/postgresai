@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "postgresai": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "pgai",
+        "mcp",
+        "start"
+      ]
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "pgai",
+  "version": "1.2.0",
+  "description": "PostgreSQL 17-19 agent skills and PostgresAI monitoring, health checks, and MCP tools.",
+  "author": {
+    "name": "PostgresAI",
+    "email": "team@postgres.ai",
+    "url": "https://postgres.ai"
+  },
+  "homepage": "https://postgres.ai",
+  "repository": "https://github.com/postgres-ai/postgresai",
+  "license": "Apache-2.0",
+  "skills": "./skills/",
+  "mcpServers": "./mcp_config.json",
+  "interface": {
+    "displayName": "PostgresAI",
+    "shortDescription": "Postgres skills, monitoring, and MCP tools",
+    "developerName": "PostgresAI",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://postgres.ai",
+    "logo": "./assets/icon.png"
+  }
+}

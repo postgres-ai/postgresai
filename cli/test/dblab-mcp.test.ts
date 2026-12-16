@@ -1893,8 +1893,8 @@ describe("skill pack", () => {
   test("marketplace lists the dblab plugin and its skills", () => {
     const m = JSON.parse(readFileSync(join(REPO, ".claude-plugin", "marketplace.json"), "utf8"));
     const p = m.plugins.find((x: any) => x.name === "dblab");
-    expect(p.source).toBe("./");
-    for (const s of p.skills) expect(existsSync(join(REPO, s, "SKILL.md"))).toBe(true);
+    expect(p.source).toBe("./plugins/dblab");
+    for (const s of ["dblab-cloud-setup", "dblab-daily-agent"]) expect(existsSync(join(REPO, p.source, "skills", s, "SKILL.md"))).toBe(true);
     expect(m.plugins.find((x: any) => x.name === "pgai")).toBeTruthy();
   });
 });

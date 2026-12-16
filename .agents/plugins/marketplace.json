@@ -1,0 +1,20 @@
+{
+  "name": "postgresai",
+  "interface": {
+    "displayName": "PostgresAI"
+  },
+  "plugins": [
+    {
+      "name": "pgai",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

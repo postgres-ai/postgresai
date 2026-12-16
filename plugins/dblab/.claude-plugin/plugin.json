@@ -1,0 +1,14 @@
+{
+  "name": "dblab",
+  "version": "1.2.0",
+  "description": "DBLab + Joe for agents: Cloud DBLab setup with a human yes on billing, safe migration loops, Joe optimization evidence bundles, Supabase auth-as and inbox",
+  "author": {
+    "name": "PostgresAI",
+    "email": "team@postgres.ai",
+    "url": "https://postgres.ai"
+  },
+  "homepage": "https://postgres.ai",
+  "repository": "https://github.com/postgres-ai/postgresai",
+  "license": "Apache-2.0",
+  "icon": "./assets/icon.png"
+}
