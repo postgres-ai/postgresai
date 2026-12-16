@@ -35,14 +35,23 @@ const (
 	dbTokenBootWindow = 15 * time.Minute
 )
 
-// DBTokenRelay serves GET /supabase/db-token with bearer-token authentication,
-// holding the Supabase OAuth access token strictly in memory (never on disk).
+// DBTokenRelay serves GET /supabase/db-token with bearer-token authentication and, in process,
+// the host-metrics relay (Token, Rejected, Reread), holding the Supabase OAuth access token
+// strictly in memory (never on disk). A ForHostMetrics relay is not mounted on /supabase/db-token.
 type DBTokenRelay struct {
-	mu            sync.Mutex
-	load          func() (config.Config, error)
-	logger        *slog.Logger
-	now           func() time.Time
-	token         string
+	mu     sync.Mutex
+	load   func() (config.Config, error)
+	logger *slog.Logger
+	// purpose: "" = the database login (Database Token Access boxes); "host_metrics" = a box with
+	// its own monitoring role that holds the token only for the host-metrics relay.
+	purpose string
+	now     func() time.Time
+	token   string
+	// ref is the Supabase project the token's grant covers, kept and cleared with token.
+	ref string
+	// stale makes the next fetch re-read the platform's kept token (never rotating it), e.g.
+	// after the host-metrics relay saw the token lack a scope the customer may have granted since.
+	stale         bool
 	expiresAt     time.Time
 	fetchedAt     time.Time
 	status        string
@@ -56,6 +65,13 @@ type DBTokenRelay struct {
 
 func NewDBTokenRelay(load func() (config.Config, error), logger *slog.Logger) *DBTokenRelay {
 	return &DBTokenRelay{load: load, logger: logger, now: time.Now}
+}
+
+// ForHostMetrics makes the relay fetch the token from v1.supabase_host_metrics_token, for host
+// metrics only; it must not be registered as the database login (platform-all#1455).
+func (r *DBTokenRelay) ForHostMetrics() *DBTokenRelay {
+	r.purpose = "host_metrics"
+	return r
 }
 
 // Register mounts GET /supabase/db-token onto mux.
@@ -153,22 +169,68 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	now := r.now()
-	forceRefresh := req.URL.Query().Get("refresh") == "1"
-
-	transient := r.status == "upstream_error" || r.status == "invalid_credential"
-	if !transient && !forceRefresh && r.tokenFreshLocked(now) {
+	status, ok := r.obtainLocked(req.Context(), cfg, err, req.URL.Query().Get("refresh") == "1")
+	if ok {
 		r.writeToken(w)
 		return
+	}
+	r.writeUnavailable(w, status)
+}
+
+// Token hands the host-metrics relay (same process) the current access token and its project
+// ref. It never rotates the token: a rotation would revoke the token pgai-mon logs in with.
+// status is "ok" when token is set, else why there is none.
+func (r *DBTokenRelay) Token(ctx context.Context) (token, ref, status string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg, err := r.load()
+	status, ok := r.obtainLocked(ctx, cfg, err, false)
+	if !ok {
+		return "", "", status
+	}
+	return r.token, r.ref, "ok"
+}
+
+// Rejected serves the host-metrics relay after Supabase refused the token with this SHA-256, the
+// way ?refresh=1 serves pgai-mon: the platform hands out the grant's newer token when another box
+// rotated it, else rotates the rejected one (debounced, as for pgai-mon).
+func (r *DBTokenRelay) Rejected(ctx context.Context, sha string) (token, ref, status string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.token != "" && sha256Hex(r.token) != sha {
+		return r.token, r.ref, "ok" // already holds a newer token
+	}
+	cfg, err := r.load()
+	status, ok := r.obtainLocked(ctx, cfg, err, true)
+	if !ok {
+		return "", "", status
+	}
+	return r.token, r.ref, "ok"
+}
+
+// Reread makes the next fetch re-read the platform's kept token without rotating it (the fetch
+// cooldowns still apply).
+func (r *DBTokenRelay) Reread() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stale = true
+}
+
+// obtainLocked must be called with mu held. It reports whether r.token can be served now and,
+// when it cannot, the status to report. It fetches from the platform under the cooldowns.
+func (r *DBTokenRelay) obtainLocked(ctx context.Context, cfg config.Config, cfgErr error, forceRefresh bool) (string, bool) {
+	now := r.now()
+
+	transient := r.status == "upstream_error" || r.status == "invalid_credential"
+	if !transient && !forceRefresh && !r.stale && r.tokenFreshLocked(now) {
+		return "ok", true
 	}
 
 	if !transient && forceRefresh && !r.lastRefresh.IsZero() && now.Sub(r.lastRefresh) < dbTokenRefreshDebounce {
 		if r.tokenUnexpiredLocked(now) {
-			r.writeToken(w)
-			return
+			return "ok", true
 		}
-		r.writeUnavailable(w, r.status)
-		return
+		return r.status, false
 	}
 
 	// Back off briefly on a failed fetch, including forced refresh requests.
@@ -180,25 +242,21 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 	}
 	if !r.lastFetch.IsZero() && now.Sub(r.lastFetch) < cooldown {
 		if r.status == "ok" && r.tokenUnexpiredLocked(now) && !forceRefresh {
-			r.writeToken(w)
-			return
+			return "ok", true
 		}
 		if !forceRefresh || transient || r.status == "consent_needed" || r.status == "not_supabase" {
-			r.writeUnavailable(w, r.status)
-			return
+			return r.status, false
 		}
 	}
 
-	if err != nil || cfg.Problem() != "" {
+	if cfgErr != nil || cfg.Problem() != "" {
 		// Do NOT consume the 5m fetchCooldown on startup config races: .pgwatch-config
 		// may still be written right after compose starts.
-		r.writeUnavailable(w, "configuration_unavailable")
-		return
+		return "configuration_unavailable", false
 	}
 	if cfg.InstanceSecret == "" {
 		// Same: never burn 5m cooldown while provisioning is delivering instance_secret.
-		r.writeUnavailable(w, "instance_secret_missing")
-		return
+		return "instance_secret_missing", false
 	}
 
 	// Retry a failed rotation with the same rejected token, even on a regular scrape.
@@ -213,25 +271,24 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 	}
 	r.status = "upstream_error"
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), platformTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), platformTimeout)
 	defer cancel()
 	c, callErr := platform.NewClient(cfg.APIBaseURL, "", platformTimeout).SupabaseDBTokenCredential(
 		ctx,
 		platform.Credentials{APIToken: cfg.APIToken, InstanceID: cfg.InstanceID},
 		cfg.InstanceSecret,
 		rejectedSHA,
+		r.purpose,
 	)
 	if callErr != nil {
-		r.writeUnavailable(w, r.status)
-		return
+		return r.status, false
 	}
 
 	switch c.Status {
 	case "ok":
 		if strings.TrimSpace(c.AccessToken) == "" {
 			r.status = "invalid_credential"
-			r.writeUnavailable(w, r.status)
-			return
+			return r.status, false
 		}
 		var exp time.Time
 		if c.ExpiresAt != "" {
@@ -240,20 +297,23 @@ func (r *DBTokenRelay) serveToken(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		r.token = c.AccessToken
+		r.ref = c.ProjectRef
+		r.stale = false
 		r.expiresAt = exp
 		r.fetchedAt = r.now()
 		r.status = "ok"
-		r.writeToken(w)
+		return "ok", true
 	case "not_supabase", "consent_needed", "upstream_error":
 		if c.Status == "consent_needed" || c.Status == "not_supabase" {
 			r.token = ""
+			r.ref = ""
 			r.expiresAt = time.Time{}
 		}
 		r.status = c.Status
-		r.writeUnavailable(w, r.status)
+		return r.status, false
 	default:
 		r.status = "upstream_error"
-		r.writeUnavailable(w, r.status)
+		return r.status, false
 	}
 }
 

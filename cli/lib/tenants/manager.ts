@@ -773,7 +773,8 @@ export class TenantManager {
     const dbToken = secrets.supabase_db_token === true && !!secrets.instance_secret;
     const relayPath = `${cdir}/dbtoken-relay.secret`;
     const relaySecret = !dbToken ? null : fs.existsSync(relayPath) ? fs.readFileSync(relayPath, "utf8").trim() || token() : token();
-    const spec = { tenantId: t.tenant_id, uid, version, retentionDays: t.retention_days, takeover, rds: t.rds, cluster: secrets.cluster, dbTokenSecret: relaySecret };
+    const spec = { tenantId: t.tenant_id, uid, version, retentionDays: t.retention_days, takeover, rds: t.rds, cluster: secrets.cluster, dbTokenSecret: relaySecret,
+      supabaseHostMetricsRef: relaySecret && secrets.supabase_host_metrics ? secrets.supabase_project_ref ?? null : null };
     this.host.writeFile(`${cdir}/pgai-mon.yml`, pgaiMonConfig(h, spec), uid, 0o400);
     // used only while the tenant is frozen (its Console queries)
     this.host.writeFile(`${cdir}/reader.yml`, pgaiMonReaderConfig(h, spec), uid, 0o400);

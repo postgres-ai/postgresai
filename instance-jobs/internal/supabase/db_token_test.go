@@ -1,6 +1,7 @@
 package supabase
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -432,5 +433,102 @@ func TestDBTokenRelayHeldShortTTLServes200DuringCooldown(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected debounce to keep upstream refresh calls at 2, got %d", calls.Load())
+	}
+}
+
+// platform-all#1455: a box with its own monitoring role asks v1.supabase_host_metrics_token for
+// the token (host metrics only); a Database Token Access box keeps v1.supabase_db_token_credential.
+func TestDBTokenRelayPurpose(t *testing.T) {
+	for _, hostOnly := range []bool{false, true} {
+		var seen atomic.Value
+		seen.Store("")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen.Store(r.URL.Path)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "project_ref": "abcdefghijklmnopqrst",
+				"access_token": "sbp_tok", "expires_at": time.Now().Add(24 * time.Hour).Format(time.RFC3339)})
+		}))
+		cfg := config.Config{APIBaseURL: srv.URL, APIToken: "org-api-token", InstanceID: "11111111-1111-1111-1111-111111111111", InstanceSecret: "inst-secret-hex"}
+		relay := NewDBTokenRelay(func() (config.Config, error) { return cfg, nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		want := "/rpc/supabase_db_token_credential"
+		if hostOnly {
+			relay.ForHostMetrics()
+			want = "/rpc/supabase_host_metrics_token"
+		}
+		if tok, _, status := relay.Token(context.Background()); tok == "" {
+			t.Fatalf("hostOnly=%v: no token, status %s", hostOnly, status)
+		}
+		if got := seen.Load().(string); got != want {
+			t.Fatalf("hostOnly=%v: called %q, want %q", hostOnly, got, want)
+		}
+		srv.Close()
+	}
+}
+
+// platform-all#1455: after a scope back-off the host-metrics relay calls Reread so the real relay
+// picks up a re-consent's token from the platform, without rotating it; without Reread the relay
+// keeps serving its cached token.
+func TestDBTokenRelayRereadPicksUpKeptToken(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	kept := "sbp_kept_a"
+	var rejected atomic.Value
+	rejected.Store("")
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if s, ok := body["rejected_token_sha256"].(string); ok {
+			rejected.Store(s)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "project_ref": "abcdefghijklmnopqrst",
+			"access_token": kept, "expires_at": now.Add(24 * time.Hour).Format(time.RFC3339)})
+	}))
+	defer srv.Close()
+	cfg := config.Config{APIBaseURL: srv.URL, APIToken: "org-api-token", InstanceID: "11111111-1111-1111-1111-111111111111", InstanceSecret: "inst-secret-hex"}
+	relay := NewDBTokenRelay(func() (config.Config, error) { return cfg, nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	relay.now = func() time.Time { return now }
+
+	if tok, _, _ := relay.Token(context.Background()); tok != "sbp_kept_a" {
+		t.Fatalf("first token %q", tok)
+	}
+	kept = "sbp_kept_b" // a re-consent: the platform now keeps another token
+	now = now.Add(16 * time.Minute)
+	if tok, _, _ := relay.Token(context.Background()); tok != "sbp_kept_a" {
+		t.Fatalf("without Reread the cached token must be served, got %q", tok)
+	}
+	relay.Reread()
+	if tok, _, _ := relay.Token(context.Background()); tok != "sbp_kept_b" {
+		t.Fatalf("after Reread the platform's kept token must be served, got %q", tok)
+	}
+	if s := rejected.Load().(string); s != "" {
+		t.Fatalf("Reread must not rotate the token (rejected_token_sha256 sent)")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("platform calls %d, want 2", calls.Load())
+	}
+}
+
+// Rejected for a token the relay no longer holds returns the newer one without a platform call:
+// a stale refusal must not rotate the grant's token again.
+func TestDBTokenRelayRejectedOlderTokenNoPlatformCall(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "project_ref": "abcdefghijklmnopqrst",
+			"access_token": "sbp_held", "expires_at": now.Add(24 * time.Hour).Format(time.RFC3339)})
+	}))
+	defer srv.Close()
+	cfg := config.Config{APIBaseURL: srv.URL, APIToken: "org-api-token", InstanceID: "11111111-1111-1111-1111-111111111111", InstanceSecret: "inst-secret-hex"}
+	relay := NewDBTokenRelay(func() (config.Config, error) { return cfg, nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	relay.now = func() time.Time { return now }
+	if tok, _, _ := relay.Token(context.Background()); tok != "sbp_held" {
+		t.Fatalf("token %q", tok)
+	}
+	if tok, _, st := relay.Rejected(context.Background(), sha256Hex("sbp_older")); tok != "sbp_held" || st != "ok" {
+		t.Fatalf("Rejected(older) = %q %q, want the held token", tok, st)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("platform calls %d, want 1 (no rotation for an older token)", calls.Load())
 	}
 }

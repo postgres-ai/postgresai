@@ -160,6 +160,75 @@ async fn supabase_relay_with_the_cli_scrape_file() {
     assert_eq!(st.samples, kept);
 }
 
+/// platform-all#1455: a box or shared tenant with only the read-only Database Token Access token
+/// relays Supabase's Management API metrics (instance-jobs keeps the node_* families). Through the
+/// same scrape job, every family the host rules read arrives with the labels they match on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supabase_management_api_exposition_feeds_the_host_rules() {
+    // What instance-jobs serves on the bearer path: the node_* families of the Management API.
+    let exposition: String = fixture("supabase_mgmt_metrics.prom")
+        .lines()
+        .filter(|l| l.starts_with("node_") || l.starts_with("# HELP node_") || l.starts_with("# TYPE node_"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let f = fake(vec![("/supabase/metrics", exposition, None)]).await;
+    let d = tempfile::tempdir().unwrap();
+    let conf = tempfile::tempdir().unwrap();
+    std::fs::write(
+        conf.path().join("supabase-sb.yml"),
+        fixture("supabase-scrape.golden.yml").replace("instance-jobs:9188", &f.addr),
+    )
+    .unwrap();
+    let (targets, errors) = load_targets(&files_cfg(conf.path()));
+    assert!(errors.is_empty(), "{errors:?}");
+    let (s, ing) = setup(d.path()).await;
+    let ts = pgai_mon::model::now_ms() - 1000;
+    let st = scrape_once(&reqwest::Client::new(), &ing, &targets[0], 1 << 20, ts).await;
+    assert_eq!(st.health, "up", "{st:?}");
+    s.flush().await;
+    let rows = rows_at(&s, ts);
+    // mon/sql/host_rules.sql (supabase block): service_type='db', supabase_identifier = the project
+    // ref, mountpoint='/data' for the disk
+    for family in [
+        "node_cpu_seconds_total",
+        "node_time_seconds",
+        "node_memory_MemTotal_bytes",
+        "node_memory_MemFree_bytes",
+        "node_memory_MemAvailable_bytes",
+        "node_memory_Buffers_bytes",
+        "node_memory_Cached_bytes",
+        "node_memory_SwapTotal_bytes",
+        "node_memory_SwapFree_bytes",
+        "node_disk_reads_completed_total",
+        "node_disk_writes_completed_total",
+        "node_disk_read_bytes_total",
+        "node_disk_written_bytes_total",
+        "node_disk_read_time_seconds_total",
+        "node_disk_write_time_seconds_total",
+        "node_network_receive_bytes_total",
+        "node_network_transmit_bytes_total",
+        "node_load1",
+    ] {
+        assert!(
+            rows.iter().any(|r| r.0 == family
+                && r.1.contains("service_type=db")
+                && r.1.contains("supabase_identifier=abcdefghijklmnopqrst")
+                && r.1.contains("supabase_project_ref=abcdefghijklmnopqrst")
+                // host_rules.sql selects by job and maps to the target's cluster and node_name
+                && r.1.contains("job=supabase-host-metrics")
+                && r.1.contains("cluster=default")
+                && r.1.contains("node_name=sb")),
+            "{family} missing or mislabelled"
+        );
+    }
+    for family in ["node_filesystem_avail_bytes", "node_filesystem_size_bytes"] {
+        assert!(
+            rows.iter().any(|r| r.0 == family && r.1.contains("mountpoint=/data")),
+            "{family} on /data missing"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clickhouse_cloud_with_basic_auth_from_the_password_file() {
     let path = "/v1/organizations/ca04a310-730d-4ce0-93dd-39f2cd2d5e6f/postgres/0c330583-6396-86d0-82cd-ed0f23b0d38c/prometheus";

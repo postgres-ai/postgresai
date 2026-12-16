@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -148,5 +149,31 @@ func TestInstanceJobsComposePassesAccessVariables(t *testing.T) {
 		if !strings.Contains(service, "- "+name+"=${"+name+":-}") {
 			t.Errorf("instance-jobs does not pass %s", name)
 		}
+	}
+}
+
+// platform-all#1455: the box's host-metrics report reaches v1.supabase_host_metrics_report with the
+// instance's own secret and exactly the fields the rpc takes.
+func TestSupabaseHostMetricsReportRequest(t *testing.T) {
+	var path, secret, token string
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, secret, token = r.URL.Path, r.Header.Get("instance-secret"), r.Header.Get("access-token")
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		io.WriteString(w, `{"status":"recorded"}`)
+	}))
+	defer srv.Close()
+	err := NewClient(srv.URL, "", 5*time.Second).SupabaseHostMetricsReport(context.Background(),
+		Credentials{APIToken: "org-api-token", InstanceID: "11111111-1111-1111-1111-111111111111"},
+		"inst-secret-hex", "scope_missing", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/rpc/supabase_host_metrics_report" || secret != "inst-secret-hex" || token == "" {
+		t.Fatalf("path %q, instance-secret %q, access-token set %v", path, secret, token != "")
+	}
+	if body["instance_id"] != "11111111-1111-1111-1111-111111111111" || body["status"] != "scope_missing" ||
+		body["token_sha256"] != strings.Repeat("a", 64) || len(body) != 3 {
+		t.Fatalf("body %v", body)
 	}
 }

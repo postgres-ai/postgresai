@@ -409,9 +409,11 @@ The token is never passed on argv, never put in a URL, and never logged.
 Enable the `instance-jobs` profile and set `PGAI_SUPABASE_HOST_METRICS=true` in
 `.env`, then recreate the service and re-run `postgresai mon targets add` for the
 Supabase target. The internal relay defaults to `:9188`
-(`PGAI_SUPABASE_METRICS_LISTEN`; pinned in compose, no published port). It fetches
-the Supabase key using the existing org token and instance id, at most once per
-five minutes, keeping it only in memory. No customer key entry is needed.
+(`PGAI_SUPABASE_METRICS_LISTEN`; pinned in compose, no published port). It first
+tries the read-only token path (below); only when that path has no data does it
+fetch the Supabase secret key using the existing org token and instance id, at
+most once per five minutes, keeping it only in memory. No customer key entry is
+needed.
 Each monitoring instance serves exactly one Supabase project, selected by the
 platform RPC. The scraper calls `/supabase/metrics` every 60 seconds
 (20-second timeout); the relay answers 503 (no usable credential) or 502
@@ -435,6 +437,44 @@ waits for the cooldown. Nothing re-checks the platform inside the hour, so a con
 consent revoked in the console keeps working for up to one hour. The credential
 RPC runs detached from the scrape request (10-second timeout), so a scraper
 that gives up does not consume the cooldown.
+
+**Read-only token path** (platform-all#1455). Before the secret key, the relay
+scrapes the Supabase Management API,
+`GET https://api.supabase.com/v1/projects/<ref>/analytics/endpoints/metrics`,
+with the read-only Database Token Access app's OAuth access token (scope
+*Analytics: Read*), and relays only its `node_*` families. The token comes from
+the database login's relay on a box with `PGAI_SUPABASE_DB_TOKEN`, otherwise
+from `rpc/supabase_host_metrics_token`, which is never served on
+`/supabase/db-token`. The relay rotates the token only after Supabase refuses it
+(the `401` case below). When the token path has no data
+(no read-only grant, a grant without Analytics, a 200 with no `node_*` series)
+the secret-key path above runs as before. Upstream answers:
+- `403` naming the missing scope: the relay waits 15 minutes before trying the
+  token again, then re-reads the platform's kept token once (the customer may
+  have re-authorized). Only if the secret key has no data either does it log
+  "Re-authorize Database Token Access" and report `scope_missing` to the
+  platform (`rpc/supabase_host_metrics_report`, with the token's SHA-256), which
+  shows the Console's **Allow host metrics** prompt. Any other `403` waits the
+  same scope wait without a report.
+- `401`: one retry with the grant's newer token (another box may have rotated
+  it), else the token is rotated through the platform; if Supabase refuses that
+  one too, the relay waits 15 minutes. A `401` with no newer token waits one
+  minute.
+- `429`: waits for `Retry-After` when it is between 1 and 3600 seconds, else one
+  minute.
+- no answer within the 15-second call timeout: waits five minutes; a fast
+  failure (connection refused or reset, a failed DNS lookup) waits one minute. Meanwhile scrapes
+  go straight to the secret key. A scrape that runs out of its own time starts
+  neither wait.
+
+The `401` and `403` waits are keyed by the token's SHA-256 and end early when
+the platform hands out a different token; the `429` and no-answer waits hold for
+any token. One scrape, token path and fallback together, stays within 18 seconds
+of pgai-mon's 20-second timeout: a platform call that would not fit is skipped,
+while a cached secret key still serves with the time left.
+`PGAI_SUPABASE_SCOPE_BACKOFF` (a Go duration, at least `1m`; other values are
+ignored) sets the 15-minute scope wait, and the wait after any other `403`, on
+test rigs only.
 
 The listener has no authentication: every service on the compose network can
 read `/supabase/metrics`. Reads inside a 30-second window are answered from
