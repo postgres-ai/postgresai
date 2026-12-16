@@ -2939,37 +2939,56 @@ class PostgresReportGenerator:
         else:
             workers["samples"] = int(workers["samples"])
 
-        def per_table(query: str, schema_label: str, table_label: str, quoted: bool = False):
+        def per_table(
+            query: str,
+            schema_label: str,
+            table_label: str,
+            quoted: bool = False,
+            agg: str = "max",
+        ):
+            if agg not in ("sum", "min", "max"):
+                raise ValueError(f"Unsupported aggregation: {agg}")
             result = self.query_instant(query)
             if result.get('status') != 'success':
                 return None
             out = {}
             for row in (result.get('data') or {}).get('result') or []:
                 metric = row.get('metric') or {}
-                schema, table = metric.get(schema_label, ''), metric.get(table_label, '')
+                schema = metric.get(schema_label) or ''
+                table = metric.get(table_label) or ''
                 if quoted:
                     schema, table = self._f001_unquote(schema), self._f001_unquote(table)
-                datname = metric.get('datname', '')
+                datname = metric.get('datname') or ''
                 if schema in self._F001_SKIP_SCHEMAS or datname in self.excluded_databases:
                     continue
                 value = self._f001_number(row)
-                if value is not None:
-                    out[(datname, schema, table)] = value
+                if value is None:
+                    continue
+                key = (datname, schema, table)
+                if key not in out:
+                    out[key] = value
+                elif agg == "sum":
+                    out[key] += value
+                elif agg == "min":
+                    out[key] = min(out[key], value)
+                else:
+                    out[key] = max(out[key], value)
             return out
 
         queue = ('schemaname', 'relname')
         stats = ('schema', 'table_name', True)
-        dead = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_dead_tup{{{sel}}}[1h])', *queue)
-        threshold = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_autovacuum_threshold{{{sel}}}[1h])', *queue)
+        dead = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_dead_tup{{{sel}}}[1h])', *queue, agg="max")
+        threshold = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_autovacuum_threshold{{{sel}}}[1h])', *queue, agg="max")
         # No series at all is a missing metric: unknown, never "no tables".
         if not dead or not threshold:
             return workers, None, None
-        live = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_live_tup{{{sel}}}[1h])', *queue) or {}
-        day_ago = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_dead_tup{{{sel}}}[1h] offset 1d)', *queue) or {}
-        size = per_table(f'last_over_time(pgwatch_table_stats_total_relation_size_b{{{sel}}}[3h])', *stats) or {}
-        runs = per_table(f'increase(pgwatch_table_stats_autovacuum_count{{{sel}}}[{win}])', *stats) or {}
-        since = per_table(f'last_over_time(pgwatch_table_stats_seconds_since_last_vacuum{{{sel}}}[1h])', *stats)
-        off = per_table(f'last_over_time(pgwatch_table_stats_no_autovacuum{{{sel}}}[1h])', *stats) or {}
+        live = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_live_tup{{{sel}}}[1h])', *queue, agg="max") or {}
+        day_ago = per_table(f'last_over_time(pgwatch_pg_autovacuum_queue_n_dead_tup{{{sel}}}[1h] offset 1d)', *queue, agg="max") or {}
+        size = per_table(f'last_over_time(pgwatch_table_stats_total_relation_size_b{{{sel}}}[3h])', *stats, agg="max") or {}
+        # agg="sum" sums disjoint cardinality buckets; A->B->A back-crossing is tracked in #479.
+        runs = per_table(f'increase(pgwatch_table_stats_autovacuum_count{{{sel}}}[{win}])', *stats, agg="sum") or {}
+        since = per_table(f'last_over_time(pgwatch_table_stats_seconds_since_last_vacuum{{{sel}}}[1h])', *stats, agg="min")
+        off = per_table(f'last_over_time(pgwatch_table_stats_no_autovacuum{{{sel}}}[1h])', *stats, agg="max") or {}
 
         rows = []
         for key in set(dead) | {k for k, v in size.items() if v >= self.F001_SCOPE_BYTES}:
@@ -3028,19 +3047,21 @@ class PostgresReportGenerator:
                 if (self._f001_number(r) or 0) > 1)
         excluded = "|".join(sorted(d for d in self.excluded_databases if re.fullmatch(r"[A-Za-z0-9_]+", d)))
         runs = self.query_instant(
-            f'topk(10, increase(pgwatch_table_stats_autovacuum_count{{{sel}, '
+            f'topk(10, sum by (datname, schema, table_name) '
+            f'(increase(pgwatch_table_stats_autovacuum_count{{{sel}, '
             f'schema!~"pg_catalog|pg_toast|information_schema|[$]other[$]"'
-            + (f', datname!~"{excluded}"' if excluded else '') + f'}}[{win}]) > 0)')
+            + (f', datname!~"{excluded}"' if excluded else '') + f'}}[{win}])) > 0)')
         if runs.get('status') == 'success':
             top = []
             for r in (runs.get('data') or {}).get('result') or []:
                 metric = r.get('metric') or {}
                 count = self._f001_number(r)
-                if count is None or metric.get('datname', '') in self.excluded_databases:
+                datname = metric.get('datname') or ''
+                if count is None or datname in self.excluded_databases:
                     continue
-                top.append({"database": metric.get('datname', ''),
-                            "schema_name": self._f001_unquote(metric.get('schema', '')),
-                            "table_name": self._f001_unquote(metric.get('table_name', '')),
+                top.append({"database": datname,
+                            "schema_name": self._f001_unquote(metric.get('schema') or ''),
+                            "table_name": self._f001_unquote(metric.get('table_name') or ''),
                             "autovacuum_runs": int(round(count))})
             out["autovacuum_runs_top"] = sorted(top, key=lambda t: (-t["autovacuum_runs"], t["table_name"]))
         return out

@@ -537,4 +537,96 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(c13.forecast!.projected_points).toEqual([]);
     expect(c13.forecast!.confidence_note).toContain("vCPU count unavailable");
   });
+
+  test("W5 failsafeBlindSpot requires known max_mxid_age and does not trigger when max_mxid_age is null", () => {
+    const missingMxid = evaluateCliffsAndWalls({
+      ...baseInput,
+      snapshots: {
+        ...baseInput.snapshots,
+        multixact_members_bytes: 4.5 * GIB,
+        max_mxid_age: null,
+      },
+    });
+    const w5Null = missingMxid.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5Null.precursors).toEqual([]);
+    expect(w5Null.summary).not.toContain("Failsafe blind spot");
+
+    const highMxid = evaluateCliffsAndWalls({
+      ...baseInput,
+      snapshots: {
+        ...baseInput.snapshots,
+        multixact_members_bytes: 4.5 * GIB,
+        max_mxid_age: 500_000_000,
+      },
+    });
+    const w5High = highMxid.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5High.precursors).toEqual([]);
+    expect(w5High.summary).not.toContain("Failsafe blind spot");
+
+    // PG19 eliminates member-space exhaustion but still warns/criticals on 32-bit MXID age
+    const pg19Warn = evaluateCliffsAndWalls({
+      ...baseInput,
+      pg_version: "19.0",
+      snapshots: {
+        ...baseInput.snapshots,
+        max_mxid_age: 1_200_000_000,
+      },
+    });
+    const w5Pg19Warn = pg19Warn.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5Pg19Warn.status).toBe("warning");
+    expect(w5Pg19Warn.evidence.max_mxid_age).toBe(1_200_000_000);
+    expect(w5Pg19Warn.summary).toContain("1200M");
+
+    const pg19Crit = evaluateCliffsAndWalls({
+      ...baseInput,
+      pg_version: "19.0",
+      snapshots: {
+        ...baseInput.snapshots,
+        max_mxid_age: 1_700_000_000,
+      },
+    });
+    const w5Pg19Crit = pg19Crit.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5Pg19Crit.status).toBe("critical");
+    expect(w5Pg19Crit.evidence.max_mxid_age).toBe(1_700_000_000);
+    expect(w5Pg19Crit.summary).toContain("1700M");
+  });
+
+  test("W11 escalates status from forecast runway while preserving OidGenLock critical and static 100M/1B/3B floors", () => {
+    const evalW11 = (snapshots: CliffsEvaluationInput["snapshots"], toastSeries?: number[]) => {
+      const rep = evaluateCliffsAndWalls({
+        source: "monitoring_v4",
+        pg_version: "17.6",
+        platform: "self_hosted",
+        settings: {},
+        snapshots,
+        series: toastSeries ? { max_toast_reltuples: makeDailySeries(toastSeries) } : undefined,
+      });
+      return rep.items.find((i) => i.id === "W11_toast_oid_exhaustion")!;
+    };
+
+    // Static floors without series are preserved
+    expect(evalW11({ max_toast_reltuples: 50_000_000 }).status).toBe("safe");
+    expect(evalW11({ max_toast_reltuples: 150_000_000 }).status).toBe("watch");
+    expect(evalW11({ max_toast_reltuples: 1_200_000_000 }).status).toBe("warning");
+    expect(evalW11({ max_toast_reltuples: 3_100_000_000 }).status).toBe("critical");
+    expect(evalW11({ max_toast_reltuples: 50_000_000, wait_oid_gen_aas: 0.6 }).status).toBe("critical");
+
+    // 900M (<1B static watch) growing +40M/day -> ~85d runway -> escalates to warning
+    const warnSeries = Array.from({ length: 20 }, (_, i) => 140_000_000 + i * 40_000_000);
+    const w11Warn = evalW11({ max_toast_reltuples: 900_000_000 }, warnSeries);
+    expect(w11Warn.forecast!.days_to_limit_p50!).toBeLessThanOrEqual(90);
+    expect(w11Warn.status).toBe("warning");
+
+    // 2B (<3B static warning) growing +100M/day -> ~23d runway -> escalates to critical
+    const critSeries = Array.from({ length: 20 }, (_, i) => 100_000_000 + i * 100_000_000);
+    const w11Crit = evalW11({ max_toast_reltuples: 2_000_000_000 }, critSeries);
+    expect(w11Crit.forecast!.days_to_limit_p50!).toBeLessThanOrEqual(30);
+    expect(w11Crit.status).toBe("critical");
+
+    // 3.9B (<98% static critical) growing +100M/day -> ~4d runway -> escalates to firing
+    const fireSeries = Array.from({ length: 20 }, (_, i) => 2_000_000_000 + i * 100_000_000);
+    const w11Fire = evalW11({ max_toast_reltuples: 3_900_000_000 }, fireSeries);
+    expect(w11Fire.forecast!.days_to_limit_p50!).toBeLessThanOrEqual(7);
+    expect(w11Fire.status).toBe("firing");
+  });
 });

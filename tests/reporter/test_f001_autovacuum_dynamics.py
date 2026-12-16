@@ -128,7 +128,7 @@ def test_f001_window_facts_name_changed_settings_and_the_most_vacuumed_tables(mo
         "count by (setting_name) (count by (setting_name, setting_value)": [
             {"metric": {"setting_name": "autovacuum_naptime"}, "value": [0, "2"]},
             {"metric": {"setting_name": "autovacuum_vacuum_scale_factor"}, "value": [0, "1"]}],
-        "topk(10, increase(pgwatch_table_stats_autovacuum_count": _rows(
+        "topk(10, sum by (datname, schema, table_name) (increase(pgwatch_table_stats_autovacuum_count": _rows(
             [("public", "a", 2), ("public", "b", 7)], *TABLE_STATS),
         **RESPONSES,
     }
@@ -216,8 +216,9 @@ def test_f001_top_runs_leave_excluded_databases_out_in_the_query(monkeypatch: py
     original = gen.query_instant
     monkeypatch.setattr(gen, "query_instant", lambda q: asked.append(q) or original(q))
     gen.generate_f001_autovacuum_settings_report("local", "node-1")
-    [top] = [q for q in asked if q.startswith("topk(10, increase(")]
+    [top] = [q for q in asked if q.startswith("topk(10, sum by (datname, schema, table_name) (increase(")]
     assert 'datname!~"' in top and "template0" in top
+    assert top.endswith(")) > 0)")
 
 
 @pytest.mark.unit
@@ -225,10 +226,97 @@ def test_f001_run_counts_carry_their_window(monkeypatch: pytest.MonkeyPatch) -> 
     """autovacuum_runs_in_window and autovacuum_runs_top are counted over
     F001_WINDOW; without the window beside them a report cannot source "N runs
     in 7 days"."""
-    responses = {"topk(10, increase(pgwatch_table_stats_autovacuum_count": _rows(
+    responses = {"topk(10, sum by (datname, schema, table_name) (increase(pgwatch_table_stats_autovacuum_count": _rows(
         [("public", "a", 2)], *TABLE_STATS), **RESPONSES}
     report = _gen(monkeypatch, responses).generate_f001_autovacuum_settings_report("local", "node-1")
     validate_report(report)
     node = report["results"]["node-1"]
     assert node["autovacuum_tables"] and node["autovacuum_runs_top"]
     assert node["autovacuum_runs_window_seconds"] == 604800
+
+
+@pytest.mark.unit
+def test_f001_aggregates_multi_bucket_table_stats_and_duplicate_queue_series(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """table_stats carries table_size_cardinality_mb, so a table crossing a
+    power-of-10 MB boundary returns multiple series per table. per_table()
+    must aggregate (sum runs, min since_last_vacuum, max size/off/queue)
+    instead of overwriting with whichever row arrives last."""
+    def bucket_rows(values: List[tuple]) -> List[Dict]:
+        return [
+            {
+                "metric": {
+                    "datname": "app",
+                    "schema": s,
+                    "table_name": t,
+                    "table_size_cardinality_mb": bucket,
+                },
+                "value": [0, str(v)],
+            }
+            for s, t, bucket, v in values
+        ]
+
+    responses = dict(RESPONSES, **{
+        # Mix winner-first (orders) and winner-second (events) row orders so
+        # both last-wins overwrite bugs and first-wins bugs fail for max/min.
+        "pgwatch_pg_autovacuum_queue_n_dead_tup": _rows([
+            ("public", "orders", 5000), ("public", "orders", 100),
+            ("public", "events", 100), ("public", "events", 4000),
+        ]),
+        "pgwatch_pg_autovacuum_queue_autovacuum_threshold": _rows([
+            ("public", "orders", 1000), ("public", "orders", 2000),
+            ("public", "events", 2000), ("public", "events", 1000),
+        ]),
+        "pgwatch_pg_autovacuum_queue_n_live_tup": _rows([
+            ("public", "orders", 10_000), ("public", "orders", 90_000),
+            ("public", "events", 80_000), ("public", "events", 10_000),
+        ]),
+        "pgwatch_table_stats_total_relation_size_b": bucket_rows([
+            ("public", "orders", "3", 2 * GiB),
+            ("public", "orders", "2", 500_000_000),
+            ("public", "events", "2", 500_000_000),
+            ("public", "events", "3", 3 * GiB),
+        ]),
+        "pgwatch_table_stats_autovacuum_count": bucket_rows([
+            ("public", "orders", "3", 5),
+            ("public", "orders", "2", 3),
+            ("public", "events", "2", 4),
+            ("public", "events", "3", 6),
+        ]),
+        "pgwatch_table_stats_seconds_since_last_vacuum": bucket_rows([
+            ("public", "orders", "3", 120),
+            ("public", "orders", "2", 7200),
+            ("public", "events", "2", 7200),
+            ("public", "events", "3", 90),
+        ]),
+        "pgwatch_table_stats_no_autovacuum": bucket_rows([
+            ("public", "orders", "2", 0),
+            ("public", "orders", "3", 1),
+            ("public", "events", "3", 1),
+            ("public", "events", "2", 0),
+        ]),
+    })
+    report = _gen(monkeypatch, responses).generate_f001_autovacuum_settings_report("local", "node-1")
+    validate_report(report)
+    by_name = {t["table_name"]: t for t in report["results"]["node-1"]["autovacuum_tables"]}
+    assert set(by_name) == {"orders", "events"}
+
+    orders = by_name["orders"]
+    assert orders["total_relation_size_bytes"] == 2 * GiB
+    assert orders["in_scope_by_size"] is True
+    assert orders["autovacuum_runs_in_window"] == 8
+    assert orders["seconds_since_last_vacuum"] == 120
+    assert orders["autovacuum_disabled"] is True
+    assert orders["n_dead_tup"] == 5000
+    assert orders["vacuum_threshold"] == 2000
+    assert orders["n_live_tup"] == 90_000
+
+    events = by_name["events"]
+    assert events["total_relation_size_bytes"] == 3 * GiB
+    assert events["in_scope_by_size"] is True
+    assert events["autovacuum_runs_in_window"] == 10
+    assert events["seconds_since_last_vacuum"] == 90
+    assert events["autovacuum_disabled"] is True
+    assert events["n_dead_tup"] == 4000
+    assert events["vacuum_threshold"] == 2000
+    assert events["n_live_tup"] == 80_000

@@ -692,7 +692,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       const failsafeBlindSpot =
         membersBytes !== null &&
         membersBytes >= 1 * GIB &&
-        (mxidAge ?? 0) < (cfg.autovacuum_multixact_freeze_max_age ?? 400_000_000);
+        mxidAge !== null &&
+        mxidAge < (cfg.autovacuum_multixact_freeze_max_age ?? 400_000_000);
 
       items.push({
         id: meta.id,
@@ -1034,6 +1035,10 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       if (toastTuples >= 1_000_000_000) status = "warning";
       else if (toastTuples >= 100_000_000) status = "watch";
       else status = "safe";
+    }
+    const runwayStatus = statusFromRunwayAndPct(util, forecast, 70, 85);
+    if (STATUS_RANK[runwayStatus] < STATUS_RANK[status]) {
+      status = runwayStatus;
     }
 
     const precursors: PrecursorSignal[] = [];

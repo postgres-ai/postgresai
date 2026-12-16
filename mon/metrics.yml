@@ -4724,7 +4724,7 @@ metrics:
           S.index_vacuum_count::float,
           (S.max_dead_tuples::float / 1024 / 1024) as max_dead_tuples_mb,
           S.num_dead_tuples::float as num_dead_item_ids,
-          (A.backend_xid is not null)::int as is_anti_wraparound
+          (A.query ~ '^autovacuum.*(to prevent wraparound)')::int as is_anti_wraparound
         from
           pg_stat_progress_vacuum as S
           join pg_database D on (S.datid = D.oid)
@@ -4770,7 +4770,7 @@ metrics:
           S.index_vacuum_count::float,
           (S.max_dead_tuple_bytes / 1024 / 1024)::float as max_dead_tuples_mb,
           S.num_dead_item_ids::float,
-          (A.backend_xid is not null)::int as is_anti_wraparound
+          (A.query ~ '^autovacuum.*(to prevent wraparound)')::int as is_anti_wraparound
         from
           pg_stat_progress_vacuum as S
           join pg_database D on (S.datid = D.oid)
@@ -4817,7 +4817,7 @@ metrics:
           S.index_vacuum_count::float,
           (S.max_dead_tuple_bytes / 1024 / 1024)::float as max_dead_tuples_mb,
           S.num_dead_item_ids::float,
-          (A.backend_xid is not null)::int as is_anti_wraparound
+          (A.query ~ '^autovacuum.*(to prevent wraparound)')::int as is_anti_wraparound
         from
           pg_stat_progress_vacuum as S
           join pg_database D on (S.datid = D.oid)
