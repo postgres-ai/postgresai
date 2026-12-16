@@ -546,6 +546,171 @@ describe("monitoring collector wait-event AAS (v4)", () => {
   });
 });
 
+describe("monitoring collector W5 max_mxid_age and W6 simultaneous connections (v4 & v3)", () => {
+  const INSTANCE_ID = "00000000-0000-4000-8000-000000000020";
+  const BASE = "https://api.test.local";
+  const H = 3_600_000;
+  const D = 86_400_000;
+  const GIB = 1024 ** 3;
+
+  test("v4 fetches pgwatch_pg_database_wraparound_age_datminmxid and wires snapshots.max_mxid_age", async () => {
+    const asOfMs = Date.UTC(2026, 10, 15, 18, 0, 0);
+    const box = fakeBox((q) => {
+      const rows: unknown[][] = [];
+      if (q.includes("'set_num||'")) rows.push(["set_num||server_version_num||pg17-node", asOfMs, 170006]);
+      if (q.includes("'mx_members'")) rows.push(["mx_members", asOfMs, 4.5 * GIB]);
+      if (q.includes("pgwatch_pg_database_wraparound_age_datminmxid")) rows.push(["mxid_age", asOfMs, 25_000_000]);
+      return rows;
+    });
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      asOf: asOfMs,
+    });
+
+    const mxidJob = box.jobs.find((j) => String(j.p_query).includes("pgwatch_pg_database_wraparound_age_datminmxid"));
+    expect(mxidJob).toBeDefined();
+    const mxidLeaf = String(mxidJob!.p_query)
+      .split("\nUNION ALL\n")
+      .find((part) => part.includes("pgwatch_pg_database_wraparound_age_datminmxid"))!;
+    expect(mxidLeaf).toContain("prom_last_over_time('pgwatch_pg_database_wraparound_age_datminmxid'");
+    expect(mxidLeaf).toContain("max(value)");
+    expect(mxidLeaf).toContain("[['datname', '!=', 'server_process']]");
+
+    const w5 = report.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5.evidence.max_mxid_age).toBe(25_000_000);
+    expect(w5.precursors.some((p) => p.name.includes("blind spot"))).toBe(true);
+  });
+
+  test("v3 fetches max_mxid_age and sums connections across DBs before daily max_over_time", async () => {
+    const asOfMs = Date.UTC(2026, 10, 15, 18, 0, 0);
+    const asOfSec = Math.floor(asOfMs / 1000);
+    const box = fakeBox(
+      (q, job) => {
+        if (job.p_kind === "promql_instant" && q.includes("pgwatch_pg_database_wraparound_age_datminmxid")) {
+          return { resultType: "vector", result: [{ metric: {}, value: [asOfSec, "30000000"] }] };
+        }
+        if (job.p_kind === "promql_instant" && q.includes("server_version_num")) {
+          return { resultType: "vector", result: [{ metric: {}, value: [asOfSec, "170006"] }] };
+        }
+        if (job.p_kind === "promql_instant" && q.includes("max_connections")) {
+          return { resultType: "vector", result: [{ metric: {}, value: [asOfSec, "500"] }] };
+        }
+        if (job.p_kind === "promql_range" && q.includes("pgwatch_multixact_size_members_bytes")) {
+          return { resultType: "matrix", result: [{ metric: {}, values: [[asOfSec, String(4.5 * GIB)]] }] };
+        }
+        if (job.p_kind === "promql_range" && q.includes("pgwatch_db_stats_numbackends")) {
+          return { resultType: "matrix", result: [{ metric: {}, values: [[asOfSec, "215"]] }] };
+        }
+        return job.p_kind === "promql_range"
+          ? { resultType: "matrix", result: [] }
+          : { resultType: "vector", result: [] };
+      },
+      { v3: true },
+    );
+
+    const report = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: 7,
+      asOf: asOfMs,
+    });
+
+    const mxidQuery = String(
+      box.jobs.find((j) => String(j.p_query).includes("pgwatch_pg_database_wraparound_age_datminmxid"))?.p_query ?? "",
+    );
+    expect(mxidQuery).toContain("last_over_time(pgwatch_pg_database_wraparound_age_datminmxid");
+    expect(mxidQuery).toContain('datname!="server_process"');
+
+    const connQuery = String(
+      box.jobs.find((j) => String(j.p_query).includes("pgwatch_db_stats_numbackends"))?.p_query ?? "",
+    );
+    expect(connQuery).toBe("max_over_time((sum(max_over_time(pgwatch_db_stats_numbackends[1h])))[1d:1h])");
+
+    const w5 = report.items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5.evidence.max_mxid_age).toBe(30_000_000);
+    expect(w5.precursors.some((p) => p.name.includes("blind spot"))).toBe(true);
+
+    const w6 = report.items.find((i) => i.id === "W6_max_connections")!;
+    expect(w6.current_value).toBe(215);
+  });
+
+  test("v4 takes per-DB max_over_time per 1h/3h bucket, sums per bucket, and folds full days including startMs", async () => {
+    const asOfMs = Date.UTC(2026, 10, 15, 18, 0, 0);
+    const historyDays = 21;
+    const startMs = asOfMs - historyDays * D;
+    const expectedConnStartShort = startMs - D + H;
+    const expectedDailyPeaks = Array.from({ length: 22 }, (_, d) => 150 + d * 3);
+
+    const boxShort = fakeBox((q) => {
+      const rows: unknown[][] = [];
+      if (q.includes("'set_num||'")) {
+        rows.push(["set_num||server_version_num||pg17-node", asOfMs, 170006]);
+        rows.push(["set_num||max_connections||pg17-node", asOfMs, 500]);
+      }
+      if (q.includes("'conn_max'")) {
+        for (let d = 0; d < 22; d++) {
+          const dayEnd = asOfMs - (21 - d) * D;
+          // Simulate 2 DBs peaking in different hours (DB A at -10h, DB B at -2h) plus a
+          // 1-DB intra-hour spike captured by max_over_time, and full 24h coverage on day 0 (startMs):
+          // bucket -23h falls inside (startMs - 1d, startMs] for d=0 and folds to dayTs=startMs.
+          rows.push(["conn_max", dayEnd - 23 * H, 100 + d * 2]);
+          rows.push(["conn_max", dayEnd - 10 * H, 150 + d * 3]); // DB A hour peak / intra-hour spike
+          rows.push(["conn_max", dayEnd - 2 * H, 120 + d * 2]); // DB B different-hour peak (never added to DB A)
+          rows.push(["conn_max", dayEnd, 110 + d * 2]); // later lower hour at exact day boundary
+        }
+      }
+      return rows;
+    });
+
+    const reportShort = await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays,
+      asOf: asOfMs,
+      includeConePoints: true,
+    });
+
+    const shortLeaf = String(boxShort.jobs.find((j) => String(j.p_query).includes("'conn_max'"))?.p_query ?? "")
+      .split("\nUNION ALL\n")
+      .find((part) => part.includes("'conn_max'"))!;
+    expect(shortLeaf).toContain("prom_max_over_time('pgwatch_db_stats_numbackends'");
+    expect(shortLeaf).not.toContain("prom_last_over_time('pgwatch_db_stats_numbackends'");
+    expect(shortLeaf).toContain("sum(value)");
+    expect(shortLeaf).toContain(`, ${expectedConnStartShort}, ${asOfMs}, ${H}, ${H})`);
+
+    const w6 = reportShort.items.find((i) => i.id === "W6_max_connections")!;
+    expect(w6.current_value).toBe(213);
+    expect(w6.forecast?.observed_points?.map((p) => p.value)).toEqual(expectedDailyPeaks);
+    expect(w6.forecast?.observed_points?.[0]?.ts).toBe(startMs);
+    expect(w6.forecast?.observed_points?.[0]?.value).toBe(150);
+
+    // Above 35 days, v4 switches conn_max to 3h buckets starting at startMs - 1d + 3h
+    const longDays = 60;
+    const expectedConnStartLong = asOfMs - longDays * D - D + 3 * H;
+    const boxLong = fakeBox((q) =>
+      q.includes("'set_num||'") ? [["set_num||server_version_num||pg17-node", asOfMs, 170006]] : [],
+    );
+    await collectMonitoringCliffsReport({
+      apiKey: "test-key",
+      apiBaseUrl: BASE,
+      instanceId: INSTANCE_ID,
+      historyDays: longDays,
+      asOf: asOfMs,
+    });
+    const longLeaf = String(boxLong.jobs.find((j) => String(j.p_query).includes("'conn_max'"))?.p_query ?? "")
+      .split("\nUNION ALL\n")
+      .find((part) => part.includes("'conn_max'"))!;
+    expect(longLeaf).toContain("prom_max_over_time('pgwatch_db_stats_numbackends'");
+    expect(longLeaf).toContain(`, ${expectedConnStartLong}, ${asOfMs}, ${3 * H}, ${3 * H})`);
+  });
+});
+
 describe("monitoring collector frozen snapshot auto-anchor, --as-of, and query failure handling", () => {
   const INSTANCE_ID = "00000000-0000-4000-8000-000000000018";
   const BASE = "https://api.test.local";

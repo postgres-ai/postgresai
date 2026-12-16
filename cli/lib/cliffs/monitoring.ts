@@ -315,7 +315,7 @@ export async function collectMonitoringCliffsReport(
     }
 
     const startMs = endMs - historyDays * MS_PER_DAY;
-    const waitBucketMs = historyDays <= 35 ? MS_1H : MS_3H;
+    const subDayBucketMs = historyDays <= 35 ? MS_1H : MS_3H;
 
     const rangeSpecs: V4PartSpec[] = [
       // Class A: daily last_over_time
@@ -326,12 +326,15 @@ export async function collectMonitoringCliffsReport(
       { id: "int4_pct", metric: "pgwatch_pg_int4_headroom_used_pct", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "uuid_idx_bytes", metric: "pgwatch_pg_schema_limits_largest_uuid_index_bytes", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "max_toast_tuples", metric: "pgwatch_pg_schema_limits_max_toast_reltuples", fn: "last_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
-      // Class B: daily peak (max_over_time) so daytime spikes are never averaged away
-      { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
+      // Class B: daily peak (max_over_time) so daytime spikes are never averaged away.
+      // Connections take per-DB max_over_time per 1h (3h above 35d) bucket, sum across DBs per
+      // bucket, and fold to daily peak in TS (capturing intra-bucket spikes without adding
+      // cross-hour peaks across DBs). Start 1d earlier so the oldest day covers a full 24h window.
+      { id: "conn_max", metric: "pgwatch_db_stats_numbackends", fn: "max_over_time", agg: "sum", startMs: startMs - MS_PER_DAY + subDayBucketMs, endMs, stepMs: subDayBucketMs, windowMs: subDayBucketMs },
       { id: "wal_max", metric: "pgwatch_pg_wal_size_bytes", fn: "max_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       { id: "replay_lag_max", metric: "pgwatch_replication_replay_lag_b", fn: "max_over_time", agg: "max", startMs, endMs, stepMs: MS_PER_DAY, windowMs: MS_PER_DAY },
       // Wait-event AAS per 1h (3h above 35 days) bucket, folded below into a daily peak per cliff family.
-      { id: "waits_peak_by_ev", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "max", perScrapeAas: true, startMs, endMs, stepMs: waitBucketMs, windowMs: waitBucketMs, matcherSql: `[['datname', '!=', 'server_process'], ['wait_event', '=~', 'LockManager|Subtrans.*|SInval.*|MultiXact.*|WALInsert|WALWrite|WALBufMapping']]`, groupByLabels: ["wait_event_type", "wait_event"] },
+      { id: "waits_peak_by_ev", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "max", perScrapeAas: true, startMs, endMs, stepMs: subDayBucketMs, windowMs: subDayBucketMs, matcherSql: `[['datname', '!=', 'server_process'], ['wait_event', '=~', 'LockManager|Subtrans.*|SInval.*|MultiXact.*|WALInsert|WALWrite|WALBufMapping']]`, groupByLabels: ["wait_event_type", "wait_event"] },
       // Wait-event AAS per 15m bucket over the last 3h; its peak per cliff family is the current value.
       // All events: every live scrape has a sample (the sampler's own CPU* row), so no rows = no data.
       { id: "waits", metric: "pgwatch_wait_events_total", fn: "sum_over_time", agg: "max", perScrapeAas: true, startMs: endMs - MS_3H + MS_15M, endMs, stepMs: MS_15M, windowMs: MS_15M, matcherSql: `[['datname', '!=', 'server_process']]`, groupByLabels: ["wait_event_type", "wait_event"] },
@@ -385,6 +388,7 @@ export async function collectMonitoringCliffsReport(
       { id: "max_slot_lag", metric: "pgwatch_replication_slots_restart_lsn_lag_b", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "longest_tx_s", metric: "pgwatch_pg_stat_activity_max_tx_duration", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "xmin_horizon_age", metric: "pgwatch_xmin_horizon_data_horizon_age_tx", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
+      { id: "mxid_age", metric: "pgwatch_pg_database_wraparound_age_datminmxid", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['datname', '!=', 'server_process']]` },
       { id: "temp_bytes_inc", metric: "pgwatch_db_stats_temp_bytes", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "ckpt_timed_inc", metric: "pgwatch_checkpointer_num_timed", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
       { id: "ckpt_req_inc", metric: "pgwatch_checkpointer_num_requested", fn: "increase", agg: "sum", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
@@ -457,6 +461,23 @@ export async function collectMonitoringCliffsReport(
         ],
         false,
       );
+    }
+
+    // Fold per-bucket (1h / 3h) summed per-DB connection peaks into daily peaks aligned to endMs.
+    {
+      const connBuckets = seriesMap.get("conn_max") ?? [];
+      if (connBuckets.length > 0) {
+        const byDay = new Map<number, number>();
+        for (const p of connBuckets) {
+          const dayTs = endMs - Math.floor((endMs - p.ts) / MS_PER_DAY) * MS_PER_DAY;
+          const prev = byDay.get(dayTs);
+          if (prev === undefined || p.value > prev) byDay.set(dayTs, p.value);
+        }
+        seriesMap.set(
+          "conn_max",
+          [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([ts, value]) => ({ ts, value })),
+        );
+      }
     }
 
     // Aggregate xid_age_by_db into max-per-ts series + identify real max_xid_db
@@ -740,7 +761,7 @@ export async function collectMonitoringCliffsReport(
     await fetchPromRange("int4_pct", "max(last_over_time(pgwatch_pg_int4_headroom_used_pct[1d]))", "max");
     await fetchPromRange("uuid_idx_bytes", "max(last_over_time(pgwatch_pg_schema_limits_largest_uuid_index_bytes[1d]))", "max");
     await fetchPromRange("max_toast_tuples", "max(last_over_time(pgwatch_pg_schema_limits_max_toast_reltuples[1d]))", "max");
-    await fetchPromRange("conn_max", "sum(max_over_time(pgwatch_db_stats_numbackends[1d]))", "sum");
+    await fetchPromRange("conn_max", "max_over_time((sum(max_over_time(pgwatch_db_stats_numbackends[1h])))[1d:1h])", "max");
     await fetchPromRange("wal_max", "max(max_over_time(pgwatch_pg_wal_size_bytes[1d]))", "max");
     await fetchPromRange("replay_lag_max", "max(max_over_time(pgwatch_replication_replay_lag_b[1d]))", "max");
 
@@ -764,6 +785,7 @@ export async function collectMonitoringCliffsReport(
     await fetchPromScalar("inactive_slots", "sum(pgwatch_replication_slots_non_active_int)", "sum");
     await fetchPromScalar("invalid_idx_cnt", "sum(pgwatch_db_stats_invalid_indexes)", "sum");
     await fetchPromScalar("locks_mode_total", "sum(pgwatch_locks_mode_count)", "sum");
+    await fetchPromScalar("mxid_age", 'max(last_over_time(pgwatch_pg_database_wraparound_age_datminmxid{datname!="server_process"}[3h]))');
     await fetchPromScalar("ckpt_timed_inc", "sum(increase(pgwatch_checkpointer_num_timed[3h]))", "sum");
     await fetchPromScalar("ckpt_req_inc", "sum(increase(pgwatch_checkpointer_num_requested[3h]))", "sum");
     if (
@@ -907,6 +929,7 @@ export async function collectMonitoringCliffsReport(
 
       max_xid_age: lastVal(s("xid_age")),
       max_xid_db: maxXidDb,
+      max_mxid_age: g("mxid_age"),
       multixact_members_bytes: lastVal(s("mx_members")),
       xmin_horizon_age_tx: g("xmin_horizon_age"),
 

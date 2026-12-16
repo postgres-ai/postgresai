@@ -628,18 +628,19 @@ class PgAutovacuumBlockedTest(unittest.TestCase):
 
 class PgVacuumProgressTest(unittest.TestCase):
     def test_sql_exposes_is_anti_wraparound_across_versions(self) -> None:
-        # The MR replaces a brittle query-text regex with
-        # `(backend_xid is not null)::int as is_anti_wraparound` — pin it
-        # for every supported PG version branch (11 and 17) so a future
-        # refactor cannot silently drop the column or revert to the regex.
+        # Anti-wraparound autovacuum workers rarely allocate an XID (so
+        # `backend_xid` is usually NULL even during wraparound vacuum). Pin the
+        # query-text regex across every supported PG version branch (11, 17, 19)
+        # and reject `backend_xid`.
         definition = metric_def("pg_vacuum_progress")
-        for version in (11, 17):
+        for version in (11, 17, 19):
             self.assertIn(version, definition["sqls"])
             sql_text = normalized(sql_for_version(definition["sqls"], version))
             self.assertIn("as is_anti_wraparound", sql_text)
+            self.assertNotIn("backend_xid", sql_text)
             self.assertRegex(
                 sql_text,
-                r"\(\s*[a-z]+\.backend_xid\s+is\s+not\s+null\s*\)::int",
+                r"\(\s*[a-z]+\.query\s+~\s+'\^autovacuum\.\*\(to prevent wraparound\)'\s*\)::int\s+as\s+is_anti_wraparound",
             )
 
 
