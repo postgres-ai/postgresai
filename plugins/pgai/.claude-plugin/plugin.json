@@ -1,0 +1,25 @@
+{
+  "name": "pgai",
+  "version": "1.2.0",
+  "description": "Free PostgreSQL 17-19 skills (migrations, query tuning, schema design, operations, testing, core hacking) plus PostgresAI monitoring, health checks, and root cause analysis",
+  "author": {
+    "name": "PostgresAI",
+    "email": "team@postgres.ai",
+    "url": "https://postgres.ai"
+  },
+  "homepage": "https://postgres.ai",
+  "repository": "https://github.com/postgres-ai/postgresai",
+  "license": "Apache-2.0",
+  "icon": "./assets/icon.png",
+  "mcpServers": {
+    "postgresai": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "pgai",
+        "mcp",
+        "start"
+      ]
+    }
+  }
+}
