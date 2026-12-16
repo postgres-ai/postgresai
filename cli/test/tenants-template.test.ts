@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as yaml from "js-yaml";
-import { composeFile, DB_TOKEN_URL, instancesYaml, pgaiMonConfig, pgwatchConfig, type HostSettings } from "../lib/tenants/template";
+import { composeFile, DB_TOKEN_URL, instancesYaml, pgaiMonConfig, pgaiMonReaderConfig, pgwatchConfig, type HostSettings } from "../lib/tenants/template";
+import { renderSupabaseScrapeConfig } from "../lib/host-metrics";
 
 const h: HostSettings = {
   registry: "postgresai",
@@ -133,5 +134,41 @@ describe("Supabase Database Token Access (#1421)", () => {
     expect((yaml.load(instancesYaml(spec.tenantId, ["postgresql://a/b"])) as any[])[0].password_url).toBeUndefined();
     expect(pgwatchConfig(h, spec.tenantId, "tok", "42", "a".repeat(64))).toBe(
       `api_key=tok\ninstance_id=${spec.tenantId}\napi_base_url=${h.apiBaseUrl}\nproject_name=42\ninstance_secret=${"a".repeat(64)}\n`);
+  });
+});
+
+describe("Supabase host metrics through the token relay (platform-all#1455)", () => {
+  const ref = "abcdefghijklmnopqrst";
+  const on = { ...spec, cluster: "orders db", dbTokenSecret: "relay-secret", supabaseHostMetricsRef: ref };
+
+  test("on: instance-jobs relays host metrics and pgai-mon scrapes it, labelled like the tenant's database", () => {
+    const d = yaml.load(composeFile(h, on)) as any;
+    expect(d.services["instance-jobs"].environment.PGAI_SUPABASE_HOST_METRICS).toBe("true");
+    const c = yaml.load(pgaiMonConfig(h, on)) as any;
+    expect(c.scrape.jobs).toHaveLength(1);
+    const job = c.scrape.jobs[0];
+    expect(job.metrics_path).toBe("/supabase/metrics");
+    expect(job.static_configs[0].targets).toEqual(["instance-jobs:9188"]);
+    expect(job.static_configs[0].labels.cluster).toBe("orders-db");
+    expect(job.static_configs[0].labels.node_name).toBe("primary");
+    expect(job.metric_relabel_configs[1]).toEqual({ source_labels: ["supabase_project_ref"], regex: ref, action: "keep" });
+    // the same job a dedicated box writes to host-metrics/
+    // (the file form also carries __pgai_rev, the file-reload revision; inline jobs reload with pgai-mon.yml)
+    const file = (yaml.load(renderSupabaseScrapeConfig({ projectRef: ref, cluster: "orders-db", nodeName: "primary" })) as any[])[0];
+    delete file.static_configs[0].labels.__pgai_rev;
+    expect(job).toEqual(file);
+    // a frozen tenant's reader never collects
+    expect((yaml.load(pgaiMonReaderConfig(h, on)) as any).scrape).toBeUndefined();
+  });
+
+  test("off: without the platform's flag, the token relay, or a valid ref", () => {
+    for (const t of [
+      { ...spec, dbTokenSecret: "relay-secret" },
+      { ...spec, supabaseHostMetricsRef: ref },
+      { ...spec, dbTokenSecret: "relay-secret", supabaseHostMetricsRef: "../../x" },
+    ]) {
+      expect((yaml.load(pgaiMonConfig(h, t)) as any).scrape).toBeUndefined();
+      expect((yaml.load(composeFile(h, t)) as any).services["instance-jobs"].environment.PGAI_SUPABASE_HOST_METRICS).toBeUndefined();
+    }
   });
 });

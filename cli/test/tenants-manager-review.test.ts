@@ -248,10 +248,12 @@ describe("TenantManager P2-1 review fixes", () => {
       const secret = "b".repeat(64);
       let boxToken = "tok";
       let tokenOn = true;
+      let hostMetrics = true;
       mgr.channel.secrets = async () => ({
         db_urls: ["postgresql://postgres_ai_user_1d114c46.abcdefghijklmnopqrst@aws-1-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=verify-full"],
         rds_role_arn: null, rds_external_id: null, box_token: boxToken, box_token_version: 1, project: "7", cluster: "shop",
         supabase_db_token: tokenOn, instance_secret: tokenOn ? secret : null,
+        supabase_host_metrics: hostMetrics, supabase_project_ref: "abcdefghijklmnopqrst",
       });
       mgr.desired = { set_generation: 1, host: hostMeta("run", 0), tenants: [tenant("t-tok", 7)] } satisfies DesiredSet;
       await mgr.startTenant(tenant("t-tok", 7), false, "4.0.0-pre14");
@@ -264,6 +266,10 @@ describe("TenantManager P2-1 review fixes", () => {
       expect(files.get("instances.yml")).toContain("password_url: http://instance-jobs:9188/supabase/db-token");
       expect(files.get("pgwatch-config")).toContain(`instance_secret=${secret}\n`);
       expect(owners.get("dbtoken-relay.secret")).toEqual([0, 0o600]);
+      // platform-all#1455: the platform's host-metrics fields become the scrape job and the relay env
+      expect(files.get("pgai-mon.yml")).toContain("job_name: supabase-host-metrics");
+      expect(files.get("pgai-mon.yml")).toContain("regex: abcdefghijklmnopqrst");
+      expect(compose).toContain("PGAI_SUPABASE_HOST_METRICS: 'true'");
 
       // a restart reuses the relay secret: pgai-mon, the reporter and instance-jobs must agree on it
       await mgr.startTenant(tenant("t-tok", 7), false, "4.0.0-pre14");
@@ -275,12 +281,22 @@ describe("TenantManager P2-1 review fixes", () => {
       expect(files.get("pgwatch-config")).toContain("api_key=tok2\n");
       expect(files.get("pgwatch-config")).toContain(`instance_secret=${secret}\n`);
 
+      // token access without the platform's host-metrics flag: no scrape job, no host-metrics env
+      hostMetrics = false;
+      await mgr.startTenant(tenant("t-nohm", 9), false, "4.0.0-pre14");
+      expect(files.get("pgai-mon.yml")).not.toContain("supabase-host-metrics");
+      expect(files.get("compose.yml")).toContain("services:");
+      expect(files.get("compose.yml")).not.toContain("PGAI_SUPABASE_HOST_METRICS");
+      hostMetrics = true;
+
       // without token access: no password_url, no instance secret, no relay env
       tokenOn = false;
       await mgr.startTenant(tenant("t-plain", 8), false, "4.0.0-pre14");
       expect(files.get("instances.yml")).not.toContain("password_url");
       expect(files.get("pgwatch-config")).not.toContain("instance_secret=");
       expect(fs.existsSync(path.join(configDir(cfg.host, UID_BASE + 8), "dbtoken-relay.secret"))).toBe(false);
+      // host metrics need the relay: the flag alone turns nothing on
+      expect(files.get("pgai-mon.yml")).not.toContain("supabase-host-metrics");
     } finally {
       logSpy.mockRestore();
       fs.rmSync(dir, { recursive: true, force: true });

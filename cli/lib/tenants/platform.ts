@@ -17,6 +17,9 @@ export interface TenantSecrets {
   supabase_db_token?: boolean;
   /** The tenant's instance secret, which its relay sends to fetch the token. */
   instance_secret?: string | null;
+  /** Host metrics through the token relay (platform-all#1455): on, and the Supabase project ref. */
+  supabase_host_metrics?: boolean;
+  supabase_project_ref?: string | null;
 }
 
 export class HostChannel {

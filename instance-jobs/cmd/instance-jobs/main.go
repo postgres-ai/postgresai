@@ -74,11 +74,27 @@ func main() {
 	cfg, _ := config.Load()
 	if cfg.SupabaseHostMetrics || cfg.SupabaseDBToken {
 		mux := http.NewServeMux()
-		if cfg.SupabaseHostMetrics {
-			mux.Handle("/supabase/metrics", supabase.New(config.Load, slog.Default()).Handler())
-		}
+		// One DBTokenRelay serves pgai-mon's database login and the host-metrics relay's bearer
+		// path, which is tried before the secret key (platform-all#1455): one token, one rotation
+		// owner.
+		var tokens *supabase.DBTokenRelay
 		if cfg.SupabaseDBToken {
-			supabase.NewDBTokenRelay(config.Load, slog.Default()).Register(mux)
+			tokens = supabase.NewDBTokenRelay(config.Load, slog.Default())
+			tokens.Register(mux)
+		}
+		if cfg.SupabaseHostMetrics {
+			hostMetrics := supabase.New(config.Load, slog.Default())
+			if tokens == nil {
+				// A box with its own monitoring role: the read-only token for host metrics only,
+				// never served as a database password (platform-all#1455).
+				tokens = supabase.NewDBTokenRelay(config.Load, slog.Default()).ForHostMetrics()
+			}
+			hostMetrics.WithTokens(tokens)
+			// Test rigs only: the wait after a scope refusal (Go duration, at least 1m; default 15m).
+			if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv("PGAI_SUPABASE_SCOPE_BACKOFF"))); err == nil {
+				hostMetrics.WithScopeBackoff(d)
+			}
+			mux.Handle("/supabase/metrics", hostMetrics.Handler())
 		}
 		// The relay is optional: a listener failure disables it and is logged,
 		// it never takes the runner down. net.Listen errors carry no secrets.

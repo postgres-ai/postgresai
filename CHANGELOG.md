@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Supabase host metrics come through the read-only Database Token Access app's token (Analytics: Read) first, via the Management API; the project's secret key is only a fallback. When the token lacks Analytics: Read and the secret key has no data either, the box reports it to the platform, which shows **Allow host metrics** in the Console. Shared-machine (Starter/Growth) tenants get host metrics too (postgres-ai/platform-all#1455).
+
 - Monitoring v4: a read-only `pgai-mon` (`read_only: true`, or `serve` on an object store) no longer answers a repeated query from before the store changed. It re-reads the catalog every `http.s3.catalog_ttl_ms` (30 s) for its result cache too. A store that no longer changes keeps its cached answers (postgres-ai/postgresai#608).
 
 - Monitoring v4's `pgai-mon run` now exits non-zero when the final flush on a stop fails, or when the final upload to the bucket fails on an S3 store. Before, it logged the error and exited 0. The data stays in the local store or the local working directory. On an S3 store a failed flush does not stop the final upload, and a flush that succeeds on the second try counts as a success (postgres-ai/postgresai#608).
