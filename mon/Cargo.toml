@@ -30,7 +30,7 @@ crc32fast = "=1.5.4"
 anyhow = "1"
 regex = "1"
 libc = "=0.2.191"
-parquet = { version = "=58.4.1", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
 arrow = { version = "=58.4.1", default-features = false }
 zstd = "=0.13.4"
 bytes = "=1.12.1"
