@@ -171,27 +171,22 @@ export function orderPhase(s: {
   const billing = typeof s.billing_state === "string" ? s.billing_state.trim().toLowerCase() : "";
   const fulfillment = typeof s.fulfillment_state === "string" ? s.fulfillment_state.trim().toLowerCase() : "";
 
-  if (billing === "pending_payment") {
-    return "awaiting_payment";
-  }
-  if (billing === "paid" || billing === "credit_redeemed") {
-    if (fulfillment && !["not_started", "pending", "none", "unfulfilled"].includes(fulfillment)) {
-      return fulfillment;
-    }
-    return "confirming_payment";
+  if (billing === "expired") {
+    return "cancelled";
   }
   if (billing === "refund_pending" || billing === "refunded" || billing === "cancelled") {
     return billing;
   }
-  if (billing === "expired") {
+  if (fulfillment === "queued" || fulfillment === "running" || fulfillment === "delivered") {
+    return fulfillment;
+  }
+  if (billing === "credit_redeemed" && fulfillment === "failed") {
     return "cancelled";
   }
-  if (fulfillment) return fulfillment;
-  if (billing) return billing;
-  if (typeof s.status === "string" && s.status.trim()) {
-    return s.status.trim().toLowerCase();
+  if (billing === "paid" || billing === "credit_redeemed") {
+    return "confirming_payment";
   }
-  return "unknown";
+  return "awaiting_payment";
 }
 
 export function isTerminalPhase(phase: string): boolean {
@@ -402,18 +397,30 @@ async function pollOrderStatus(
   return { status: latest, interrupted: true };
 }
 
+export function displayAmountCents(order: {
+  billing_state?: string | null;
+  amount_cents?: number | null;
+}): number | null {
+  const billing = typeof order.billing_state === "string" ? order.billing_state.trim().toLowerCase() : "";
+  if (billing === "credit_redeemed") {
+    return 0;
+  }
+  return typeof order.amount_cents === "number" ? order.amount_cents : null;
+}
+
 export function formatStatusHuman(s: PgtrueOrderStatus, fallbackOrderId?: string): string {
   const orderId = s.order_id ?? s.id ?? fallbackOrderId ?? "";
   const phase = orderPhase(s);
   const articleUrl = s.canonical_url ?? s.url ?? s.article_url;
   const openCheckoutUrl = s.checkout?.open && s.checkout?.url ? s.checkout.url : s.checkout_url;
+  const amountCents = displayAmountCents(s);
   const lines: string[] = [
     `Order ID: ${orderId}`,
     `Phase:    ${phase}`,
   ];
   if (articleUrl) lines.push(`URL:      ${articleUrl}`);
-  if (typeof s.amount_cents === "number") {
-    lines.push(`Amount:   ${formatUsd(s.amount_cents, s.currency ?? DEFAULT_CURRENCY)}`);
+  if (amountCents !== null) {
+    lines.push(`Amount:   ${formatUsd(amountCents, s.currency ?? DEFAULT_CURRENCY)}`);
   }
   if (s.run_status) lines.push(`Run:      ${s.run_status}`);
   if (s.report_url) lines.push(`Report:   ${s.report_url}`);
@@ -427,13 +434,16 @@ export function formatStatusHuman(s: PgtrueOrderStatus, fallbackOrderId?: string
 
 export function formatOrdersTable(orders: PgtrueOrderSnapshot[]): string {
   if (orders.length === 0) return "No pgTrue orders found.";
-  const rows = orders.map((o) => ({
-    id: String(o.id ?? o.order_id ?? ""),
-    phase: orderPhase(o),
-    amount: typeof o.amount_cents === "number" ? formatUsd(o.amount_cents, o.currency ?? DEFAULT_CURRENCY) : "-",
-    created: o.created_at ? String(o.created_at).slice(0, 19).replace("T", " ") : "-",
-    url: String(o.canonical_url ?? o.report_url ?? "-"),
-  }));
+  const rows = orders.map((o) => {
+    const amountCents = displayAmountCents(o);
+    return {
+      id: String(o.id ?? o.order_id ?? ""),
+      phase: orderPhase(o),
+      amount: amountCents !== null ? formatUsd(amountCents, o.currency ?? DEFAULT_CURRENCY) : "-",
+      created: o.created_at ? String(o.created_at).slice(0, 19).replace("T", " ") : "-",
+      url: String(o.canonical_url ?? o.report_url ?? "-"),
+    };
+  });
   const idW = Math.max("ORDER ID".length, ...rows.map((r) => r.id.length));
   const phaseW = Math.max("PHASE".length, ...rows.map((r) => r.phase.length));
   const amountW = Math.max("AMOUNT".length, ...rows.map((r) => r.amount.length));

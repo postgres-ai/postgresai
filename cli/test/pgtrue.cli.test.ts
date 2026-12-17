@@ -2,6 +2,7 @@ import { describe, test, expect } from "bun:test";
 import { resolve } from "path";
 import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
+import { orderPhase, formatOrdersTable, formatStatusHuman } from "../lib/pgtrue";
 
 async function runCli(args: string[], env: Record<string, string>) {
   const cliPath = resolve(import.meta.dir, "..", "bin", "postgres-ai.ts");
@@ -649,6 +650,156 @@ describe("pgai pgtrue", () => {
       expect(r.status).toBe(1);
       expect(r.stderr).toContain("--org <alias>");
       expect(api.calls).toHaveLength(0);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("orderPhase matches SQL v1.pgtrue_order_status_20261216 contract", () => {
+    expect(orderPhase({ billing_state: "paid", fulfillment_state: "not_admitted" })).toBe("confirming_payment");
+    expect(orderPhase({ billing_state: "credit_redeemed", fulfillment_state: "failed" })).toBe("cancelled");
+    expect(orderPhase({ billing_state: "credit_redeemed", fulfillment_state: "not_admitted" })).toBe("confirming_payment");
+    expect(orderPhase({ billing_state: "credit_redeemed", fulfillment_state: "queued" })).toBe("queued");
+    expect(orderPhase({ billing_state: "paid", fulfillment_state: "running" })).toBe("running");
+    expect(orderPhase({ billing_state: "paid", fulfillment_state: "delivered" })).toBe("delivered");
+    expect(orderPhase({ billing_state: "expired", fulfillment_state: "queued" })).toBe("cancelled");
+    expect(orderPhase({ billing_state: "refund_pending", fulfillment_state: "delivered" })).toBe("refund_pending");
+    expect(orderPhase({ billing_state: "refunded", fulfillment_state: "failed" })).toBe("refunded");
+    expect(orderPhase({ billing_state: "cancelled", fulfillment_state: "queued" })).toBe("cancelled");
+    expect(orderPhase({ billing_state: "pending_payment", fulfillment_state: "not_admitted" })).toBe("awaiting_payment");
+  });
+
+  test("credit_redeemed displays $0.00 in both `pgtrue list` and `pgtrue status`, and derives SQL-aligned phases", async () => {
+    const ORDER_UUID_3 = "33333333-4444-4555-8666-777777777777";
+    const api = startFakeApi({
+      ordersList: {
+        rows: [
+          {
+            id: ORDER_UUID,
+            canonical_url: ARTICLE_URL,
+            billing_state: "paid",
+            fulfillment_state: "not_admitted",
+            amount_cents: 6400,
+            currency: "USD",
+            created_at: "2026-12-17T05:00:00Z",
+            delivery_deadline: "2026-12-18T05:00:00Z",
+          },
+          {
+            id: ORDER_UUID_2,
+            canonical_url: "https://postgres.example/post-2",
+            billing_state: "credit_redeemed",
+            fulfillment_state: "failed",
+            amount_cents: 6400,
+            currency: "USD",
+            created_at: "2026-12-17T06:00:00Z",
+            delivery_deadline: null,
+          },
+          {
+            id: ORDER_UUID_3,
+            canonical_url: "https://postgres.example/post-3",
+            billing_state: "credit_redeemed",
+            fulfillment_state: "queued",
+            amount_cents: 6400,
+            currency: "USD",
+            created_at: "2026-12-17T07:00:00Z",
+            delivery_deadline: "2026-12-18T07:00:00Z",
+          },
+        ],
+      },
+      statusSequence: [
+        {
+          order_id: ORDER_UUID_2,
+          billing_state: "credit_redeemed",
+          fulfillment_state: "failed",
+          amount_cents: 6400,
+          currency: "USD",
+          canonical_url: "https://postgres.example/post-2",
+          created_at: "2026-12-17T06:00:00Z",
+          delivery_deadline: null,
+          checkout: { open: false, url: null },
+          run_status: "failed",
+          report_url: null,
+        },
+        {
+          order_id: ORDER_UUID_3,
+          billing_state: "credit_redeemed",
+          fulfillment_state: "queued",
+          amount_cents: 6400,
+          currency: "USD",
+          canonical_url: "https://postgres.example/post-3",
+          created_at: "2026-12-17T07:00:00Z",
+          delivery_deadline: "2026-12-18T07:00:00Z",
+          checkout: { open: false, url: null },
+          run_status: "queued",
+          report_url: null,
+        },
+      ],
+    });
+    try {
+      // `pgtrue list --json` derives phases matching SQL
+      const rList = await runCli(["pgtrue", "list", "--org-id", "5225", "--json"], api.env);
+      expect(rList.status).toBe(0);
+      const rows = JSON.parse(rList.stdout);
+      expect(rows).toHaveLength(3);
+      expect(rows[0].phase).toBe("confirming_payment");
+      expect(rows[1].phase).toBe("cancelled");
+      expect(rows[2].phase).toBe("queued");
+
+      // `pgtrue list` TTY displays $64.00 for paid and $0.00 for credit_redeemed
+      const tList = await runTty(["pgtrue", "list", "--org-id", "5225"], api.env);
+      expect(tList.status).toBe(0);
+      const lines = tList.screen.split("\n");
+      const paidLine = lines.find((l) => l.includes(ORDER_UUID)) ?? "";
+      const failedRedeemedLine = lines.find((l) => l.includes(ORDER_UUID_2)) ?? "";
+      const queuedRedeemedLine = lines.find((l) => l.includes(ORDER_UUID_3)) ?? "";
+      expect(paidLine).toContain("confirming_payment");
+      expect(paidLine).toContain("$64.00 USD");
+      expect(failedRedeemedLine).toContain("cancelled");
+      expect(failedRedeemedLine).toContain("$0.00 USD");
+      expect(failedRedeemedLine).not.toContain("$64.00");
+      expect(queuedRedeemedLine).toContain("queued");
+      expect(queuedRedeemedLine).toContain("$0.00 USD");
+      expect(queuedRedeemedLine).not.toContain("$64.00");
+
+      // `pgtrue status` TTY displays cancelled + $0.00 for (credit_redeemed, failed)
+      const tFailedStatus = await runTty(["pgtrue", "status", ORDER_UUID_2, "--org-id", "5225"], api.env);
+      expect(tFailedStatus.status).toBe(0);
+      expect(tFailedStatus.screen).toContain("Phase:    cancelled");
+      expect(tFailedStatus.screen).toContain("Amount:   $0.00 USD");
+      expect(tFailedStatus.screen).not.toContain("$64.00");
+
+      // `pgtrue status` TTY displays queued + $0.00 for (credit_redeemed, queued, amount_cents: 6400)
+      const tQueuedStatus = await runTty(["pgtrue", "status", ORDER_UUID_3, "--org-id", "5225"], api.env);
+      expect(tQueuedStatus.status).toBe(0);
+      expect(tQueuedStatus.screen).toContain("Phase:    queued");
+      expect(tQueuedStatus.screen).toContain("Amount:   $0.00 USD");
+      expect(tQueuedStatus.screen).not.toContain("$64.00");
+
+      // Direct formatter checks as well
+      const humanFailed = formatStatusHuman({
+        order_id: ORDER_UUID_2,
+        billing_state: "credit_redeemed",
+        fulfillment_state: "failed",
+        amount_cents: 6400,
+        currency: "USD",
+      });
+      expect(humanFailed).toContain("Phase:    cancelled");
+      expect(humanFailed).toContain("Amount:   $0.00 USD");
+
+      const tableQueued = formatOrdersTable([
+        {
+          id: ORDER_UUID_3,
+          canonical_url: "https://postgres.example/post-3",
+          billing_state: "credit_redeemed",
+          fulfillment_state: "queued",
+          amount_cents: 6400,
+          currency: "USD",
+          created_at: "2026-12-17T07:00:00Z",
+        },
+      ]);
+      expect(tableQueued).toContain("queued");
+      expect(tableQueued).toContain("$0.00 USD");
+      expect(tableQueued).not.toContain("$64.00");
     } finally {
       api.stop();
     }
