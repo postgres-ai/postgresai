@@ -19,85 +19,108 @@ import { callDeployRpc, type ApiParams } from "./deploy";
 import { confirm, type DeployCliDeps } from "./deploy-commands";
 import { jsonOutput } from "./deploy-surface";
 import { configOrgIdForBody, getActiveOrgScope, listOrgs, resolveOrgIdForBody } from "./org-scope";
+import { HttpRequestTimeoutError, HttpStatusError } from "./util";
 
 export const DEFAULT_PRICE_CENTS = 6400;
+export const DEFAULT_CURRENCY = "USD";
+export const PUBLIC_REPORT_BASE_URL = "https://pgtrue.postgres.ai/shared/brief/";
 export const STRIPE_CHECKOUT_PREFIX = "https://checkout.stripe.com/";
 export const TERMINAL_PHASES = new Set(["delivered", "refunded", "cancelled"]);
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const FAST_POLL_MS = 5_000;
 const FAST_POLL_WINDOW_MS = 120_000;
 const SLOW_POLL_MS = 30_000;
+const TRANSIENT_POLL_BACKOFF_MS = 30_000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
+export interface PgtruePublicReportRef {
+  brief_uuid: string;
+  grade?: string | null;
+}
 
 export interface PgtruePreflightResult {
   eligible?: boolean;
-  report_url?: string | null;
-  existing_report_url?: string | null;
   reason?: string | null;
-  message?: string | null;
   price_cents?: number | null;
   currency?: string | null;
+  in_progress?: boolean;
+  public_report?: PgtruePublicReportRef | null;
+  report_url?: string | null;
+  existing_report_url?: string | null;
+  message?: string | null;
   [key: string]: unknown;
 }
 
 export interface PgtruePromoValidateResult {
   valid: boolean;
-  promo_code?: string | null;
-  discount_percent?: number | null;
-  discount_cents?: number | null;
-  original_price_cents?: number | null;
-  final_price_cents?: number | null;
-  currency?: string | null;
+  code?: string | null;
+  promotion_code_id?: string | null;
+  percent_off?: number | null;
+  amount_cents?: number | null;
+  final_amount_cents?: number | null;
+  discount_description?: string | null;
   error?: string | null;
-  message?: string | null;
-  reason?: string | null;
+  currency?: string | null;
   [key: string]: unknown;
 }
 
-export interface PgtrueOrderCreateResult {
+export interface PgtrueOrderSnapshot {
+  id: string;
+  canonical_url: string;
+  billing_state: string;
+  fulfillment_state: string;
+  amount_cents: number;
+  currency: string;
+  created_at: string;
+  delivery_deadline?: string | null;
   order_id?: string;
-  id?: string;
   phase?: string | null;
-  status?: string | null;
+  report_url?: string | null;
   [key: string]: unknown;
 }
+
+export type PgtrueOrderCreateResult = PgtrueOrderSnapshot;
 
 export interface PgtrueCheckoutCreateResult {
-  checkout_url: string;
+  order_id: string;
+  attempt_id?: string | null;
   session_id?: string | null;
-  order_id?: string | null;
+  checkout_url: string;
+  amount_cents?: number | null;
+  currency?: string | null;
   [key: string]: unknown;
+}
+
+export interface PgtrueOrderStatusCheckout {
+  open: boolean;
+  url: string | null;
 }
 
 export interface PgtrueOrderStatus {
   order_id?: string;
   id?: string;
+  phase?: string | null;
+  billing_state?: string | null;
+  fulfillment_state?: string | null;
+  amount_cents?: number | null;
+  currency?: string | null;
+  canonical_url?: string | null;
+  created_at?: string | null;
+  delivery_deadline?: string | null;
+  checkout?: PgtrueOrderStatusCheckout | null;
+  run_status?: string | null;
+  report_url?: string | null;
   url?: string | null;
   article_url?: string | null;
-  phase?: string | null;
-  status?: string | null;
-  report_url?: string | null;
   checkout_url?: string | null;
-  price_cents?: number | null;
-  final_price_cents?: number | null;
-  currency?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  delivered_at?: string | null;
   error?: string | null;
   message?: string | null;
   [key: string]: unknown;
 }
 
-export interface PgtrueOrderSummary {
-  order_id?: string;
-  id?: string;
-  url?: string | null;
-  article_url?: string | null;
-  phase?: string | null;
-  status?: string | null;
-  report_url?: string | null;
-  created_at?: string | null;
-  [key: string]: unknown;
+export interface PgtrueOrdersListResponse {
+  rows: PgtrueOrderSnapshot[];
 }
 
 export function validateArticleUrl(raw: string): string {
@@ -117,6 +140,14 @@ export function validateArticleUrl(raw: string): string {
   return trimmed;
 }
 
+export function validateOrderId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!UUID_RE.test(trimmed)) {
+    throw new Error(`Invalid order ID '${raw}': expected a UUID (e.g. 11111111-2222-3333-4444-555555555555).`);
+  }
+  return trimmed;
+}
+
 export function validateCheckoutUrl(raw: unknown): string {
   if (typeof raw !== "string" || !raw.startsWith(STRIPE_CHECKOUT_PREFIX)) {
     throw new Error(`Unexpected checkout URL from platform (expected ${STRIPE_CHECKOUT_PREFIX}...).`);
@@ -124,44 +155,101 @@ export function validateCheckoutUrl(raw: unknown): string {
   return raw;
 }
 
-export function orderPhase(s: { phase?: string | null; status?: string | null }): string {
-  return String(s.phase ?? s.status ?? "unknown").toLowerCase();
+export function buildPublicReportUrl(briefUuid: string): string {
+  return `${PUBLIC_REPORT_BASE_URL}${briefUuid}`;
+}
+
+export function orderPhase(s: {
+  phase?: string | null;
+  billing_state?: string | null;
+  fulfillment_state?: string | null;
+  status?: string | null;
+}): string {
+  if (typeof s.phase === "string" && s.phase.trim()) {
+    return s.phase.trim().toLowerCase();
+  }
+  const billing = typeof s.billing_state === "string" ? s.billing_state.trim().toLowerCase() : "";
+  const fulfillment = typeof s.fulfillment_state === "string" ? s.fulfillment_state.trim().toLowerCase() : "";
+
+  if (billing === "pending_payment") {
+    return "awaiting_payment";
+  }
+  if (billing === "paid" || billing === "credit_redeemed") {
+    if (fulfillment && !["not_started", "pending", "none", "unfulfilled"].includes(fulfillment)) {
+      return fulfillment;
+    }
+    return "confirming_payment";
+  }
+  if (billing === "refund_pending" || billing === "refunded" || billing === "cancelled") {
+    return billing;
+  }
+  if (billing === "expired") {
+    return "cancelled";
+  }
+  if (fulfillment) return fulfillment;
+  if (billing) return billing;
+  if (typeof s.status === "string" && s.status.trim()) {
+    return s.status.trim().toLowerCase();
+  }
+  return "unknown";
 }
 
 export function isTerminalPhase(phase: string): boolean {
   return TERMINAL_PHASES.has(phase.toLowerCase());
 }
 
-export function formatUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)} USD`;
+export function formatUsd(cents: number, currency = DEFAULT_CURRENCY): string {
+  const code = (currency || DEFAULT_CURRENCY).toUpperCase();
+  return `$${(cents / 100).toFixed(2)} ${code}`;
 }
 
 export function resolveEffectivePrice(
   baseCents: number,
   promo?: PgtruePromoValidateResult,
+  currency = DEFAULT_CURRENCY,
 ): { finalCents: number; display: string } {
   if (!promo) {
-    return { finalCents: baseCents, display: formatUsd(baseCents) };
+    return { finalCents: baseCents, display: formatUsd(baseCents, currency) };
   }
-  const original = typeof promo.original_price_cents === "number" ? promo.original_price_cents : baseCents;
+  const original = typeof promo.amount_cents === "number" ? promo.amount_cents : baseCents;
   let finalCents: number;
-  if (typeof promo.final_price_cents === "number") {
-    finalCents = Math.max(0, promo.final_price_cents);
-  } else if (typeof promo.discount_percent === "number") {
-    finalCents = Math.max(0, Math.round((original * (100 - promo.discount_percent)) / 100));
-  } else if (typeof promo.discount_cents === "number") {
-    finalCents = Math.max(0, original - promo.discount_cents);
+  if (typeof promo.final_amount_cents === "number") {
+    finalCents = Math.max(0, promo.final_amount_cents);
+  } else if (typeof promo.percent_off === "number") {
+    finalCents = Math.max(0, Math.round((original * (100 - promo.percent_off)) / 100));
   } else {
     finalCents = original;
   }
 
-  if (finalCents === 0 || promo.discount_percent === 100) {
-    return { finalCents: 0, display: "$0.00 (100% off)" };
+  if (finalCents === 0 || promo.percent_off === 100) {
+    return { finalCents: 0, display: `${formatUsd(0, currency)} (100% off)` };
   }
-  if (typeof promo.discount_percent === "number" && promo.discount_percent > 0) {
-    return { finalCents, display: `${formatUsd(finalCents)} (${promo.discount_percent}% off)` };
+  if (typeof promo.percent_off === "number" && promo.percent_off > 0) {
+    return { finalCents, display: `${formatUsd(finalCents, currency)} (${promo.percent_off}% off)` };
   }
-  return { finalCents, display: formatUsd(finalCents) };
+  if (typeof promo.discount_description === "string" && promo.discount_description.trim()) {
+    return { finalCents, display: `${formatUsd(finalCents, currency)} (${promo.discount_description.trim()})` };
+  }
+  return { finalCents, display: formatUsd(finalCents, currency) };
+}
+
+export function unwrapOrdersList(
+  raw: PgtrueOrdersListResponse | PgtrueOrderSnapshot[] | null | undefined,
+): PgtrueOrderSnapshot[] {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === "object" && Array.isArray(raw.rows)) return raw.rows;
+  return [];
+}
+
+export function buildResumeCommand(orderId: string): string {
+  const scope = getActiveOrgScope();
+  const orgFlag =
+    scope?.source === "--org" && scope.alias
+      ? ` --org ${scope.alias}`
+      : scope?.source === "--org-id" && scope.id !== undefined
+        ? ` --org-id ${scope.id}`
+        : "";
+  return `npx pgai pgtrue status ${orderId}${orgFlag} --watch`;
 }
 
 export async function resolvePgtrueOrgId(api: ApiParams): Promise<number> {
@@ -210,6 +298,25 @@ function pollIntervalMs(elapsedMs: number): number {
   return elapsedMs < FAST_POLL_WINDOW_MS ? FAST_POLL_MS : SLOW_POLL_MS;
 }
 
+function transientBackoffMs(): number {
+  const override = Number.parseInt(process.env.PGAI_PGTRUE_POLL_MS ?? "", 10);
+  if (Number.isFinite(override) && override > 0) return override;
+  return TRANSIENT_POLL_BACKOFF_MS;
+}
+
+function isTransientPollError(err: unknown): boolean {
+  if (err instanceof HttpStatusError) {
+    return err.status >= 500 || err.status === 429 || err.status === 408;
+  }
+  if (err instanceof HttpRequestTimeoutError) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return err.message !== "API key is required";
+  }
+  return false;
+}
+
 function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -228,12 +335,14 @@ function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
 async function pollOrderStatus(
   api: ApiParams,
   orderId: string,
-  opts: { isJson: boolean; initialPhase?: string },
+  opts: { isJson: boolean; initialPhase?: string; resumeCommand?: string },
 ): Promise<{ status: PgtrueOrderStatus | null; interrupted: boolean }> {
   const startedAt = Date.now();
+  const resumeCommand = opts.resumeCommand ?? buildResumeCommand(orderId);
   let lastPhase = opts.initialPhase ? opts.initialPhase.toLowerCase() : "";
   let latest: PgtrueOrderStatus | null = null;
   let interrupted = false;
+  let consecutiveErrors = 0;
 
   const ac = new AbortController();
   const onSigint = () => {
@@ -244,12 +353,34 @@ async function pollOrderStatus(
 
   try {
     while (!interrupted) {
-      latest = await callDeployRpc<PgtrueOrderStatus>(
-        api,
-        "pgtrue_order_status",
-        { order_id: orderId },
-        "pgTrue order status",
-      );
+      try {
+        latest = await callDeployRpc<PgtrueOrderStatus>(
+          api,
+          "pgtrue_order_status",
+          { order_id: orderId },
+          "pgTrue order status",
+        );
+        consecutiveErrors = 0;
+      } catch (err) {
+        if (!isTransientPollError(err)) {
+          throw err;
+        }
+        consecutiveErrors += 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          throw new Error(
+            `Stopped polling after ${consecutiveErrors} consecutive transient errors (${msg}).\nResume anytime with:\n  ${resumeCommand}`,
+          );
+        }
+        if (!opts.isJson) {
+          console.error(
+            `Transient error checking status (${consecutiveErrors}/${MAX_CONSECUTIVE_POLL_ERRORS}): ${msg}. Retrying...`,
+          );
+        }
+        await sleepCancellable(transientBackoffMs(), ac.signal);
+        continue;
+      }
+
       const phase = orderPhase(latest);
       if (phase !== lastPhase) {
         lastPhase = phase;
@@ -267,42 +398,50 @@ async function pollOrderStatus(
     process.off("SIGINT", onSigint);
   }
 
-  console.error(`\nStopped watching. Resume anytime with:\n  npx pgai pgtrue status ${orderId} --watch`);
+  console.error(`\nStopped watching. Resume anytime with:\n  ${resumeCommand}`);
   return { status: latest, interrupted: true };
 }
 
 export function formatStatusHuman(s: PgtrueOrderStatus, fallbackOrderId?: string): string {
   const orderId = s.order_id ?? s.id ?? fallbackOrderId ?? "";
   const phase = orderPhase(s);
-  const articleUrl = s.url ?? s.article_url;
+  const articleUrl = s.canonical_url ?? s.url ?? s.article_url;
+  const openCheckoutUrl = s.checkout?.open && s.checkout?.url ? s.checkout.url : s.checkout_url;
   const lines: string[] = [
     `Order ID: ${orderId}`,
     `Phase:    ${phase}`,
   ];
   if (articleUrl) lines.push(`URL:      ${articleUrl}`);
+  if (typeof s.amount_cents === "number") {
+    lines.push(`Amount:   ${formatUsd(s.amount_cents, s.currency ?? DEFAULT_CURRENCY)}`);
+  }
+  if (s.run_status) lines.push(`Run:      ${s.run_status}`);
   if (s.report_url) lines.push(`Report:   ${s.report_url}`);
-  if (s.checkout_url && !isTerminalPhase(phase)) lines.push(`Checkout: ${s.checkout_url}`);
+  if (openCheckoutUrl && !isTerminalPhase(phase)) lines.push(`Checkout: ${openCheckoutUrl}`);
   if (s.created_at) lines.push(`Created:  ${s.created_at}`);
-  if (s.delivered_at) lines.push(`Delivered:${" "}${s.delivered_at}`);
+  if (s.delivery_deadline) lines.push(`Deadline: ${s.delivery_deadline}`);
   if (s.error) lines.push(`Error:    ${s.error}`);
   else if (s.message) lines.push(`Note:     ${s.message}`);
   return lines.join("\n");
 }
 
-export function formatOrdersTable(orders: PgtrueOrderSummary[]): string {
+export function formatOrdersTable(orders: PgtrueOrderSnapshot[]): string {
   if (orders.length === 0) return "No pgTrue orders found.";
   const rows = orders.map((o) => ({
-    id: String(o.order_id ?? o.id ?? ""),
+    id: String(o.id ?? o.order_id ?? ""),
     phase: orderPhase(o),
+    amount: typeof o.amount_cents === "number" ? formatUsd(o.amount_cents, o.currency ?? DEFAULT_CURRENCY) : "-",
     created: o.created_at ? String(o.created_at).slice(0, 19).replace("T", " ") : "-",
-    url: String(o.report_url ?? o.url ?? o.article_url ?? "-"),
+    url: String(o.canonical_url ?? o.report_url ?? "-"),
   }));
   const idW = Math.max("ORDER ID".length, ...rows.map((r) => r.id.length));
   const phaseW = Math.max("PHASE".length, ...rows.map((r) => r.phase.length));
+  const amountW = Math.max("AMOUNT".length, ...rows.map((r) => r.amount.length));
   const createdW = Math.max("CREATED".length, ...rows.map((r) => r.created.length));
-  const header = `${"ORDER ID".padEnd(idW)}  ${"PHASE".padEnd(phaseW)}  ${"CREATED".padEnd(createdW)}  URL`;
+  const header = `${"ORDER ID".padEnd(idW)}  ${"PHASE".padEnd(phaseW)}  ${"AMOUNT".padEnd(amountW)}  ${"CREATED".padEnd(createdW)}  URL`;
   const body = rows.map(
-    (r) => `${r.id.padEnd(idW)}  ${r.phase.padEnd(phaseW)}  ${r.created.padEnd(createdW)}  ${r.url}`,
+    (r) =>
+      `${r.id.padEnd(idW)}  ${r.phase.padEnd(phaseW)}  ${r.amount.padEnd(amountW)}  ${r.created.padEnd(createdW)}  ${r.url}`,
   );
   return [header, ...body].join("\n");
 }
@@ -310,8 +449,8 @@ export function formatOrdersTable(orders: PgtrueOrderSummary[]): string {
 function parseLimit(raw: string | undefined): number {
   if (raw === undefined) return 20;
   const n = Number(raw.trim());
-  if (!/^\s*\d+\s*$/.test(raw) || !Number.isInteger(n) || n < 1 || n > 1000) {
-    throw new Error(`--limit must be an integer between 1 and 1000 (got '${raw}').`);
+  if (!/^\s*\d+\s*$/.test(raw) || !Number.isInteger(n) || n < 1 || n > 100) {
+    throw new Error(`--limit must be an integer between 1 and 100 (got '${raw}').`);
   }
   return n;
 }
@@ -320,6 +459,7 @@ export interface PgtrueSubmitOptions {
   coupon?: string;
   open?: boolean;
   wait?: boolean;
+  watch?: boolean;
   yes?: boolean;
   idempotencyKey?: string;
   json?: boolean;
@@ -341,6 +481,7 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
     .option("--coupon <code>", "apply a promo/discount coupon code (validated before checkout)")
     .option("--no-open", "do not automatically open the Stripe Checkout URL in a browser")
     .option("--no-wait", "return immediately after printing Order ID and Checkout URL instead of polling")
+    .option("--watch", "poll until the order reaches a terminal phase (even in --json or non-TTY mode)")
     .option("--yes", "confirm public-report publication and pricing terms non-interactively")
     .option("--idempotency-key <uuid>", "caller-supplied idempotency key (defaults to a random UUID)")
     .option("--json", "JSON output")
@@ -364,21 +505,31 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
           { url },
           "pgTrue preflight",
         );
-        const existingReportUrl = preflight?.existing_report_url ?? preflight?.report_url ?? null;
+        const briefUuid = preflight?.public_report?.brief_uuid ?? null;
+        const reportGrade = preflight?.public_report?.grade ?? null;
+        const existingReportUrl = briefUuid
+          ? buildPublicReportUrl(briefUuid)
+          : (preflight?.existing_report_url ?? preflight?.report_url ?? null);
         if (existingReportUrl || preflight?.eligible === false) {
           const payload = {
             existing_report: Boolean(existingReportUrl),
             eligible: preflight?.eligible ?? false,
+            in_progress: Boolean(preflight?.in_progress),
             url,
             report_url: existingReportUrl,
-            message: preflight?.message ?? preflight?.reason ?? null,
+            ...(briefUuid ? { brief_uuid: briefUuid } : {}),
+            ...(reportGrade !== null ? { grade: reportGrade } : {}),
+            reason: preflight?.reason ?? preflight?.message ?? null,
           };
           if (emitJson) {
             deps.printResult(payload, true);
           } else if (existingReportUrl) {
             console.log(`A public pgTrue report already exists for this article (no charge):\n  ${existingReportUrl}`);
+            if (reportGrade) {
+              console.log(`  Grade: ${reportGrade}`);
+            }
           } else {
-            console.log(payload.message ?? "This article is not eligible for a new pgTrue order (no charge).");
+            console.log(payload.reason ?? "This article is not eligible for a new pgTrue order (no charge).");
           }
           process.exitCode = 0;
           return;
@@ -390,6 +541,7 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
         // 3. Validate coupon if supplied; fail fast if invalid (never silently charge $64).
         const basePriceCents =
           typeof preflight?.price_cents === "number" ? preflight.price_cents : DEFAULT_PRICE_CENTS;
+        const baseCurrency = preflight?.currency ?? DEFAULT_CURRENCY;
         let coupon: string | undefined;
         let promo: PgtruePromoValidateResult | undefined;
         if (opts.coupon !== undefined) {
@@ -404,12 +556,12 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
             "pgTrue promo validation",
           );
           if (!promo?.valid) {
-            const reason = promo?.error ?? promo?.message ?? promo?.reason ?? `Invalid coupon code '${coupon}'.`;
+            const reason = promo?.error ?? `Invalid coupon code '${coupon}'.`;
             throw new Error(reason);
           }
         }
 
-        const price = resolveEffectivePrice(basePriceCents, promo);
+        const price = resolveEffectivePrice(basePriceCents, promo, promo?.currency ?? baseCurrency);
 
         // 4. Confirm public-report consent and pricing terms.
         if (!opts.yes) {
@@ -445,22 +597,26 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
           },
           "pgTrue order creation",
         );
-        const orderId = created?.order_id ?? created?.id;
+        const orderId = created?.id ?? created?.order_id;
         if (!orderId) {
-          throw new Error("Platform did not return an order_id from pgtrue_order_create.");
+          throw new Error("Platform did not return an order id from pgtrue_order_create.");
         }
 
         // 6. Create Stripe checkout session.
+        const resolvedPromoCode = promo?.code?.trim() || coupon;
         const checkout = await callDeployRpc<PgtrueCheckoutCreateResult>(
           api,
           "pgtrue_checkout_create",
           {
             order_id: orderId,
-            ...(coupon ? { promo_code: coupon } : {}),
+            ...(resolvedPromoCode ? { promo_code: resolvedPromoCode } : {}),
           },
           "pgTrue checkout creation",
         );
         const checkoutUrl = validateCheckoutUrl(checkout?.checkout_url);
+        const currency = checkout?.currency ?? created?.currency ?? baseCurrency;
+        const initialPhase = orderPhase(created);
+        const resumeCommand = buildResumeCommand(orderId);
 
         if (!emitJson) {
           console.log(`Order ID:     ${orderId}`);
@@ -469,26 +625,29 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
         }
 
         // 7. Auto-open browser only on interactive TTY when allowed.
-        if (isTty() && opts.open !== false && !opts.json && !process.env.CI) {
+        if (isTty() && opts.open !== false && !emitJson && !process.env.CI) {
           openInBrowser(checkoutUrl);
         }
 
-        // 8. Return immediately if --no-wait.
-        if (opts.wait === false) {
+        // 8. Return checkout descriptor immediately on --no-wait, --json, or non-TTY unless --watch is set.
+        const shouldPoll = opts.wait !== false && (opts.watch === true || (!emitJson && isTty()));
+        if (!shouldPoll) {
           if (emitJson) {
             deps.printResult(
               {
                 order_id: orderId,
-                url,
+                url: created.canonical_url ?? url,
                 checkout_url: checkoutUrl,
-                phase: orderPhase(created),
                 price_cents: price.finalCents,
-                ...(coupon ? { promo_code: coupon } : {}),
+                currency,
+                phase: initialPhase,
+                resume_command: resumeCommand,
+                ...(resolvedPromoCode ? { promo_code: resolvedPromoCode } : {}),
               },
               true,
             );
           } else {
-            console.log(`Follow status: npx pgai pgtrue status ${orderId} --watch`);
+            console.log(`Follow status: ${resumeCommand}`);
           }
           process.exitCode = 0;
           return;
@@ -497,7 +656,8 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
         // 9. Poll until terminal phase.
         const { status: finalStatus, interrupted } = await pollOrderStatus(api, orderId, {
           isJson: emitJson,
-          initialPhase: created.phase ?? created.status ?? undefined,
+          initialPhase,
+          resumeCommand,
         });
 
         if (interrupted) {
@@ -505,17 +665,18 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
           return;
         }
 
-        const finalPhase = finalStatus ? orderPhase(finalStatus) : orderPhase(created);
+        const finalPhase = finalStatus ? orderPhase(finalStatus) : initialPhase;
         if (emitJson) {
           deps.printResult(
             {
               order_id: orderId,
-              url,
+              url: finalStatus?.canonical_url ?? created.canonical_url ?? url,
               checkout_url: checkoutUrl,
               phase: finalPhase,
               report_url: finalStatus?.report_url ?? null,
               price_cents: price.finalCents,
-              ...(coupon ? { promo_code: coupon } : {}),
+              currency: finalStatus?.currency ?? currency,
+              ...(resolvedPromoCode ? { promo_code: resolvedPromoCode } : {}),
             },
             true,
           );
@@ -537,12 +698,27 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
     .option("--watch", "poll until the order reaches a terminal phase")
     .option("--json", "JSON output")
     .option("--debug", "print HTTP requests (secrets masked)")
-    .action(async (orderId: string, opts: { watch?: boolean; json?: boolean; debug?: boolean }) => {
-      const emitJson = jsonOutput(opts.json);
+    .action(async (rawOrderId: string, opts: { watch?: boolean; json?: boolean; debug?: boolean }) => {
+      let orderId: string;
       try {
-        const api = deps.resolveApi(!!opts.debug);
-        if (opts.watch) {
-          const { status: finalStatus, interrupted } = await pollOrderStatus(api, orderId, { isJson: emitJson });
+        orderId = validateOrderId(rawOrderId);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 2;
+        return;
+      }
+
+      const parentOpts = pgtrue.opts() as PgtrueSubmitOptions;
+      const watch = Boolean(opts.watch ?? parentOpts.watch);
+      const emitJson = jsonOutput(opts.json ?? parentOpts.json);
+      const debug = Boolean(opts.debug ?? parentOpts.debug);
+      try {
+        const api = deps.resolveApi(debug);
+        if (watch) {
+          const { status: finalStatus, interrupted } = await pollOrderStatus(api, orderId, {
+            isJson: emitJson,
+            resumeCommand: buildResumeCommand(orderId),
+          });
           if (interrupted) {
             process.exitCode = 130;
             return;
@@ -577,22 +753,27 @@ export function registerPgtrueCommands(program: Command, deps: DeployCliDeps): v
   deps
     .withOrgOptions(pgtrue.command("list"))
     .description("list pgTrue verification orders for the organization")
-    .option("--limit <n>", "maximum number of orders to list (default: 20)")
+    .option("--limit <n>", "maximum number of orders to list (1-100, default: 20)")
     .option("--json", "JSON output")
     .option("--debug", "print HTTP requests (secrets masked)")
     .action(async (opts: { limit?: string; json?: boolean; debug?: boolean }) => {
-      const emitJson = jsonOutput(opts.json);
+      const parentOpts = pgtrue.opts() as PgtrueSubmitOptions;
+      const emitJson = jsonOutput(opts.json ?? parentOpts.json);
+      const debug = Boolean(opts.debug ?? parentOpts.debug);
       try {
         const limit = parseLimit(opts.limit);
-        const api = deps.resolveApi(!!opts.debug);
+        const api = deps.resolveApi(debug);
         const orgId = await resolvePgtrueOrgId(api);
-        const orders = await callDeployRpc<PgtrueOrderSummary[]>(
+        const response = await callDeployRpc<PgtrueOrdersListResponse | PgtrueOrderSnapshot[]>(
           api,
           "pgtrue_orders_list",
           { org_id: orgId, limit },
           "pgTrue orders list",
         );
-        const list = Array.isArray(orders) ? orders : [];
+        const list = unwrapOrdersList(response).map((row) => ({
+          ...row,
+          phase: orderPhase(row),
+        }));
         if (emitJson) {
           deps.printResult(list, true);
         } else {
