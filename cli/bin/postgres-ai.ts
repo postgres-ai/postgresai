@@ -63,6 +63,7 @@ import { registerDblabDeployCommands, type DeployCliDeps } from "../lib/deploy-c
 import { isV5Command, registerDblabV5Commands, runJoeV5, type JoeV5Opts, type V5CliDeps } from "../lib/dblab-v5-commands";
 import { wantsV5Route } from "../lib/dblab-v5";
 import { registerBillingCommands } from "../lib/billing";
+import { registerPgtrueCommands } from "../lib/pgtrue";
 import { registerForgeCommands } from "../lib/forge";
 import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "../lib/mon-instances";
 import { monitoringSteps, PRIVATELINK_STEPS, StepView } from "../lib/deploy";
@@ -10407,6 +10408,8 @@ const deployDeps: DeployCliDeps = {
 registerDblabDeployCommands(dblab, deployDeps);
 // The card a deploy needs, readable without deploying (postgresai#462).
 registerBillingCommands(program, deployDeps);
+// pgTrue article verification (`pgai pgtrue` / `pgai true`).
+registerPgtrueCommands(program, deployDeps);
 // Thin Forge Private Beta API client (postgresai#609).
 registerForgeCommands(program, deployDeps);
 

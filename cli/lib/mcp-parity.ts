@@ -18,6 +18,11 @@ export const CLI_MCP_PARITY: Record<string, Parity> = {
   "billing status": { tool: "billing_status" },
   projects: { tool: "list_projects" },
 
+  // pgTrue article verification
+  pgtrue: { cliOnly: "requires interactive public-report consent and Stripe Checkout in a browser" },
+  "pgtrue status": { cliOnly: "checks status of a pgTrue order initiated at the CLI" },
+  "pgtrue list": { cliOnly: "lists pgTrue orders initiated at the CLI" },
+
   // Forge Private Beta
   "forge runs": { tool: "forge_runs_list" },
   "forge run": { tool: "forge_run_get" },
