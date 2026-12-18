@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring `lock_waits` metric (`mon/metrics.yml`): `pgai cliffs --db` and `pgai-mon` now collect `lock_waits` on Postgres 11–13 with `null::text` query-ID tags (postgres-ai/postgresai#612).
+
 - Supabase host metrics come through the read-only Database Token Access app's token (Analytics: Read) first, via the Management API; the project's secret key is only a fallback. When the token lacks Analytics: Read and the secret key has no data either, the box reports it to the platform, which shows **Allow host metrics** in the Console. Shared-machine (Starter/Growth) tenants get host metrics too (postgres-ai/platform-all#1455).
 
 - Monitoring v4: a read-only `pgai-mon` (`read_only: true`, or `serve` on an object store) no longer answers a repeated query from before the store changed. It re-reads the catalog every `http.s3.catalog_ttl_ms` (30 s) for its result cache too. A store that no longer changes keeps its cached answers (postgres-ai/postgresai#608).

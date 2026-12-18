@@ -1,5 +1,7 @@
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
-import { handleToolCall, type McpToolRequest } from "../lib/mcp-server";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createMcpServer, handleToolCall, type McpToolRequest } from "../lib/mcp-server";
 import * as config from "../lib/config";
 import { GLOBAL_TOKEN_PREFIX } from "../lib/config";
 import { GIB, TIB } from "../lib/cliffs";
@@ -251,6 +253,53 @@ describe("Cliffs & Walls MCP handlers", () => {
         expect(ids).toContain("W5_multixact_members");
         expect(ids).toContain("C1_lockmanager_fastpath");
         expect(ids).toContain("C14_invalid_indexes_hot");
+
+        const w1 = parsed.items.find((i: { id: string }) => i.id === "W1_total_storage");
+        expect(w1.forecast.metric_class).toBe("cumulative_wall");
+        expect(typeof w1.forecast.horizon_cap_days).toBe("number");
+        expect(typeof w1.forecast.calendar_capped).toBe("boolean");
+        expect(typeof w1.forecast.wide_cone_suppressed).toBe("boolean");
+        expect(typeof w1.forecast.p10_suppressed).toBe("boolean");
+      } finally {
+        readConfigSpy.mockRestore();
+      }
+    });
+
+    test("exposes v3 C10/C11 evidence and Smart Forecast fields in MCP JSON schema", async () => {
+      const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(LEGACY_CFG);
+      const nowMs = Date.now();
+      installMockMonitoringFetch({
+        sqlResponder: (q) => {
+          const rows: unknown[][] = [];
+          if (q.includes("'set_num||'")) {
+            rows.push(["set_num||server_version_num||synth-node-2", nowMs, 170006]);
+          }
+          if (q.includes("'set_norm||'")) {
+            rows.push(["set_norm||lock_timeout", nowMs, 2.5]);
+            rows.push(["set_norm||deadlock_timeout", nowMs, 1.0]);
+          }
+          if (q.includes("pgai_samples('pgwatch_lock_waits_blocked_ms'")) {
+            rows.push(["ddl_blocked_max_7d_ms", nowMs, 63_720_000]);
+            rows.push(["ddl_blocked_5m_AccessExclusiveLock", nowMs, 63_720_000]);
+          }
+          return { result: { columns: ["id", "t", "value"], rows, truncated: false } };
+        },
+      });
+      try {
+        const res = await handleToolCall(
+          createRequest("inspect_wall_or_cliff", {
+            instance_id: INSTANCE_ID,
+            item_id: "C11",
+          }),
+        );
+        expect(res.isError).toBeUndefined();
+        const c11 = JSON.parse(getResponseText(res));
+        expect(c11.id).toBe("C11_lock_timeout_pileup");
+        expect(c11.status).toBe("firing");
+        expect(c11.summary).toContain("17.7h");
+        expect(c11.evidence.autovacuum_ddl_blocked_active_ms).toBe(63_720_000);
+        expect(c11.evidence.autovacuum_ddl_blocked_active_mode).toBe("AccessExclusiveLock");
+        expect(c11.evidence.autovacuum_ddl_blocked_max_7d_ms).toBe(63_720_000);
       } finally {
         readConfigSpy.mockRestore();
       }
@@ -318,6 +367,56 @@ describe("Cliffs & Walls MCP handlers", () => {
         expect(res.isError).toBe(true);
         expect(getResponseText(res)).toContain("Invalid platform 'oracle_cloud'");
         expect(calls).toHaveLength(0);
+      } finally {
+        readConfigSpy.mockRestore();
+      }
+    });
+
+    test("forwards extra.signal across all 4 monitoring/cliffs tools and via registered CallToolRequestSchema handler", async () => {
+      const readConfigSpy = spyOn(config, "readConfig").mockReturnValue(LEGACY_CFG);
+      const calls = installMockMonitoringFetch();
+      const ac = new AbortController();
+      ac.abort(new Error("mcp client cancelled"));
+      try {
+        const requests: McpToolRequest[] = [
+          createRequest("list_walls_and_cliffs", { instance_id: INSTANCE_ID }),
+          createRequest("inspect_wall_or_cliff", { instance_id: INSTANCE_ID, item_id: "W1_total_storage" }),
+          createRequest("simulate_upgrade_cliffs", { instance_id: INSTANCE_ID, target_pg_version: 19 }),
+          createRequest("query_monitoring", { instance_id: INSTANCE_ID, dialect: "sql", query: "SELECT 1" }),
+          createRequest("query_monitoring", { instance_id: INSTANCE_ID, query: "up" }),
+        ];
+        for (const req of requests) {
+          const res = await handleToolCall(req, undefined, { signal: ac.signal });
+          expect(res.isError).toBe(true);
+          expect(getResponseText(res)).toContain("mcp client cancelled");
+        }
+        expect(calls).toHaveLength(0);
+
+        // Verify createMcpServer registers CallToolRequestSchema handler that threads reqExtra.signal
+        let callToolHandler: ((req: unknown, extra?: { signal?: AbortSignal }) => Promise<unknown>) | undefined;
+        const setHandlerSpy = spyOn(Server.prototype, "setRequestHandler").mockImplementation(function (
+          this: Server,
+          schema: unknown,
+          handler: unknown,
+        ) {
+          if (schema === CallToolRequestSchema) {
+            callToolHandler = handler as (req: unknown, extra?: { signal?: AbortSignal }) => Promise<unknown>;
+          }
+          return this;
+        });
+        try {
+          createMcpServer(undefined, { surface: "pgai" });
+          expect(callToolHandler).toBeDefined();
+          const res = (await callToolHandler!(
+            createRequest("list_walls_and_cliffs", { instance_id: INSTANCE_ID }),
+            { signal: ac.signal },
+          )) as { isError?: boolean; content: Array<{ text: string }> };
+          expect(res.isError).toBe(true);
+          expect(getResponseText(res)).toContain("mcp client cancelled");
+          expect(calls).toHaveLength(0);
+        } finally {
+          setHandlerSpy.mockRestore();
+        }
       } finally {
         readConfigSpy.mockRestore();
       }

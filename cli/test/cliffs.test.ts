@@ -1,18 +1,24 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   TIB,
   GIB,
+  CLIFFS_FIXTURES,
   evaluateCliffsAndWalls,
   forecastTimeToLimit,
   detectCloudPlatformFromSignals,
   getFastPathSlots,
   getPlatformStorageLimitBytes,
   getXidWarnRemaining,
+  isCalendarCapped,
+  isRunwaySuppressedByCap,
   renderCliffInspect,
   renderCliffsReport,
   renderUpgradeSimulation,
   simulateReclaimRunwayDays,
   simulateUpgrade,
+  type CliffAssessmentItem,
   type CliffsEvaluationInput,
   type TimeSeriesPoint,
 } from "../lib/cliffs";
@@ -154,8 +160,16 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(getXidWarnRemaining(19)).toBe(100_000_000);
 
     expect(getPlatformStorageLimitBytes("aws_rds").limitBytes).toBe(64 * TIB);
-    expect(getPlatformStorageLimitBytes("supabase").limitBytes).toBe(60 * TIB);
+    expect(getPlatformStorageLimitBytes("supabase").limitBytes).toBe(64 * TIB);
     expect(getPlatformStorageLimitBytes("azure_flex").limitBytes).toBe(32 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "17.4").limitBytes).toBe(128 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "17.5").limitBytes).toBe(256 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "16.8").limitBytes).toBe(128 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "16.9").limitBytes).toBe(256 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "15.12").limitBytes).toBe(128 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "15.13").limitBytes).toBe(256 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora", null, "18.0").limitBytes).toBe(256 * TIB);
+    expect(getPlatformStorageLimitBytes("aws_aurora").limitBytes).toBe(128 * TIB);
   });
 
   const baseInput: CliffsEvaluationInput = {
@@ -382,7 +396,7 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     expect(byId.get("W1_total_storage")!.forecast!.data_quality).toBe("insufficient");
     expect(byId.get("W1_total_storage")!.forecast!.min_days_required).toBe(14);
     expect(byId.get("W6_max_connections")!.forecast!.data_quality).toBe("insufficient");
-    expect(byId.get("W6_max_connections")!.forecast!.min_days_required).toBe(21);
+    expect(byId.get("W6_max_connections")!.forecast!.min_days_required).toBe(28);
     expect(byId.get("W4_xid_wraparound")!.forecast!.data_quality).toBe("early");
     expect(byId.get("W9_wal_slot_disk")!.forecast!.data_quality).toBe("early");
     // Bursty / queueing cliffs never emit fake linear multi-year dates
@@ -628,5 +642,604 @@ describe("Cliffs & Walls v2 version-aware catalog & evaluator", () => {
     const w11Fire = evalW11({ max_toast_reltuples: 3_900_000_000 }, fireSeries);
     expect(w11Fire.forecast!.days_to_limit_p50!).toBeLessThanOrEqual(7);
     expect(w11Fire.status).toBe("firing");
+  });
+});
+
+describe("Cliffs & Walls v3 Smart Forecast, rules, and CLI renderer parity", () => {
+  test("isCalendarCapped enforces the 120d imminent floor vs 121d cap boundary on W9", () => {
+    expect(isCalendarCapped(120, 40)).toBe(false);
+    expect(isCalendarCapped(121, 40)).toBe(true);
+    expect(isCalendarCapped(180, 180)).toBe(false);
+    expect(isCalendarCapped(181, 180)).toBe(true);
+
+    const runBoundary = (targetDays: number) => {
+      const slope = (80 * GIB) / targetDays;
+      return evaluateCliffsAndWalls({
+        source: "monitoring_v4",
+        pg_version: "17.6",
+        platform: "self_hosted",
+        settings: {},
+        snapshots: {
+          pg_wal_bytes: 20 * GIB,
+          host_disk_free_bytes: 80 * GIB,
+          inactive_replication_slots: 0,
+          max_slot_wal_lag_bytes: 0,
+        },
+        series: {
+          pg_wal_bytes: Array.from({ length: 11 }, (_, d) => ({
+            ts: BASE_TS + d * DAY_MS,
+            value: 20 * GIB - (10 - d) * slope,
+          })),
+        },
+      });
+    };
+
+    const rep120 = runBoundary(120);
+    const w9_120 = rep120.items.find((i) => i.id === "W9_wal_slot_disk")!;
+    expect(w9_120.forecast?.horizon_cap_days).toBe(40);
+    expect(w9_120.forecast?.days_to_limit_p50).toBe(120);
+    expect(w9_120.forecast?.calendar_capped).toBe(false);
+    expect(isRunwaySuppressedByCap(w9_120.forecast)).toBe(false);
+    expect(w9_120.forecast?.breach_date_p50).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(w9_120.status).toBe("warning");
+    expect(rep120.summary.soonest_breach_id).toBe("W9_wal_slot_disk");
+
+    const rep121 = runBoundary(121);
+    const w9_121 = rep121.items.find((i) => i.id === "W9_wal_slot_disk")!;
+    expect(w9_121.forecast?.horizon_cap_days).toBe(40);
+    expect(w9_121.forecast?.days_to_limit_p50).toBe(121);
+    expect(w9_121.forecast?.calendar_capped).toBe(true);
+    expect(isRunwaySuppressedByCap(w9_121.forecast)).toBe(true);
+    expect(w9_121.forecast?.breach_date_p50).toBeNull();
+    expect(w9_121.status).toBe("safe");
+    expect(rep121.summary.soonest_breach_id).toBeNull();
+  });
+
+  test("wide_cone_suppressed suppresses p10 date and blocks p10 escalation on noisy series", () => {
+    const vals = Array.from({ length: 65 }, (_, i) => Math.max(1, 20 + i * 0.4 + (i % 2 === 0 ? 10 : -10)));
+    const lastVal = vals[vals.length - 1];
+    const rep = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: {},
+      snapshots: {
+        top_int4_headroom: [
+          {
+            schema: "public",
+            sequence: "synth_events_id_seq",
+            table: "public.synth_events",
+            column: "id",
+            col_type: "int4",
+            last_value: Math.round((lastVal / 100) * 2_147_483_647),
+            max_value: 2_147_483_647,
+            used_pct: lastVal,
+          },
+        ],
+      },
+      series: { top_int4_used_pct: makeDailySeries(vals) },
+    });
+    const w3 = rep.items.find((i) => i.id === "W3_int4_pk_sequence")!;
+    expect(w3.forecast?.data_quality).toBe("high");
+    expect(w3.forecast?.calendar_capped).toBe(false);
+    expect(w3.forecast?.wide_cone_suppressed).toBe(true);
+    expect(w3.forecast?.p10_suppressed).toBe(true);
+    expect(w3.forecast?.breach_date_p10).toBeNull();
+    expect(w3.status).toBe("warning");
+  });
+
+  test("weekly_peak_envelope handles periodic_load (W6/C8) with 28d minimum and horizon caps", () => {
+    const monTs = Date.UTC(2026, 0, 5);
+    const dowWave = [-120, 60, 85, 100, 80, 45, -110];
+    const pts28 = Array.from({ length: 28 }, (_, d) => {
+      const ts = monTs + d * DAY_MS;
+      return { ts, value: 450 + 4 * d + dowWave[new Date(ts).getUTCDay()] };
+    });
+    const res = forecastTimeToLimit(pts28, {
+      limit: 1000,
+      aggregation: "max",
+      metricClass: "periodic_load",
+      checkId: "W6",
+      minDaysForForecast: 28,
+      includeConePoints: true,
+    });
+    expect(res.model_name).toBe("weekly_peak_envelope");
+    expect(res.metric_class).toBe("periodic_load");
+    expect(res.data_quality).toBe("medium");
+    expect(res.seasonal_adjusted).toBe(true);
+    expect(res.wide_cone_suppressed).toBe(false);
+
+    const ptsShort = pts28.slice(0, 25);
+    const resShort = forecastTimeToLimit(ptsShort, {
+      limit: 1000,
+      aggregation: "max",
+      metricClass: "periodic_load",
+      checkId: "C8",
+      minDaysForForecast: 28,
+    });
+    expect(resShort.model_name).toBe("weekly_peak_envelope");
+    expect(resShort.data_quality).toBe("insufficient");
+  });
+
+  test("W4 sawtooth_cycle detects bounded freeze cadence <7d and adds Aggressive freeze cadence precursor", () => {
+    const sawPts = makeDailySeries(Array.from({ length: 30 }, (_, d) => 50_000_000 + (d % 5) * 37_500_000));
+    const rep = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { autovacuum_freeze_max_age: 200_000_000, vacuum_failsafe_age: 1_600_000_000 },
+      snapshots: { max_xid_age: 162_500_000, max_xid_db: "synth_app" },
+      series: { max_xid_age: sawPts },
+    });
+    const w4 = rep.items.find((i) => i.id === "W4_xid_wraparound")!;
+    expect(w4.forecast?.model_name).toBe("sawtooth_cycle");
+    expect(w4.forecast?.freeze_gap_days).toBe(5);
+    expect(w4.forecast?.days_to_limit_p50).toBeNull();
+    expect(w4.status).toBe("watch");
+    const prec = w4.precursors.find((p) => p.name === "Aggressive freeze cadence");
+    expect(prec).toBeDefined();
+    expect(prec!.triggered).toBe(true);
+    expect(prec!.current).toBe("5d");
+    expect(prec!.threshold).toBe("<7d");
+  });
+
+  test("W1 distinguishes 2-drop rate_ensemble from 3+ drop retention_envelope and creeping_retention", () => {
+    // 2-drop manual cleanup -> rate_ensemble
+    const twoDrop: number[] = [];
+    let y2 = 10 * TIB;
+    for (let d = 0; d < 90; d++) {
+      if (d === 30 || d === 60) y2 -= 1.5 * TIB;
+      else if (d > 0) y2 += 50 * GIB;
+      twoDrop.push(y2);
+    }
+    const resTwo = forecastTimeToLimit(makeDailySeries(twoDrop), {
+      limit: 32 * TIB,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+    });
+    expect(resTwo.model_name).toBe("rate_ensemble");
+
+    // 3+ drop flat retention -> retention_envelope
+    const flatRet = Array.from({ length: 40 }, (_, d) => (d % 2 === 0 ? 10 * TIB : 10.5 * TIB));
+    const resFlat = forecastTimeToLimit(makeDailySeries(flatRet), {
+      limit: 32 * TIB,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+    });
+    expect(resFlat.model_name).toBe("retention_envelope");
+    expect(resFlat.days_to_limit_p50).toBeNull();
+
+    // 5-drop creeping retention -> creeping_retention
+    const creep: number[] = [];
+    let yc = 10 * TIB;
+    for (let d = 0; d < 75; d++) {
+      if (d > 0 && d % 14 === 0) yc -= 500 * GIB;
+      else if (d > 0) yc += (60 + (((d * 13) % 5) - 2)) * GIB;
+      creep.push(yc);
+    }
+    const resCreep = forecastTimeToLimit(makeDailySeries(creep), {
+      limit: 18 * TIB,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+    expect(resCreep.model_name).toBe("creeping_retention");
+    expect(resCreep.days_to_limit_p50).not.toBeNull();
+  });
+
+  test("enforces PG>=16 reserved_connections guard, W9 null max_slot_wal_keep_size guard, and W5 PG19 unmeasured unknown", () => {
+    // PG15 ignores reserved_connections; PG16 subtracts it
+    const pg15 = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "15.10",
+      platform: "self_hosted",
+      settings: { max_connections: 100, reserved_connections: 10, superuser_reserved_connections: 3 },
+      snapshots: { total_connections: 50 },
+    }).items.find((i) => i.id === "W6_max_connections")!;
+    expect(pg15.limit_value).toBe(97);
+
+    const pg16 = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "16.9",
+      platform: "self_hosted",
+      settings: { max_connections: 100, reserved_connections: 10, superuser_reserved_connections: 3 },
+      snapshots: { total_connections: 50 },
+    }).items.find((i) => i.id === "W6_max_connections")!;
+    expect(pg16.limit_value).toBe(87);
+
+    // W9 omitted max_slot_wal_keep_size stays "unknown" and does not trigger unlimited guard
+    const w9Null = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: {},
+      snapshots: { pg_wal_bytes: 5 * GIB, host_disk_free_bytes: 200 * GIB, inactive_replication_slots: 1, max_slot_wal_lag_bytes: 2 * GIB },
+    }).items.find((i) => i.id === "W9_wal_slot_disk")!;
+    const guardPrec = w9Null.precursors.find((p) => p.name === "max_slot_wal_keep_size guard")!;
+    expect(guardPrec.current).toBe("unknown");
+    expect(guardPrec.triggered).toBe(false);
+
+    // W5 on PG19 with both members and mxid age unmeasured reports "unknown"
+    const w5Pg19Unmeasured = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "19.0",
+      platform: "self_hosted",
+      settings: {},
+      snapshots: {},
+    }).items.find((i) => i.id === "W5_multixact_members")!;
+    expect(w5Pg19Unmeasured.status).toBe("unknown");
+  });
+
+  test("C10 evaluates blocked wait, overdue factor, and 7d aggressive autovacuum tiers", () => {
+    const evalC10 = (snapshots: CliffsEvaluationInput["snapshots"]) =>
+      evaluateCliffsAndWalls({
+        source: "monitoring_v4",
+        pg_version: "17.6",
+        platform: "self_hosted",
+        settings: {},
+        snapshots: {
+          autovacuum_active_workers: 1,
+          autovacuum_max_workers: 6,
+          autovacuum_blocked_count: 0,
+          autovacuum_max_overdue_factor: 1.0,
+          ...snapshots,
+        },
+      }).items.find((i) => i.id === "C10_autovacuum_saturation")!;
+
+    expect(evalC10({ aggressive_autovacuum_7d_hours: 7 }).status).toBe("watch");
+    expect(evalC10({ aggressive_autovacuum_7d_hours: 26 }).status).toBe("warning");
+    expect(evalC10({ autovacuum_max_overdue_factor: 6.0 }).status).toBe("warning");
+    const crit = evalC10({
+      aggressive_autovacuum_7d_hours: 52,
+      aggressive_autovacuum_max_run_hours: 14,
+      aggressive_autovacuum_phase3_share: 0.72,
+    });
+    expect(crit.status).toBe("critical");
+    expect(crit.precursors.some((p) => p.name === "Aggressive autovacuum (7d)" && p.triggered)).toBe(true);
+    expect(crit.precursors.some((p) => p.name === "Phase 3 index-vacuum share" && p.triggered)).toBe(true);
+    expect(
+      evalC10({ autovacuum_blocked_count: 1, autovacuum_blocked_max_wait_sec: 360 }).status,
+    ).toBe("firing");
+  });
+
+  test("C11 fires on active autovacuum-blocked DDL/REINDEX and formats waits >=120m as hours (e.g. 17.7h)", () => {
+    // 63,720,000 ms = 1062m = 17.7h
+    const longActive = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { lock_timeout_ms: 2500, deadlock_timeout_ms: 1000 },
+      snapshots: {
+        autovacuum_ddl_blocked_active_ms: 63_720_000,
+        autovacuum_ddl_blocked_active_mode: "AccessExclusiveLock",
+      },
+    }).items.find((i) => i.id === "C11_lock_timeout_pileup")!;
+    expect(longActive.status).toBe("firing");
+    expect(longActive.summary).toContain("17.7h");
+    expect(longActive.summary).not.toContain("1062m");
+    const prec = longActive.precursors.find((p) => p.name === "Autovacuum-blocked DDL/REINDEX wait")!;
+    expect(prec.current).toBe("17.7h");
+
+    // 7,200,000 ms = 120m -> 2.0h; 720,000 ms = 12m -> 12m
+    const exact120m = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { lock_timeout_ms: 2500, deadlock_timeout_ms: 1000 },
+      snapshots: { autovacuum_ddl_blocked_max_7d_ms: 7_200_000 },
+    }).items.find((i) => i.id === "C11_lock_timeout_pileup")!;
+    expect(exact120m.status).toBe("watch");
+    expect(exact120m.summary).toContain("2.0h");
+
+    const short12m = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { lock_timeout_ms: 2500, deadlock_timeout_ms: 1000 },
+      snapshots: {
+        autovacuum_ddl_blocked_active_ms: 720_000,
+        autovacuum_ddl_blocked_active_mode: "ShareLock",
+      },
+    }).items.find((i) => i.id === "C11_lock_timeout_pileup")!;
+    expect(short12m.status).toBe("firing");
+    expect(short12m.summary).toContain("12m");
+
+    // Missing lock_timeout/deadlock_timeout render as "n/a", never "n/ams"
+    const nullTimeouts7d = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: {},
+      snapshots: { autovacuum_ddl_blocked_max_7d_ms: 900_000 },
+    }).items.find((i) => i.id === "C11_lock_timeout_pileup")!;
+    expect(nullTimeouts7d.status).toBe("watch");
+    expect(nullTimeouts7d.summary).toContain("lock_timeout=n/a, deadlock_timeout=n/a");
+    expect(nullTimeouts7d.summary).not.toContain("n/ams");
+
+    // Non-conflicting RowExclusiveLock does not fire
+    const rowExcl = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "self_hosted",
+      settings: { lock_timeout_ms: 2500, deadlock_timeout_ms: 1000 },
+      snapshots: {
+        autovacuum_ddl_blocked_active_ms: 900_000,
+        autovacuum_ddl_blocked_active_mode: "RowExclusiveLock",
+      },
+    }).items.find((i) => i.id === "C11_lock_timeout_pileup")!;
+    expect(rowExcl.status).toBe("safe");
+  });
+
+  test("render.ts suppresses capped dates, hides p10 with wide-cone note, and prints model_badge on inspect", () => {
+    const baseItem = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "aws_rds",
+      settings: {},
+      snapshots: { total_db_bytes: 20 * TIB },
+    }).items.find((i) => i.id === "W1_total_storage")!;
+
+    const cappedItem: CliffAssessmentItem = {
+      ...baseItem,
+      status: "watch",
+      forecast: {
+        history_days: 260,
+        regime_days: 260,
+        sample_count: 260,
+        granularity: "daily",
+        model_name: "rate_ensemble",
+        metric_class: "cumulative_wall",
+        horizon_cap_days: 900,
+        calendar_capped: true,
+        wide_cone_suppressed: false,
+        p10_suppressed: true,
+        model_badge: "Smart forecast",
+        model_explanation: "Blends recent and full-history growth.",
+        changepoint_detected: false,
+        changepoint_date: null,
+        seasonal_adjusted: false,
+        data_quality: "high",
+        slope_per_day: 20 * GIB,
+        days_to_limit_p10: 1400,
+        days_to_limit_p50: 2100,
+        days_to_limit_p90: 2900,
+        breach_date_p10: null,
+        breach_date_p50: null,
+        breach_date_p90: null,
+        days_to_soft_limit_p50: 950,
+        soft_breach_date_p50: null,
+        confidence_note: "Projected breach exceeds the 900d horizon cap.",
+      },
+    };
+    const cappedReport = evaluateCliffsAndWalls({
+      source: "monitoring_v4",
+      pg_version: "17.6",
+      platform: "aws_rds",
+      settings: {},
+      snapshots: { total_db_bytes: 20 * TIB },
+    });
+    cappedReport.items = [cappedItem];
+    const tableOut = renderCliffsReport(cappedReport, { includeSafe: true });
+    expect(tableOut).toContain("Long runway (>2y)");
+    expect(tableOut).not.toContain("2100d");
+
+    const cappedInspect = renderCliffInspect(cappedItem);
+    expect(cappedInspect).toContain("Model: Smart forecast — Blends recent and full-history growth.");
+    expect(cappedInspect).toContain("Hard wall crossing: Long runway (>2y)");
+    expect(cappedInspect).toContain("Action threshold (start work): Long runway (>2y)");
+    expect(cappedInspect).not.toContain("~950d");
+    expect(cappedInspect).not.toContain("p10=");
+    expect(cappedInspect).not.toContain("null");
+
+    // Soft threshold inside horizon cap (132d <= 154d) displays concrete ~132d even when hard wall is capped
+    const softInsideCapItem: CliffAssessmentItem = {
+      ...cappedItem,
+      forecast: {
+        ...cappedItem.forecast!,
+        horizon_cap_days: 154,
+        calendar_capped: true,
+        days_to_limit_p50: 420,
+        days_to_soft_limit_p50: 132,
+        soft_breach_date_p50: null,
+      },
+    };
+    const softInsideOut = renderCliffInspect(softInsideCapItem);
+    expect(softInsideOut).toContain("Hard wall crossing: Beyond 5m window");
+    expect(softInsideOut).toContain("Action threshold (start work): ~132d");
+    expect(softInsideOut).not.toContain("Action threshold (start work): Beyond 5m window");
+
+    // Duplicate explanation equal to confidence_note is omitted on the Model: line
+    const dupExplainItem: CliffAssessmentItem = {
+      ...cappedItem,
+      forecast: {
+        ...cappedItem.forecast!,
+        model_explanation: "Steady pace across 44 days of history",
+        confidence_note: "Steady pace across 44 days of history",
+      },
+    };
+    const dupOut = renderCliffInspect(dupExplainItem);
+    expect(dupOut).toContain("  Model: Smart forecast\n");
+    expect(dupOut).not.toContain("Model: Smart forecast — Steady pace");
+
+    const wideConeItem: CliffAssessmentItem = {
+      ...baseItem,
+      status: "warning",
+      forecast: {
+        ...cappedItem.forecast!,
+        horizon_cap_days: 365,
+        calendar_capped: false,
+        wide_cone_suppressed: true,
+        p10_suppressed: true,
+        days_to_limit_p10: 22,
+        days_to_limit_p50: 110,
+        days_to_limit_p90: 320,
+        breach_date_p10: null,
+        breach_date_p50: "2027-04-01",
+        breach_date_p90: "2027-10-28",
+        days_to_soft_limit_p50: 45,
+        soft_breach_date_p50: "2027-01-26",
+        model_badge: "Weekly peak envelope",
+        model_explanation: "Tracks weekly peak load across 4+ full weeks.",
+      },
+    };
+    const wideTable = renderCliffsReport({ ...cappedReport, items: [wideConeItem] }, { includeSafe: true });
+    expect(wideTable).toContain("~110d");
+    expect(wideTable).not.toContain("22–320d");
+
+    const wideInspect = renderCliffInspect(wideConeItem);
+    expect(wideInspect).toContain("Model: Weekly peak envelope");
+    expect(wideInspect).toContain("p50=110d (2027-04-01)");
+    expect(wideInspect).not.toContain("p10=");
+    expect(wideInspect).toContain("Earliest (p10) date hidden: uncertainty band is too wide for a reliable early bound.");
+  });
+
+  test("calendar_capped forecasts never leak calendar dates in breach_date_* or compound_growth", () => {
+    for (const fxName of ["rds-pg17-pressure", "pg19-upgraded-clean"] as const) {
+      const rep = evaluateCliffsAndWalls(CLIFFS_FIXTURES[fxName].input);
+      const cappedItems = rep.items.filter((i) => i.forecast?.calendar_capped === true);
+      expect(cappedItems.length).toBeGreaterThan(0);
+      for (const item of cappedItems) {
+        const f = item.forecast!;
+        expect(f.breach_date_p10).toBeNull();
+        expect(f.breach_date_p50).toBeNull();
+        expect(f.breach_date_p90).toBeNull();
+        expect(f.soft_breach_date_p50).toBeNull();
+        if (f.compound_growth) {
+          expect(f.compound_growth.breach_date).toBeNull();
+          expect(f.compound_growth.days_to_limit).toBeNull();
+        }
+      }
+    }
+
+    // Main forecastTimeToLimit cumulative_wall path (non-W1/W2): compound_growth retains rate/doubling
+    // while nulling breach_date and days_to_limit when calendar_capped === true
+    const expSeries = makeDailySeries(
+      Array.from({ length: 60 }, (_, d) => Math.round(200_000_000 * Math.pow(1.004, d))),
+    );
+    const cappedMain = forecastTimeToLimit(expSeries, {
+      limit: 2 ** 31,
+      aggregation: "last",
+      metricClass: "cumulative_wall",
+      checkId: "W3",
+      minDaysForForecast: 14,
+    });
+    expect(cappedMain.model_name).toBe("drift_rw");
+    expect(cappedMain.calendar_capped).toBe(true);
+    expect(cappedMain.breach_date_p50).toBeNull();
+    expect(cappedMain.compound_growth).not.toBeNull();
+    expect(cappedMain.compound_growth!.daily_growth_pct).toBeGreaterThan(0);
+    expect(cappedMain.compound_growth!.doubling_days).toBeGreaterThan(0);
+    expect(cappedMain.compound_growth!.breach_date).toBeNull();
+    expect(cappedMain.compound_growth!.days_to_limit).toBeNull();
+  });
+
+  test("rate_ensemble eliminates MC zero-floor/half-normal bias and emits smooth early W1 cone knots", () => {
+    const deltas = [
+      1.1, 0.8, 0.9, -0.7, -1.0, -0.8, 1.3, 1.0, 0.7, -1.1,
+      -0.8, 0.6, 1.2, 0.8, -0.9, -1.2, -0.6, 0.9, 1.1, 0.6,
+      -1.0, -0.8, 0.5, 1.1, 0.9, -0.8, -1.1, 0.7, 1.0, 0.8,
+      -0.9, -0.9, 0.6, 1.1, 0.7, -1.0, -0.7, 0.8, 0.9, -0.9,
+      -0.6, 0.8, 0.9, 0.5,
+    ];
+    const values: number[] = [6 * TIB];
+    for (const d of deltas) {
+      values.push(Math.max(1.5 * TIB, values[values.length - 1] + (d - 0.07) * 1.4 * TIB));
+    }
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit: 64 * TIB,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+    expect(res.model_name).toBe("rate_ensemble");
+    expect(res.slope_per_day!).toBeGreaterThan(150 * GIB);
+    const yNow = values[values.length - 1];
+    const endTs = BASE_TS + (values.length - 1) * DAY_MS;
+    const earlyOffsets = res.projected_points!.slice(0, 5).map((p) => Math.round((p.ts - endTs) / DAY_MS));
+    expect(earlyOffsets).toEqual([0, 5, 10, 15, 20]);
+    const proj90 = res.projected_points!.find((p) => Math.round((p.ts - endTs) / DAY_MS) >= 90)!;
+    const d90 = Math.round((proj90.ts - endTs) / DAY_MS);
+    const ratio90 = (proj90.p50 - yNow) / Math.max(1, res.slope_per_day! * d90);
+    expect(ratio90).toBeGreaterThan(0.75);
+    expect(ratio90).toBeLessThan(1.3);
+  });
+
+  test("Newey-West multi-lag variance guards mean-reverting flat whipsaw as stationary Steady usage", () => {
+    const vals: number[] = [4.6 * TIB];
+    for (let i = 1; i < 45; i++) {
+      let d = 0.02 * TIB;
+      if (i === 11) d = -1.6 * TIB;
+      else if (i === 26) d = -1.7 * TIB;
+      else if (i % 4 === 0) d = 0.72 * TIB;
+      else if (i % 4 === 2) d = -0.58 * TIB;
+      vals.push(Math.round(Math.max(1.2 * TIB, vals[i - 1] + d)));
+    }
+    const res = forecastTimeToLimit(makeDailySeries(vals), {
+      limit: 16 * TIB,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+    expect(res.model_name).toBe("rate_ensemble");
+    expect(res.model_badge).toBe("Steady usage");
+    expect(res.slope_per_day).toBe(0);
+    expect(res.days_to_limit_p50).toBeNull();
+    expect(res.wide_cone_suppressed).toBe(false);
+    const endTs = BASE_TS + (vals.length - 1) * DAY_MS;
+    const p90 = res.projected_points!.find((p) => Math.round((p.ts - endTs) / DAY_MS) >= 90)!;
+    expect(p90.p90 - p90.p10).toBeLessThan(6 * TIB);
+    expect(p90.p10).toBeGreaterThan(1 * TIB);
+  });
+
+  test("slow-growth noisy MC p50 stays within 15% of linear (limit - current)/slope", () => {
+    const noise = [
+      140, 120, 90, -110, -130, -90, 150, 110, 80, -120,
+      -100, 70, 130, 95, -105, -135, -75, 115, 125, 85,
+      -115, -95, 65, 125, 105, -95, -125, 85, 115, 95,
+      -105, -100, 75, 125, 85, -110, -80, 95, 105, -100,
+      -70, 95, 105, 60,
+    ];
+    const meanN = noise.reduce((a, b) => a + b, 0) / noise.length;
+    const values: number[] = [10 * TIB];
+    for (const n of noise) {
+      values.push(values[values.length - 1] + (20 + 1.4 * (n - meanN)) * GIB);
+    }
+    const yNow = values[values.length - 1];
+    const limit = 24 * TIB;
+    const res = forecastTimeToLimit(makeDailySeries(values), {
+      limit,
+      aggregation: "last",
+      metricClass: "cumulative_storage",
+      checkId: "W1",
+      minDaysForForecast: 14,
+      includeConePoints: true,
+    });
+    expect(res.model_name).toBe("rate_ensemble");
+    expect(res.days_to_limit_p50).not.toBeNull();
+    const linearDays = (limit - yNow) / res.slope_per_day!;
+    const relErr = Math.abs(res.days_to_limit_p50! - linearDays) / linearDays;
+    expect(relErr).toBeLessThan(0.15);
+  });
+
+  test("cli/bin/postgres-ai.ts and cli/lib/mcp-server.ts contain zero static value imports of cliffs", () => {
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    for (const rel of ["../bin/postgres-ai.ts", "../lib/mcp-server.ts"]) {
+      const fullPath = resolve(import.meta.dir, rel);
+      const src = readFileSync(fullPath, "utf8").replace(/^#!.*\n/, "");
+      const staticCliffs = transpiler
+        .scanImports(src)
+        .filter((i) => i.path.includes("cliffs") && i.kind === "import-statement");
+      expect({ file: rel, staticCliffs }).toEqual({ file: rel, staticCliffs: [] });
+    }
   });
 });

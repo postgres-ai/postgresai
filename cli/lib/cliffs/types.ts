@@ -29,6 +29,8 @@ export type ItemStatus =
 
 export type DataQuality = "instant" | "insufficient" | "early" | "medium" | "high";
 
+export type ForecastMetricClass = "acute_burn" | "cumulative_wall" | "periodic_load";
+
 export type CloudPlatform =
   | "aws_rds"
   | "aws_aurora"
@@ -72,6 +74,17 @@ export interface ForecastConePoint {
   p90: number;
 }
 
+export interface CompoundGrowthEstimate {
+  /** Daily compound growth percentage (e.g. 0.34 for +0.34%/day) */
+  daily_growth_pct: number;
+  /** Estimated days for usage to double at the observed compound rate */
+  doubling_days: number;
+  /** Days until hard limit if compound growth continues */
+  days_to_limit: number | null;
+  /** Projected ISO date (YYYY-MM-DD, UTC) when compound trajectory hits the hard limit */
+  breach_date: string | null;
+}
+
 export interface ForecastResult {
   history_days: number;
   regime_days: number;
@@ -81,7 +94,33 @@ export interface ForecastResult {
   /** Sampling granularity actually used by the forecaster */
   granularity?: "hourly" | "daily";
   /** Statistical model used for point forecast and 80% prediction interval */
-  model_name?: "drift_rw" | "ar1_trend" | "hourly_burn";
+  model_name?:
+    | "drift_rw"
+    | "ar1_trend"
+    | "hourly_burn"
+    | "rate_ensemble"
+    | "retention_envelope"
+    | "weekly_peak_envelope"
+    | "sawtooth_cycle"
+    | "creeping_retention";
+  /** Metric class governing history gates, horizon cap, and model dispatch */
+  metric_class?: ForecastMetricClass;
+  /** Maximum trustworthy calendar projection horizon (days) based on observed history */
+  horizon_cap_days?: number | null;
+  /** True when median ETA exceeds horizon_cap_days (breach dates suppressed; raw days_to_limit_p50 kept) */
+  calendar_capped?: boolean;
+  /** True when 80% prediction cone width >= limit at evaluation horizon d = min(90, p50 ?? 90) */
+  wide_cone_suppressed?: boolean;
+  /** True when conservative p10 breach date and p10 runway status escalation are suppressed */
+  p10_suppressed?: boolean;
+  /** Detected autovacuum freeze cycle gap in days (W4 sawtooth_cycle) */
+  freeze_gap_days?: number | null;
+  /** Observed positive-increment XID burn rate per day (W4 sawtooth_cycle) */
+  xid_burn_per_day?: number | null;
+  /** Short plain-English badge describing the active forecast regime (no DS jargon) */
+  model_badge?: string | null;
+  /** Plain-English explanation of how the forecast was built (no DS jargon) */
+  model_explanation?: string | null;
   changepoint_detected: boolean;
   changepoint_date: string | null;
   seasonal_adjusted: boolean;
@@ -99,6 +138,8 @@ export interface ForecastResult {
   /** Days to soft / action SLO threshold (when engineering work should start) */
   days_to_soft_limit_p50: number | null;
   soft_breach_date_p50: string | null;
+  /** Optional compound (accelerating) growth estimate for multi-month growing series */
+  compound_growth?: CompoundGrowthEstimate | null;
   confidence_note: string;
   observed_points?: ObservedSeriesPoint[];
   projected_points?: ForecastConePoint[];

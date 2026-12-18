@@ -8,7 +8,21 @@ import type {
   ItemStatus,
   UpgradeSimulationReport,
 } from "./types";
+import { isRunwaySuppressedByCap } from "./evaluator";
+import { isCalendarCapped } from "./forecast";
 import { formatUtcTimestamp, type MonitoringCliffsReport } from "./monitoring";
+
+const WIDE_CONE_SUPPRESSED_NOTE =
+  "Earliest (p10) date hidden: uncertainty band is too wide for a reliable early bound.";
+
+function formatCappedRunway(horizonCapDays: number | null | undefined): string {
+  const days = horizonCapDays ?? 30;
+  if (days >= 730) return `Long runway (>${Math.floor(days / 365)}y)`;
+  if (days >= 365) return "Long runway (>1y)";
+  if (days >= 60) return `Beyond ${Math.floor(days / 30)}m window`;
+  if (days < 2) return `Beyond ${Math.max(1, Math.floor(days * 24))}h window`;
+  return `Beyond ${Math.max(1, Math.floor(days))}d window`;
+}
 
 function pad(s: string, width: number): string {
   return s.length >= width ? s : s + " ".repeat(width - s.length);
@@ -43,12 +57,17 @@ function formatRunway(item: CliffAssessmentItem): string {
       }
       return `<${req}d data (${f.regime_days}d)`;
     }
+    if (f.model_name === "sawtooth_cycle") return "bounded freeze cycle";
     return "flat/declining";
   }
+  if (isRunwaySuppressedByCap(f)) return formatCappedRunway(f.horizon_cap_days);
   if (f.days_to_limit_p50 >= 3650) return ">10y";
   if (f.days_to_limit_p50 < 2) {
     const hrs = Math.max(1, Math.round(f.days_to_limit_p50 * 24));
     return `~${hrs}h (${f.days_to_limit_p50}d)`;
+  }
+  if (f.p10_suppressed || f.wide_cone_suppressed) {
+    return `~${f.days_to_limit_p50}d`;
   }
   const range =
     f.days_to_limit_p10 !== null && f.days_to_limit_p90 !== null && f.days_to_limit_p10 !== f.days_to_limit_p90
@@ -143,27 +162,57 @@ export function renderCliffInspect(item: CliffAssessmentItem): string {
 
   if (item.forecast) {
     const f = item.forecast;
+    const capped = isRunwaySuppressedByCap(f);
+    const hideP10 = Boolean(f.p10_suppressed || f.wide_cone_suppressed);
     lines.push("");
     lines.push("Forecast:");
     const sampleUnit = f.granularity === "hourly" ? "hourly samples" : "daily samples";
     lines.push(`  Data quality: ${f.data_quality} (${f.regime_days}d regime, ${f.sample_count} ${sampleUnit})`);
+    const badge = f.model_badge?.trim();
+    if (badge) {
+      const explanation = f.model_explanation?.trim();
+      const note = f.confidence_note?.trim();
+      const showExplanation = Boolean(explanation && explanation !== note);
+      lines.push(`  Model: ${badge}${showExplanation ? ` — ${explanation}` : ""}`);
+    }
     if (f.days_to_limit_p50 !== null) {
       const crossingLabel = item.kind === "cliff" ? "Cliff threshold crossing" : "Hard wall crossing";
       if (f.days_to_limit_p50 <= 0) {
         lines.push(`  ${crossingLabel}: BREACHED (${f.breach_date_p50 ?? "now"})`);
+      } else if (capped) {
+        lines.push(`  ${crossingLabel}: ${formatCappedRunway(f.horizon_cap_days)}`);
+      } else if (hideP10) {
+        const p50Part = f.breach_date_p50
+          ? `p50=${f.days_to_limit_p50}d (${f.breach_date_p50})`
+          : `p50=${f.days_to_limit_p50}d`;
+        const p90Part =
+          f.days_to_limit_p90 !== null
+            ? ` · p90=${f.days_to_limit_p90}d (${f.breach_date_p90 ?? "n/a"})`
+            : "";
+        lines.push(`  ${crossingLabel}: ${p50Part}${p90Part}`);
       } else {
         lines.push(
-          `  ${crossingLabel}: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
+          `  ${crossingLabel}: p10=${f.days_to_limit_p10 ?? "n/a"}d (${f.breach_date_p10 ?? "n/a"}) · p50=${f.days_to_limit_p50}d (${f.breach_date_p50 ?? "n/a"}) · p90=${f.days_to_limit_p90 ?? "n/a"}d (${f.breach_date_p90 ?? "n/a"})`,
         );
       }
     }
     if (f.days_to_soft_limit_p50 !== null) {
-      lines.push(
-        `  Action threshold (start work): ${f.days_to_soft_limit_p50 === 0 ? "ALREADY CROSSED" : `~${f.days_to_soft_limit_p50}d (${f.soft_breach_date_p50})`}`,
-      );
+      const softCapped = isCalendarCapped(f.days_to_soft_limit_p50, f.horizon_cap_days);
+      const softText =
+        f.days_to_soft_limit_p50 === 0
+          ? "ALREADY CROSSED"
+          : softCapped
+            ? formatCappedRunway(f.horizon_cap_days)
+            : f.soft_breach_date_p50
+              ? `~${f.days_to_soft_limit_p50}d (${f.soft_breach_date_p50})`
+              : `~${f.days_to_soft_limit_p50}d`;
+      lines.push(`  Action threshold (start work): ${softText}`);
     }
     if (f.changepoint_detected && f.changepoint_date) {
       lines.push(`  Changepoint detected: ${f.changepoint_date} (fitting active regime only)`);
+    }
+    if (f.wide_cone_suppressed) {
+      lines.push(`  Note: ${WIDE_CONE_SUPPRESSED_NOTE}`);
     }
     lines.push(`  Note: ${f.confidence_note}`);
   }

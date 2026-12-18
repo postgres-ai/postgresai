@@ -4,6 +4,7 @@
 
 ### Changed
 
+- `pgai cliffs` (and MCP `list_walls_and_cliffs` / `inspect_wall_or_cliff` / `simulate_upgrade_cliffs`): synced Walls & Cliffs v3 engine (Smart Forecast `rate_ensemble`, `weekly_peak_envelope`, W4 `sawtooth_cycle`, W1 `retention_envelope` / `creeping_retention`, unified 120d horizon-cap floor, Tamland `wide_cone_suppressed`, Aurora 256 TiB, C10 aggressive autovacuum and C11 autovacuum-blocked DDL rules across monitoring v4 `pgai_samples`, v3 PromQL, and direct `--db`), added bounded per-run `PT409` in-flight retry with `AbortSignal`, and lazy-loaded the cliffs engine on command invocation.
 - **Breaking (MCP file tools):** `upload_file`, `download_file`, and issue attachments (`post_issue_comment`, `create_issue`, `update_issue`, `update_issue_comment`) are now confined to the MCP server working directory or directories explicitly listed in `PGAI_MCP_ALLOWED_DIRS`. `download_file` rejects symlinks and refuses to overwrite an existing file unless `overwrite: true`.
 - `pgai mon deploy` / MCP `deploy_monitoring`, RDS over PrivateLink, `"step":"prepare_db"`: the setup SQL and the
   monitoring password are no longer returned (`sql` and `monitoring_password` are gone from the JSON). They are written
