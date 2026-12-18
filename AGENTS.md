@@ -51,6 +51,12 @@ git submodule update --remote .cursor
 - `/pgai:issues [id]` — Work with Issues from console.postgres.ai
 - `/pgai:checkup <connection>` — Run health checks
 
+The command files live in `.agents/commands/`. Claude Code reads project
+commands only from `.claude/commands/`, so each file there is a symlink to
+its `.agents/commands/` file. When you add a command, add its symlink too.
+Other agents do not load these files as commands: give the agent the file
+as a prompt instead.
+
 The `postgresai` skill (`skills/postgresai/SKILL.md`) is for users'
 agents: it deploys monitoring and relays what PostgresAI produces (the
 box's reports and issues), with no research of its own. Keep it in
