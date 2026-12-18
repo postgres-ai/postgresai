@@ -1,0 +1,132 @@
+# Runs on the GitHub mirror; never writes version stamps back to git.
+name: Publish to MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published npm version or dist-tag (empty uses latest)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Validate the stamped manifest without login or publishing'
+        required: false
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: mcp-registry-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        # Matches the last codeql-analysis.yml checkout pin (before its removal).
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve npm version and verify ownership
+        id: npm
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -Eeuo pipefail
+          IFS=$'\n\t'
+          target="${REQUESTED_VERSION}"
+          if [[ "${EVENT_NAME}" == release ]]; then
+            target="${RELEASE_TAG#v}"
+          elif [[ -z "${target}" ]]; then
+            target="$(npm view postgresai dist-tags.latest)"
+          fi
+          # Accept versions/dist-tags, never URLs, paths, ranges or npm options.
+          [[ "${target}" =~ ^[a-zA-Z0-9][a-zA-Z0-9.+-]*$ ]] || {
+            echo 'Invalid npm version or dist-tag' >&2
+            exit 1
+          }
+          version="$(npm view "postgresai@${target}" version --json | jq -er 'select(type == "string")')"
+          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+          if [[ "${EVENT_NAME}" == release && "${version}" != "${target}" ]]; then
+            echo 'GitHub release must identify an exact published npm version' >&2
+            exit 1
+          fi
+          mcp_name="$(npm view "postgresai@${version}" mcpName --json | jq -er 'select(type == "string")')"
+          [[ "${mcp_name}" == io.github.postgres-ai/postgresai ]] || {
+            echo 'npm mcpName does not match io.github.postgres-ai/postgresai' >&2
+            exit 1
+          }
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install checksum-pinned MCP publisher
+        run: |
+          set -Eeuo pipefail
+          IFS=$'\n\t'
+          install_dir="$(mktemp -d "${RUNNER_TEMP}/mcp-publisher.XXXXXX")"
+          archive="${install_dir}/publisher.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.36/mcp-publisher_linux_amd64.tar.gz \
+            --output "${archive}"
+          echo "3d76bc8282264915d92b5a6ca4b9936f30ab4198224934252e1ca7938b10cde4  ${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" -C "${install_dir}" mcp-publisher
+          chmod +x "${install_dir}/mcp-publisher"
+          echo "${install_dir}" >> "${GITHUB_PATH}"
+
+      - name: Stamp and validate server manifest
+        env:
+          VERSION: ${{ steps.npm.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          IFS=$'\n\t'
+          node <<'NODE'
+          const fs = require('node:fs');
+          const manifest = JSON.parse(fs.readFileSync('server.json', 'utf8'));
+          if (manifest.name !== 'io.github.postgres-ai/postgresai' ||
+              manifest.packages?.length !== 1 ||
+              manifest.packages[0].registryType !== 'npm' ||
+              manifest.packages[0].identifier !== 'postgresai') {
+            throw new Error('Unexpected registry identity or npm package');
+          }
+          manifest.version = process.env.VERSION;
+          manifest.packages[0].version = process.env.VERSION;
+          fs.writeFileSync('server.json', JSON.stringify(manifest, null, 2) + '\n');
+          NODE
+          mcp-publisher validate
+
+      - name: Authenticate and publish
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -Eeuo pipefail
+          IFS=$'\n\t'
+          mcp-publisher login github-oidc
+          mcp-publisher publish
+
+      - name: Verify published entry
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.npm.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          IFS=$'\n\t'
+          registry_url='https://registry.modelcontextprotocol.io/v0.1/servers/io.github.postgres-ai%2Fpostgresai/versions'
+          # Check the exact version too: latest can be a different prerelease.
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 2 \
+            "${registry_url}/${VERSION}" |
+            jq -e --arg version "${VERSION}" \
+              '.server.name == "io.github.postgres-ai/postgresai" and .server.version == $version'
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 2 \
+            "${registry_url}/latest"

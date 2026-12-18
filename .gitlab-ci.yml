@@ -513,7 +513,7 @@ cli:node:tests:
     - corepack enable || true
     - echo 'Acquire::Retries "5"; Acquire::http::Timeout "15";' > /etc/apt/apt.conf.d/80-ci-retries
     - apt-get update
-    - apt-get install -y --no-install-recommends postgresql postgresql-client unzip
+    - apt-get install -y --no-install-recommends postgresql postgresql-client unzip jq
     # PostgreSQL 17 from PGDG for tests that need scram_iterations (PG >= 16); the
     # default binaries found by the tests stay at bookworm's PostgreSQL 15.
     - /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
