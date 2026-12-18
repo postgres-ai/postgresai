@@ -73,14 +73,7 @@ import {
 } from "./joe";
 import { analyzeExplainPlan, formatPlanForLLM } from "./plan-analysis";
 import { deleteInstance, deleteNotConfirmed, findInstance, instanceResult, listInstances, setInstanceVcpus, waitForInstance } from "./mon-instances";
-import {
-  collectMonitoringCliffsReport,
-  detectMonitoringDialect,
-  parseAsOfTimestamp,
-  runMonitoringQuery,
-  simulateUpgrade,
-  type CloudPlatform,
-} from "./cliffs";
+import type { CloudPlatform } from "./cliffs";
 
 // MCP SDK imports - Bun handles these directly
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -177,7 +170,7 @@ const STATUS_POLL_MS = 5_000;
 export async function handleToolCall(
   req: McpToolRequest,
   rootOpts?: RootOptsLike,
-  extra?: { debug?: boolean }
+  extra?: { debug?: boolean; signal?: AbortSignal }
 ): Promise<McpToolResponse> {
   const toolName = req.params.name;
   const args = (req.params.arguments as Record<string, unknown>) || {};
@@ -1235,11 +1228,14 @@ export async function handleToolCall(
       return { value: s as CloudPlatform };
     };
 
-    const parseAsOfArg = (raw: unknown): { value?: number; error?: string } => {
+    const parseAsOfArg = (
+      raw: unknown,
+      parseTs: (input: string | number) => number | null,
+    ): { value?: number; error?: string } => {
       if (raw === undefined || raw === null) return {};
       if (typeof raw === "string" && !raw.trim()) return {};
       const parsed =
-        typeof raw === "number" || typeof raw === "string" ? parseAsOfTimestamp(raw) : null;
+        typeof raw === "number" || typeof raw === "string" ? parseTs(raw) : null;
       if (parsed === null) {
         return {
           error: `Invalid as_of '${String(raw)}'. Expected a past ISO-8601 time (e.g. 2026-12-09T20:16:00Z; no offset = UTC) or Unix epoch seconds/ms.`,
@@ -1258,7 +1254,8 @@ export async function handleToolCall(
       }
       const plat = parsePlatformArg(args.platform);
       if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
-      const asOf = parseAsOfArg(args.as_of);
+      const { collectMonitoringCliffsReport, parseAsOfTimestamp } = await import("./cliffs");
+      const asOf = parseAsOfArg(args.as_of, parseAsOfTimestamp);
       if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
@@ -1273,6 +1270,7 @@ export async function handleToolCall(
         asOf: asOf.value,
         platform: plat.value,
         includeConePoints: Boolean(args.include_cone_points),
+        signal: extra?.signal,
       });
       const includeSafe = args.include_safe === true;
       const filtered = includeSafe
@@ -1298,7 +1296,8 @@ export async function handleToolCall(
       }
       const plat = parsePlatformArg(args.platform);
       if (plat.error) return { content: [{ type: "text", text: plat.error }], isError: true };
-      const asOf = parseAsOfArg(args.as_of);
+      const { collectMonitoringCliffsReport, parseAsOfTimestamp } = await import("./cliffs");
+      const asOf = parseAsOfArg(args.as_of, parseAsOfTimestamp);
       if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const rawDays = args.history_days !== undefined ? Number(args.history_days) : 30;
       const historyDays = Number.isFinite(rawDays) ? Math.max(7, Math.min(Math.round(rawDays), 180)) : 30;
@@ -1313,6 +1312,7 @@ export async function handleToolCall(
         asOf: asOf.value,
         platform: plat.value,
         includeConePoints: true,
+        signal: extra?.signal,
       });
       const needle = itemId.toLowerCase();
       const exact = report.items.find((i) => i.id.toLowerCase() === needle);
@@ -1355,7 +1355,8 @@ export async function handleToolCall(
       if (!project && !instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
-      const asOf = parseAsOfArg(args.as_of);
+      const { collectMonitoringCliffsReport, parseAsOfTimestamp, simulateUpgrade } = await import("./cliffs");
+      const asOf = parseAsOfArg(args.as_of, parseAsOfTimestamp);
       if (asOf.error) return { content: [{ type: "text", text: asOf.error }], isError: true };
       const report = await collectMonitoringCliffsReport({
         apiKey,
@@ -1366,6 +1367,7 @@ export async function handleToolCall(
         orgScope: scope.orgScope,
         historyDays: 7,
         asOf: asOf.value,
+        signal: extra?.signal,
       });
       const sim = simulateUpgrade(report.items, report.target.pg_major, targetPg);
       const payload =
@@ -1408,13 +1410,14 @@ export async function handleToolCall(
       if (!instanceId) {
         return { content: [{ type: "text", text: "Either project or instance_id is required" }], isError: true };
       }
+      const { detectMonitoringDialect, runMonitoringQuery } = await import("./cliffs/monitoring-query");
       const requestedDialect = args.dialect ? String(args.dialect) : "auto";
       const dialect =
         requestedDialect === "sql" || requestedDialect === "v4_sql"
           ? "v4_sql"
           : requestedDialect === "promql" || requestedDialect === "v3_promql"
             ? "v3_promql"
-            : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl, orgScope: scope.orgScope });
+            : await detectMonitoringDialect(apiKey, instanceId, { apiBaseUrl, orgScope: scope.orgScope, signal: extra?.signal });
       if (dialect === "v4_sql") {
         // Defense-in-depth client guard (server-side pgai-mon also enforces read-only SELECT-only DuckDB)
         const stripped = query.replace(/^(\s*--[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*/g, "");
@@ -1442,7 +1445,7 @@ export async function handleToolCall(
           end: args.end ? String(args.end) : undefined,
           stepS: args.step_s !== undefined ? Number(args.step_s) : undefined,
         },
-        { apiBaseUrl, orgScope: scope.orgScope },
+        { apiBaseUrl, orgScope: scope.orgScope, signal: extra?.signal },
       );
       return { content: [{ type: "text", text: JSON.stringify(output, null, 2) }], isError: Boolean(output.error) };
     }
@@ -2243,7 +2246,7 @@ export function mcpTools() {
         openWorldHint: true,
       },
       description:
-        "Evaluate version-aware Postgres Walls (hard limits: 64 TiB cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, OID/catalog churn, WAL slots, columns, TOAST OID exhaustion) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout tie-break, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
+        "Evaluate version-aware Postgres Walls (hard limits: 64 TiB RDS / 256 TiB Aurora cloud storage, 32 TiB table, int4 PK/seq, XID/MultiXact wraparound, connections, lock table, OID/catalog churn, WAL slots, columns, TOAST OID exhaustion) and Performance Cliffs (LockManager fast-path, temp spilling, SubtransSLRU, UUIDv4 RAM cliff, NOTIFY global lock, SInval, MultiXact SLRU, disk IO, replica apply, autovacuum, lock_timeout <= deadlock_timeout and autovacuum-blocked DDL pileup, memory OOM, WALInsert, invalid indexes). Uses v4 DuckDB or v3 VictoriaMetrics time-series for regime-aware forecasting with 80% confidence cones.",
       inputSchema: {
         type: "object",
         properties: {
@@ -2505,10 +2508,10 @@ export function toolsForSurface(surface: McpSurface): SurfaceToolDef[] {
   ];
 }
 
-export async function startMcpServer(
+export function createMcpServer(
   rootOpts?: RootOptsLike,
   extra?: { debug?: boolean; surface?: McpSurface }
-): Promise<void> {
+): Server {
   const surface: McpSurface = extra?.surface ?? "pgai";
   if (!MCP_SURFACES.includes(surface)) throw new Error(`--surface must be one of: ${MCP_SURFACES.join(", ")}`);
   const server = new Server(
@@ -2524,26 +2527,35 @@ export async function startMcpServer(
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  server.setRequestHandler(CallToolRequestSchema, async (req: any): Promise<any> => {
+  server.setRequestHandler(CallToolRequestSchema, async (req: any, reqExtra?: { signal?: AbortSignal }): Promise<any> => {
+    const callExtra = reqExtra?.signal ? { ...extra, signal: reqExtra.signal } : extra;
     const name = String(req?.params?.name ?? "");
     if (!tools.some((t) => t.name === name)) {
       return { content: [{ type: "text", text: `Unknown tool: ${name} (surface ${surface})` }], isError: true };
     }
     if (name === "joe_explain") {
-      if (surface === "pgai") return handleToolCall(req, rootOpts, extra);
-      if (surface === "dblab") return handleDblabMcpToolCall(req, rootOpts, extra);
+      if (surface === "pgai") return handleToolCall(req, rootOpts, callExtra);
+      if (surface === "dblab") return handleDblabMcpToolCall(req, rootOpts, callExtra);
       const reqArgs = (req?.params?.arguments ?? {}) as Record<string, unknown>;
       const useDblab = Object.keys(reqArgs).some(
         (k) => DBLAB_EXPLAIN_ONLY_ARGS.has(k) && reqArgs[k] !== undefined && reqArgs[k] !== null
       );
       return useDblab
-        ? handleDblabMcpToolCall(req, rootOpts, extra)
-        : handleToolCall(req, rootOpts, extra);
+        ? handleDblabMcpToolCall(req, rootOpts, callExtra)
+        : handleToolCall(req, rootOpts, callExtra);
     }
-    if (surface !== "pgai" && isDblabMcpTool(name)) return handleDblabMcpToolCall(req, rootOpts, extra);
-    return handleToolCall(req, rootOpts, extra);
+    if (surface !== "pgai" && isDblabMcpTool(name)) return handleDblabMcpToolCall(req, rootOpts, callExtra);
+    return handleToolCall(req, rootOpts, callExtra);
   });
 
+  return server;
+}
+
+export async function startMcpServer(
+  rootOpts?: RootOptsLike,
+  extra?: { debug?: boolean; surface?: McpSurface }
+): Promise<void> {
+  const server = createMcpServer(rootOpts, extra);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

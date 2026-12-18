@@ -8,15 +8,28 @@
 import { Client } from "pg";
 import { getMetricSql } from "../metrics-loader";
 import { buildClientConfig } from "../instances";
-import { evaluateCliffsAndWalls, type CliffsEvaluationInput, type Int4HeadroomEntry } from "./evaluator";
+import {
+  evaluateCliffsAndWalls,
+  SHARE_UPDATE_EXCLUSIVE_CONFLICTS,
+  type CliffsEvaluationInput,
+  type Int4HeadroomEntry,
+} from "./evaluator";
 import { parsePgMajor } from "./catalog";
 import type { CliffsReport, CloudPlatform } from "./types";
+
+export interface DirectPgClientLike {
+  connect(): Promise<void>;
+  query(sql: string): Promise<{ rows?: unknown[] }>;
+  end(): Promise<void>;
+}
 
 export interface DirectCliffsOptions {
   connectionString: string;
   platform?: CloudPlatform;
   storageLimitOverrideBytes?: number | null;
   statementTimeoutMs?: number;
+  /** Optional pg.Client factory hook for deterministic unit tests. */
+  createClient?: () => DirectPgClientLike;
 }
 
 function num(v: unknown): number | null {
@@ -154,9 +167,11 @@ export async function collectDirectCliffsReport(
   const statementTimeoutMs = opts.statementTimeoutMs ?? 15_000;
   // Do NOT pass statement_timeout as a startup parameter — PgBouncer, Supabase
   // pooler, and RDS Proxy reject startup options. Applied via SET LOCAL instead.
-  const client = new Client(buildClientConfig(opts.connectionString, {
-    connectionTimeoutMillis: 15_000,
-  }));
+  const client = (opts.createClient
+    ? opts.createClient()
+    : new Client(buildClientConfig(opts.connectionString, {
+        connectionTimeoutMillis: 15_000,
+      }))) as Client;
 
   await client.connect();
   try {
@@ -238,6 +253,9 @@ export async function collectDirectCliffsReport(
       slotRows,
       avWorkerRows,
       avBlockedRows,
+      avQueueRows,
+      vacProgRows,
+      lockWaitsRows,
       actRows,
       replRows,
       relSizeRows,
@@ -261,6 +279,9 @@ export async function collectDirectCliffsReport(
       runMetric("replication_slots"),
       runMetric("pg_autovacuum_worker_snapshot"),
       runMetric("pg_autovacuum_blocked"),
+      runMetric("pg_autovacuum_queue"),
+      runMetric("pg_vacuum_progress"),
+      runMetric("lock_waits"),
       q(
         `select
           count(*) filter (where backend_type = 'client backend')::int as total_conn,
@@ -272,7 +293,7 @@ export async function collectDirectCliffsReport(
           count(*) filter (where wait_event in ('SInvalRead', 'SInvalWrite'))::int as w_sinval,
           count(*) filter (where wait_event like 'MultiXact%')::int as w_multixact,
           count(*) filter (where wait_event in ('NotifyQueue', 'NotifyQueueTail', 'NotifySLRU'))::int as w_notify,
-          count(*) filter (where wait_event = 'WALInsert')::int as w_wal_insert,
+          count(*) filter (where wait_event_type = 'LWLock' and wait_event in ('WALInsert', 'WALWrite', 'WALBufMapping'))::int as w_wal_insert,
           count(*) filter (where wait_event_type = 'Lock' and wait_event = 'relation')::int as w_lock_rel,
           count(*) filter (where wait_event in ('OidGen', 'OidGenLock'))::int as w_oid_gen
         from pg_stat_activity`,
@@ -474,6 +495,78 @@ export async function collectDirectCliffsReport(
     const maxSlotLag = slotRows === null ? null : slotRows.reduce((m, r) => Math.max(m, num(r.restart_lsn_lag_b) ?? 0), 0);
     const hasReplicas = (num(repl.replica_count) ?? 0) > 0;
 
+    // C10 blocked autovacuum workers (dedup by worker_pid) & max wait seconds
+    let avBlockedCount: number | null = null;
+    let avBlockedMaxWaitSec: number | null = null;
+    if (avBlockedRows !== null) {
+      const byPid = new Map<string, number>();
+      for (const r of avBlockedRows) {
+        const waitSec = num(r.wait_seconds) ?? 0;
+        const pid = String(r.tag_worker_pid ?? r.worker_pid ?? "").trim() || `__row_${byPid.size}`;
+        const prev = byPid.get(pid);
+        if (prev === undefined || waitSec > prev) byPid.set(pid, waitSec);
+      }
+      avBlockedCount = byPid.size;
+      avBlockedMaxWaitSec = byPid.size > 0 ? Math.max(...byPid.values()) : 0;
+    }
+
+    // C10 autovacuum overdue factor filtered to tables with n_dead_tup >= 50,000
+    let avMaxOverdueFactor: number | null = null;
+    if (avQueueRows !== null) {
+      for (const r of avQueueRows) {
+        const dead = num(r.n_dead_tup);
+        const factor = num(r.autovacuum_overdue_factor);
+        if (dead !== null && dead >= 50_000 && factor !== null) {
+          avMaxOverdueFactor = avMaxOverdueFactor === null ? factor : Math.max(avMaxOverdueFactor, factor);
+        }
+      }
+    }
+
+    // C10 active aggressive autovacuum runtime (hours)
+    let aggrActiveHours: number | null = null;
+    if (vacProgRows !== null) {
+      const nowSec = Date.now() / 1000;
+      for (const r of vacProgRows) {
+        if (String(r.tag_vacuum_mode ?? "") !== "aggressive_autovacuum") continue;
+        const qStart = num(r.query_start);
+        if (qStart === null) continue;
+        const hrs = Math.max(0, (nowSec - qStart) / 3600);
+        aggrActiveHours = aggrActiveHours === null ? hrs : Math.max(aggrActiveHours, hrs);
+      }
+    }
+
+    // C11 active DDL/REINDEX waits blocked behind autovacuum ShareUpdateExclusiveLock (usename is NULL/empty)
+    let ddlBlockedActiveMs: number | null = null;
+    let ddlBlockedActiveMode: string | null = null;
+    if (lockWaitsRows !== null) {
+      let bestMs = -1;
+      let bestMode: string | null = null;
+      for (const r of lockWaitsRows) {
+        const blockerMode = String(r.blocker_mode ?? "");
+        const blockerUser = String(r.tag_blocker_user ?? r.blocker_user ?? "").trim();
+        const blockedMode = String(r.blocked_mode ?? "");
+        const blockedMs = num(r.blocked_ms);
+        if (
+          blockerMode !== "ShareUpdateExclusiveLock" ||
+          blockerUser !== "" ||
+          !SHARE_UPDATE_EXCLUSIVE_CONFLICTS.has(blockedMode) ||
+          blockedMs === null
+        ) {
+          continue;
+        }
+        if (blockedMs > bestMs) {
+          bestMs = blockedMs;
+          bestMode = blockedMode;
+        }
+      }
+      if (bestMs >= 0) {
+        ddlBlockedActiveMs = bestMs;
+        ddlBlockedActiveMode = bestMode;
+      } else {
+        ddlBlockedActiveMs = 0;
+      }
+    }
+
     // Exclude active concurrent builds (build_in_progress=true) and '$other$' tail sentinel
     const realInvalidIdxRows =
       invalidIdxRows === null
@@ -575,7 +668,12 @@ export async function collectDirectCliffsReport(
 
         autovacuum_active_workers: num(avw.active_workers),
         autovacuum_max_workers: num(avw.max_workers) ?? getSetNum("autovacuum_max_workers"),
-        autovacuum_blocked_count: avBlockedRows === null ? null : avBlockedRows.length,
+        autovacuum_blocked_count: avBlockedCount,
+        autovacuum_blocked_max_wait_sec: avBlockedMaxWaitSec,
+        autovacuum_max_overdue_factor: avMaxOverdueFactor,
+        aggressive_autovacuum_active_hours: aggrActiveHours,
+        autovacuum_ddl_blocked_active_ms: ddlBlockedActiveMs,
+        autovacuum_ddl_blocked_active_mode: ddlBlockedActiveMode,
       },
     };
 

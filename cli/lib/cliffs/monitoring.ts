@@ -13,6 +13,8 @@
  */
 
 import {
+  combineAbortSignals,
+  createRetryBudget,
   detectMonitoringDialect,
   extractPromScalar,
   extractPromSeries,
@@ -20,9 +22,15 @@ import {
   runMonitoringQuery,
   type MonitoringDialect,
   type PromQLPayload,
+  type RetryBudget,
 } from "./monitoring-query";
 import { detectCloudPlatformFromSignals } from "./catalog";
-import { evaluateCliffsAndWalls, type CliffsEvaluationInput, type Int4HeadroomEntry } from "./evaluator";
+import {
+  evaluateCliffsAndWalls,
+  SHARE_UPDATE_EXCLUSIVE_CONFLICTS,
+  type CliffsEvaluationInput,
+  type Int4HeadroomEntry,
+} from "./evaluator";
 import { getActiveOrgScope, orgScopeHeaders, type OrgScope } from "../org-scope";
 import { resolveBaseUrls } from "../util";
 import type { CliffsReport, CloudPlatform, TimeSeriesPoint } from "./types";
@@ -42,6 +50,13 @@ export interface MonitoringCliffsOptions {
   storageLimitOverrideBytes?: number | null;
   includeConePoints?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Optional shared PT409 retry budget across all queries in this run (defaults to 18s). */
+  retryBudget?: RetryBudget;
+  /** Optional sleep hook for deterministic unit tests. */
+  retrySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Optional jitter hook for deterministic unit tests. */
+  jitter?: () => number;
 }
 
 export interface MonitoringCliffsReport extends CliffsReport {
@@ -56,12 +71,23 @@ export interface MonitoringCliffsReport extends CliffsReport {
 }
 
 const MS_PER_DAY = 86_400_000;
+const MS_5M = 5 * 60_000;
+const MS_10M = 10 * 60_000;
 const MS_15M = 15 * 60_000;
 const MS_1H = 3_600_000;
 const MS_3H = 3 * 3_600_000;
+const MS_7D = 7 * MS_PER_DAY;
 const HISTORICAL_SNAPSHOT_THRESHOLD_MS = 15 * 60_000;
 const MAX_V4_PARTS_PER_JOB = 3;
 const LABEL_SEP = "||";
+const DDL_BLOCKED_MODES = [
+  "AccessExclusiveLock",
+  "ShareUpdateExclusiveLock",
+  "ShareLock",
+  "ShareRowExclusiveLock",
+  "ExclusiveLock",
+] as const;
+const DDL_BLOCKED_MODE_REGEX = DDL_BLOCKED_MODES.join("|");
 
 export function formatUtcTimestamp(ms: number): string {
   const iso = new Date(ms).toISOString();
@@ -100,8 +126,9 @@ export function parseAsOfTimestamp(raw: string | number): number | null {
 async function fetchInstanceVcpus(
   apiKey: string,
   instanceId: string,
-  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope },
+  opts?: { apiBaseUrl?: string; timeoutMs?: number; orgScope?: OrgScope; signal?: AbortSignal },
 ): Promise<number | null> {
+  const reqAbort = combineAbortSignals(opts?.signal, Math.min(opts?.timeoutMs ?? 15_000, 10_000));
   try {
     const { apiBaseUrl } = resolveBaseUrls(opts);
     const res = await fetch(
@@ -112,7 +139,7 @@ async function fetchInstanceVcpus(
           "access-token": apiKey,
           ...orgScopeHeaders(opts?.orgScope ?? getActiveOrgScope()),
         },
-        signal: AbortSignal.timeout(Math.min(opts?.timeoutMs ?? 15_000, 10_000)),
+        signal: reqAbort.signal,
       },
     );
     if (!res.ok) return null;
@@ -121,6 +148,8 @@ async function fetchInstanceVcpus(
     return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
   } catch {
     return null;
+  } finally {
+    reqAbort.cleanup();
   }
 }
 
@@ -215,9 +244,31 @@ function safeRatioPct(num: number | null, den: number | null): number | null {
   return Number(((num / den) * 100).toFixed(2));
 }
 
+function densifyWaitPeakSeries(
+  pts: TimeSeriesPoint[],
+  monitoredDayTs: ReadonlyMap<number, number>,
+): TimeSeriesPoint[] {
+  if (pts.length === 0 || monitoredDayTs.size < 2) return pts;
+  const byDay = new Map<number, TimeSeriesPoint>();
+  for (const [dayKey, ts] of monitoredDayTs) {
+    byDay.set(dayKey, { ts, value: 0 });
+  }
+  for (const p of pts) {
+    const dayKey = Math.floor(p.ts / MS_PER_DAY) * MS_PER_DAY;
+    const prev = byDay.get(dayKey);
+    if (!prev || p.value > prev.value) {
+      byDay.set(dayKey, { ts: p.ts, value: p.value });
+    }
+  }
+  return [...byDay.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, pt]) => pt);
+}
+
 export async function collectMonitoringCliffsReport(
   opts: MonitoringCliffsOptions,
 ): Promise<MonitoringCliffsReport> {
+  const retryBudget = opts.retryBudget ?? createRetryBudget();
   const instanceId =
     opts.instanceId ??
     (await resolveMonitoringInstanceId({
@@ -231,7 +282,15 @@ export async function collectMonitoringCliffsReport(
   const dialect: MonitoringDialect = await detectMonitoringDialect(
     opts.apiKey,
     instanceId,
-    { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs, orgScope: opts.orgScope },
+    {
+      apiBaseUrl: opts.apiBaseUrl,
+      timeoutMs: opts.timeoutMs,
+      orgScope: opts.orgScope,
+      signal: opts.signal,
+      retryBudget,
+      retrySleep: opts.retrySleep,
+      jitter: opts.jitter,
+    },
   );
 
   const historyDays = Math.max(1, Math.min(365, opts.historyDays ?? 30));
@@ -244,7 +303,15 @@ export async function collectMonitoringCliffsReport(
   let isHistoricalSnapshot =
     explicitAsOfMs !== null && nowMs - explicitAsOfMs > HISTORICAL_SNAPSHOT_THRESHOLD_MS;
   let autoAnchored = false;
-  const queryOpts = { apiBaseUrl: opts.apiBaseUrl, timeoutMs: opts.timeoutMs ?? 45_000, orgScope: opts.orgScope };
+  const queryOpts = {
+    apiBaseUrl: opts.apiBaseUrl,
+    timeoutMs: opts.timeoutMs ?? 45_000,
+    orgScope: opts.orgScope,
+    signal: opts.signal,
+    retryBudget,
+    retrySleep: opts.retrySleep,
+    jitter: opts.jitter,
+  };
 
   const seriesMap = new Map<string, TimeSeriesPoint[]>();
   const scalarMap = new Map<string, number | null>();
@@ -253,6 +320,10 @@ export async function collectMonitoringCliffsReport(
   let maxXidDb: string | undefined;
   let topInt4Entries: Int4HeadroomEntry[] | undefined;
   let invalidIndexNames: string[] | undefined;
+  let avBlockedCount: number | null = null;
+  let avBlockedMaxWaitSec: number | null = null;
+  let ddlBlockedActiveMs: number | null = null;
+  let ddlBlockedActiveMode: string | null = null;
 
   let succeededQueries = 0;
   let failedQueries = 0;
@@ -270,6 +341,7 @@ export async function collectMonitoringCliffsReport(
     apiBaseUrl: opts.apiBaseUrl,
     timeoutMs: opts.timeoutMs,
     orgScope: opts.orgScope,
+    signal: opts.signal,
   });
 
   if (dialect === "v4_sql") {
@@ -309,7 +381,8 @@ export async function collectMonitoringCliffsReport(
             autoAnchored = true;
           }
         }
-      } catch {
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
         // Best-effort anchor probe; fall back to nowMs if prom_tlast_over_time is unavailable.
       }
     }
@@ -342,8 +415,8 @@ export async function collectMonitoringCliffsReport(
 
     const instantSpecs: V4PartSpec[] = [
       // Settings + cloud platform detection consolidated into 4 Parquet scans
-      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|max_locks_per_transaction']]`, groupByLabels: ["setting_name", "node_name"] },
-      { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout']]`, groupByLabels: ["setting_name"] },
+      { id: "set_num", metric: "pgwatch_settings_numeric_value", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'server_version_num|max_connections|reserved_connections|superuser_reserved_connections|max_locks_per_transaction|autovacuum_freeze_max_age|vacuum_failsafe_age|autovacuum_multixact_freeze_max_age|max_slot_wal_keep_size']]`, groupByLabels: ["setting_name", "node_name"] },
+      { id: "set_norm", metric: "pgwatch_settings_setting_normalized", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', 'shared_buffers|work_mem|lock_timeout|deadlock_timeout|max_slot_wal_keep_size']]`, groupByLabels: ["setting_name"] },
       { id: "cloud_info", metric: "host_instance_info", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, groupByLabels: ["engine"] },
       { id: "cloud_gucs", metric: "pgwatch_settings_configured", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H, matcherSql: `[['setting_name', '=~', '(aurora_|apg_|rds[.]|cloudsql[.]|azure[.]).*']]`, groupByLabels: ["setting_name"] },
       // Real object labels for W2 (largest table) & W3 (top int4 sequences)
@@ -384,6 +457,7 @@ export async function collectMonitoringCliffsReport(
       // Autovacuum, xmin, long TX, slots, temp bytes, checkpoints
       { id: "av_active", metric: "pgwatch_pg_autovacuum_workers_active_workers", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "av_max", metric: "pgwatch_pg_autovacuum_workers_max_workers", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_3H, windowMs: MS_3H },
+      { id: "av_blocked", metric: "pgwatch_pg_autovacuum_blocked_wait_seconds", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_10M, windowMs: MS_10M, groupByLabels: ["worker_pid"] },
       { id: "inactive_slots", metric: "pgwatch_replication_slots_non_active_int", fn: "last_over_time", agg: "sum", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "max_slot_lag", metric: "pgwatch_replication_slots_restart_lsn_lag_b", fn: "last_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
       { id: "longest_tx_s", metric: "pgwatch_pg_stat_activity_max_tx_duration", fn: "max_over_time", agg: "max", startMs: endMs, endMs, stepMs: MS_15M, windowMs: MS_15M },
@@ -434,6 +508,7 @@ export async function collectMonitoringCliffsReport(
             }
           }
         } catch (err) {
+          if (opts.signal?.aborted) throw err;
           recordFailure(err);
         }
       }
@@ -441,6 +516,124 @@ export async function collectMonitoringCliffsReport(
 
     await runChunked(rangeSpecs, true);
     await runChunked(instantSpecs, false);
+
+    // Dedicated C10 & C11 v4 SQL queries (portable pgai_samples / prom_last_over_time — NEVER raw FROM samples/series)
+    const runV4ScalarSql = async (sql: string) => {
+      try {
+        const res = await runMonitoringQuery(
+          opts.apiKey,
+          { instanceId, kind: "sql", query: sql },
+          queryOpts,
+        );
+        if (res.status !== "done" || res.error) {
+          recordFailure(res.error ?? `Query failed (${res.status})`);
+          return;
+        }
+        recordSuccess();
+        const parsed = parseV4TaggedResult(res.result);
+        for (const [id, pts] of parsed.entries()) {
+          scalarMap.set(id, lastVal(pts));
+        }
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
+        recordFailure(err);
+      }
+    };
+
+    const start5mMs = endMs - MS_5M;
+    const start7dMs = endMs - MS_7D;
+
+    // C10 overdue factor joined with n_dead_tup >= 50,000 on (datname, schemaname, relname)
+    await runV4ScalarSql(
+      `WITH ov AS MATERIALIZED (\n` +
+        `  SELECT\n` +
+        `    coalesce(labels['datname'], '') AS datname,\n` +
+        `    coalesce(labels['schemaname'], '') AS schemaname,\n` +
+        `    coalesce(labels['relname'], '') AS relname,\n` +
+        `    max(value) AS overdue\n` +
+        `  FROM prom_last_over_time('pgwatch_pg_autovacuum_queue_autovacuum_overdue_factor', [['datname', '!=', 'server_process']], ${endMs}, ${endMs}, 300000, ${MS_3H})\n` +
+        `  WHERE NOT isnan(value)\n` +
+        `  GROUP BY 1, 2, 3\n` +
+        `),\n` +
+        `dt AS MATERIALIZED (\n` +
+        `  SELECT\n` +
+        `    coalesce(labels['datname'], '') AS datname,\n` +
+        `    coalesce(labels['schemaname'], '') AS schemaname,\n` +
+        `    coalesce(labels['relname'], '') AS relname\n` +
+        `  FROM prom_last_over_time('pgwatch_pg_autovacuum_queue_n_dead_tup', [['datname', '!=', 'server_process']], ${endMs}, ${endMs}, 300000, ${MS_3H})\n` +
+        `  WHERE NOT isnan(value) AND value >= 50000\n` +
+        `  GROUP BY 1, 2, 3\n` +
+        `)\n` +
+        `SELECT 'av_overdue' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(max(ov.overdue) AS DOUBLE) AS value\n` +
+        `FROM ov JOIN dt USING (datname, schemaname, relname)\n` +
+        `HAVING count(*) > 0`,
+    );
+
+    // C10 7d aggressive autovacuum via portable pgai_samples(...) (5m buckets, numeric phase='3')
+    await runV4ScalarSql(
+      `WITH buckets AS MATERIALIZED (\n` +
+        `  SELECT\n` +
+        `    CAST(floor(epoch_ms(ts) / ${MS_5M}.0) * ${MS_5M} AS BIGINT) AS t,\n` +
+        `    max(CASE WHEN coalesce(labels['phase'], '') = '3' THEN 1 ELSE 0 END) AS has_p3\n` +
+        `  FROM pgai_samples('pgwatch_pg_vacuum_progress_index_vacuum_count', [['vacuum_mode', '=', 'aggressive_autovacuum']], ${start7dMs}, ${endMs})\n` +
+        `  WHERE NOT isnan(value) AND NOT stale\n` +
+        `  GROUP BY 1\n` +
+        `),\n` +
+        `ordered AS (\n` +
+        `  SELECT t, has_p3,\n` +
+        `    CASE WHEN t - lag(t) OVER (ORDER BY t) <= ${2 * MS_5M} THEN 0 ELSE 1 END AS is_new_run\n` +
+        `  FROM buckets\n` +
+        `),\n` +
+        `runs AS (\n` +
+        `  SELECT t, has_p3, sum(is_new_run) OVER (ORDER BY t) AS run_id FROM ordered\n` +
+        `),\n` +
+        `run_stats AS (\n` +
+        `  SELECT run_id, count(*) AS run_buckets, max(t) AS run_end_t FROM runs GROUP BY run_id\n` +
+        `),\n` +
+        `totals AS (\n` +
+        `  SELECT count(*) AS total_buckets,\n` +
+        `    coalesce(sum(has_p3), 0) AS p3_buckets,\n` +
+        `    coalesce((SELECT max(run_buckets) FROM run_stats), 0) AS max_run_buckets,\n` +
+        `    coalesce((SELECT max(run_buckets) FROM run_stats WHERE run_end_t >= ${endMs - 2 * MS_5M}), 0) AS active_run_buckets\n` +
+        `  FROM buckets\n` +
+        `)\n` +
+        `SELECT 'aggr_7d_hours' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(total_buckets / 12.0 AS DOUBLE) AS value FROM totals WHERE total_buckets > 0\n` +
+        `UNION ALL\n` +
+        `SELECT 'aggr_max_run_hours' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(max_run_buckets / 12.0 AS DOUBLE) AS value FROM totals WHERE total_buckets > 0\n` +
+        `UNION ALL\n` +
+        `SELECT 'aggr_phase3_share' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(p3_buckets * 1.0 / total_buckets AS DOUBLE) AS value FROM totals WHERE total_buckets > 0\n` +
+        `UNION ALL\n` +
+        `SELECT 'aggr_active_hours' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_run_buckets / 12.0 AS DOUBLE) AS value FROM totals WHERE total_buckets > 0`,
+    );
+
+    // C11 autovacuum-blocked DDL/REINDEX waits ([5m] active by mode + [7d] max) via portable pgai_samples(...)
+    const start5mExpr = `make_timestamptz(CAST(${start5mMs} AS BIGINT) * 1000)`;
+    await runV4ScalarSql(
+      `WITH agg AS MATERIALIZED (\n` +
+        `  SELECT\n` +
+        `    max(value) AS max_7d_ms,\n` +
+        `    max(value) FILTER (WHERE ts >= ${start5mExpr} AND coalesce(labels['blocked_mode'], '') = 'AccessExclusiveLock') AS active_5m_ae_ms,\n` +
+        `    max(value) FILTER (WHERE ts >= ${start5mExpr} AND coalesce(labels['blocked_mode'], '') = 'ShareUpdateExclusiveLock') AS active_5m_sue_ms,\n` +
+        `    max(value) FILTER (WHERE ts >= ${start5mExpr} AND coalesce(labels['blocked_mode'], '') = 'ShareLock') AS active_5m_share_ms,\n` +
+        `    max(value) FILTER (WHERE ts >= ${start5mExpr} AND coalesce(labels['blocked_mode'], '') = 'ShareRowExclusiveLock') AS active_5m_sre_ms,\n` +
+        `    max(value) FILTER (WHERE ts >= ${start5mExpr} AND coalesce(labels['blocked_mode'], '') = 'ExclusiveLock') AS active_5m_excl_ms\n` +
+        `  FROM pgai_samples('pgwatch_lock_waits_blocked_ms', [['blocker_mode', '=', 'ShareUpdateExclusiveLock'], ['blocker_user', '=', ''], ['blocked_mode', '=~', '${DDL_BLOCKED_MODE_REGEX}']], ${start7dMs}, ${endMs})\n` +
+        `  WHERE NOT isnan(value)\n` +
+        `    AND NOT stale\n` +
+        `    AND coalesce(labels['blocker_user'], '') = ''\n` +
+        `)\n` +
+        `SELECT 'ddl_blocked_max_7d_ms' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(max_7d_ms AS DOUBLE) AS value FROM agg WHERE max_7d_ms IS NOT NULL\n` +
+        `UNION ALL\n` +
+        `SELECT 'ddl_blocked_5m_AccessExclusiveLock' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_5m_ae_ms AS DOUBLE) AS value FROM agg WHERE active_5m_ae_ms IS NOT NULL\n` +
+        `UNION ALL\n` +
+        `SELECT 'ddl_blocked_5m_ShareUpdateExclusiveLock' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_5m_sue_ms AS DOUBLE) AS value FROM agg WHERE active_5m_sue_ms IS NOT NULL\n` +
+        `UNION ALL\n` +
+        `SELECT 'ddl_blocked_5m_ShareLock' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_5m_share_ms AS DOUBLE) AS value FROM agg WHERE active_5m_share_ms IS NOT NULL\n` +
+        `UNION ALL\n` +
+        `SELECT 'ddl_blocked_5m_ShareRowExclusiveLock' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_5m_sre_ms AS DOUBLE) AS value FROM agg WHERE active_5m_sre_ms IS NOT NULL\n` +
+        `UNION ALL\n` +
+        `SELECT 'ddl_blocked_5m_ExclusiveLock' AS id, CAST(${endMs} AS BIGINT) AS t, CAST(active_5m_excl_ms AS DOUBLE) AS value FROM agg WHERE active_5m_excl_ms IS NOT NULL`,
+    );
 
     if (succeededQueries === 0 && failedQueries > 0) {
       throw new Error(
@@ -535,6 +728,20 @@ export async function collectMonitoringCliffsReport(
         for (const p of pts) byTs.set(p.ts, (byTs.get(p.ts) ?? 0) + p.value);
         sums.set(`${id}${LABEL_SEP}${fam}`, byTs);
       }
+      const monitoredDayTs = new Map<number, number>();
+      for (const baseSeries of [seriesMap.get("db_size") ?? [], seriesMap.get("conn_max") ?? []]) {
+        for (const p of baseSeries) {
+          const dayKey = Math.floor(p.ts / MS_PER_DAY) * MS_PER_DAY;
+          const prev = monitoredDayTs.get(dayKey);
+          if (prev === undefined || p.ts > prev) monitoredDayTs.set(dayKey, p.ts);
+        }
+      }
+      const waitCutoffDayKey = Math.floor((endMs - historyDays * MS_PER_DAY) / MS_PER_DAY) * MS_PER_DAY;
+      const waitMonitoredDayTs = new Map<number, number>();
+      for (const [dayKey, ts] of monitoredDayTs) {
+        if (dayKey >= waitCutoffDayKey) waitMonitoredDayTs.set(dayKey, ts);
+      }
+
       for (const [key, byTs] of sums.entries()) {
         const [id, fam] = key.split(LABEL_SEP);
         if (id === "waits") {
@@ -545,10 +752,10 @@ export async function collectMonitoringCliffsReport(
             const dayTs = endMs - Math.floor((endMs - ts) / MS_PER_DAY) * MS_PER_DAY;
             byDay.set(dayTs, Math.max(byDay.get(dayTs) ?? 0, v));
           }
-          seriesMap.set(
-            dailyKeys[fam],
-            [...byDay.entries()].sort((x, y) => x[0] - y[0]).map(([ts, v]) => ({ ts, value: Number(v.toFixed(3)) })),
-          );
+          const rawDaily = [...byDay.entries()]
+            .sort((x, y) => x[0] - y[0])
+            .map(([ts, v]) => ({ ts, value: Number(v.toFixed(3)) }));
+          seriesMap.set(dailyKeys[fam], densifyWaitPeakSeries(rawDaily, waitMonitoredDayTs));
         }
       }
     }
@@ -590,11 +797,51 @@ export async function collectMonitoringCliffsReport(
     }
     scalarMap.set("pg_version_num", unpackPrefixMax(setNumPrefix, ([s]) => s === "server_version_num"));
     scalarMap.set("max_connections", unpackPrefixMax(setNumPrefix, ([s]) => s === "max_connections"));
+    scalarMap.set("reserved_connections", unpackPrefixMax(setNumPrefix, ([s]) => s === "reserved_connections"));
+    scalarMap.set("superuser_reserved_connections", unpackPrefixMax(setNumPrefix, ([s]) => s === "superuser_reserved_connections"));
     scalarMap.set("max_locks_per_tx", unpackPrefixMax(setNumPrefix, ([s]) => s === "max_locks_per_transaction"));
+    scalarMap.set("autovacuum_freeze_max_age", unpackPrefixMax(setNumPrefix, ([s]) => s === "autovacuum_freeze_max_age"));
+    scalarMap.set("vacuum_failsafe_age", unpackPrefixMax(setNumPrefix, ([s]) => s === "vacuum_failsafe_age"));
+    scalarMap.set("autovacuum_multixact_freeze_max_age", unpackPrefixMax(setNumPrefix, ([s]) => s === "autovacuum_multixact_freeze_max_age"));
+    scalarMap.set("max_slot_wal_keep_size_raw", unpackPrefixMax(setNumPrefix, ([s]) => s === "max_slot_wal_keep_size"));
     scalarMap.set("shared_buffers", unpackPrefixMax(setNormPrefix, ([s]) => s === "shared_buffers"));
     scalarMap.set("work_mem", unpackPrefixMax(setNormPrefix, ([s]) => s === "work_mem"));
     scalarMap.set("lock_timeout_s", unpackPrefixMax(setNormPrefix, ([s]) => s === "lock_timeout"));
     scalarMap.set("deadlock_timeout_s", unpackPrefixMax(setNormPrefix, ([s]) => s === "deadlock_timeout"));
+    scalarMap.set("max_slot_wal_keep_size_norm", unpackPrefixMax(setNormPrefix, ([s]) => s === "max_slot_wal_keep_size"));
+
+    // Unpack C10 blocked autovacuum workers (dedup by worker_pid)
+    {
+      const prefix = `av_blocked${LABEL_SEP}`;
+      const byPid = new Map<string, number>();
+      for (const [k, v] of scalarMap.entries()) {
+        if (!k.startsWith(prefix) || v === null || v <= 0) continue;
+        const pid = k.slice(prefix.length) || `__row_${byPid.size}`;
+        const prev = byPid.get(pid);
+        if (prev === undefined || v > prev) byPid.set(pid, v);
+      }
+      if (byPid.size > 0) {
+        avBlockedCount = byPid.size;
+        avBlockedMaxWaitSec = Math.max(...byPid.values());
+      }
+    }
+
+    // Unpack C11 active [5m] DDL/REINDEX waits across the 5 ShareUpdateExclusiveLock-conflicting modes
+    {
+      let bestMs = -1;
+      let bestMode: string | null = null;
+      for (const mode of DDL_BLOCKED_MODES) {
+        const val = scalarMap.get(`ddl_blocked_5m_${mode}`) ?? null;
+        if (val !== null && val > bestMs) {
+          bestMs = val;
+          bestMode = mode;
+        }
+      }
+      if (bestMs >= 0) {
+        ddlBlockedActiveMs = bestMs;
+        ddlBlockedActiveMode = bestMode;
+      }
+    }
 
     // Auto-detect cloud platform from host_instance_info + provider GUCs + node_name hints
     const instanceEngines: string[] = [];
@@ -725,6 +972,7 @@ export async function collectMonitoringCliffsReport(
         recordSuccess();
         seriesMap.set(id, extractPromSeries(res.result as PromQLPayload | null, agg));
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         recordFailure(err);
         seriesMap.set(id, []);
       }
@@ -749,6 +997,7 @@ export async function collectMonitoringCliffsReport(
         recordSuccess();
         scalarMap.set(id, extractPromScalar(res.result as PromQLPayload | null, agg));
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         recordFailure(err);
         scalarMap.set(id, null);
       }
@@ -767,11 +1016,18 @@ export async function collectMonitoringCliffsReport(
 
     await fetchPromScalar("pg_version_num", 'max(pgwatch_settings_numeric_value{setting_name="server_version_num"})');
     await fetchPromScalar("max_connections", 'max(pgwatch_settings_numeric_value{setting_name="max_connections"})');
+    await fetchPromScalar("reserved_connections", 'max(pgwatch_settings_numeric_value{setting_name="reserved_connections"})');
+    await fetchPromScalar("superuser_reserved_connections", 'max(pgwatch_settings_numeric_value{setting_name="superuser_reserved_connections"})');
     await fetchPromScalar("max_locks_per_tx", 'max(pgwatch_settings_numeric_value{setting_name="max_locks_per_transaction"})');
+    await fetchPromScalar("autovacuum_freeze_max_age", 'max(pgwatch_settings_numeric_value{setting_name="autovacuum_freeze_max_age"})');
+    await fetchPromScalar("vacuum_failsafe_age", 'max(pgwatch_settings_numeric_value{setting_name="vacuum_failsafe_age"})');
+    await fetchPromScalar("autovacuum_multixact_freeze_max_age", 'max(pgwatch_settings_numeric_value{setting_name="autovacuum_multixact_freeze_max_age"})');
+    await fetchPromScalar("max_slot_wal_keep_size_raw", 'max(pgwatch_settings_numeric_value{setting_name="max_slot_wal_keep_size"})');
     await fetchPromScalar("shared_buffers", 'max(pgwatch_settings_setting_normalized{setting_name="shared_buffers"})');
     await fetchPromScalar("work_mem", 'max(pgwatch_settings_setting_normalized{setting_name="work_mem"})');
     await fetchPromScalar("lock_timeout_s", 'max(pgwatch_settings_setting_normalized{setting_name="lock_timeout"})');
     await fetchPromScalar("deadlock_timeout_s", 'max(pgwatch_settings_setting_normalized{setting_name="deadlock_timeout"})');
+    await fetchPromScalar("max_slot_wal_keep_size_norm", 'max(pgwatch_settings_setting_normalized{setting_name="max_slot_wal_keep_size"})');
     await fetchPromScalar("host_disk_size", "max(host_disk_size_bytes)");
     await fetchPromScalar("host_disk_free", "min(host_disk_free_bytes)");
     await fetchPromScalar("host_mem_total", "max(host_os_memory_total_bytes)");
@@ -796,6 +1052,157 @@ export async function collectMonitoringCliffsReport(
       await fetchPromScalar("bgwriter_ckpt_timed_inc", "sum(increase(pgwatch_bgwriter_checkpoints_timed[3h]))", "sum");
       await fetchPromScalar("bgwriter_ckpt_req_inc", "sum(increase(pgwatch_bgwriter_checkpoints_req[3h]))", "sum");
     }
+
+    // C10 blocked autovacuum workers (dedup by worker_pid)
+    try {
+      const avBlockedRes = await runMonitoringQuery(
+        opts.apiKey,
+        {
+          instanceId,
+          kind: "promql_instant",
+          query: `max by (worker_pid) (last_over_time(pgwatch_pg_autovacuum_blocked_wait_seconds[${MS_10M / 1000}s]))`,
+          ...(explicitAsOfMs !== null ? { at: endIso } : {}),
+        },
+        queryOpts,
+      );
+      if (avBlockedRes.status === "done" && !avBlockedRes.error) {
+        recordSuccess();
+        const payload = avBlockedRes.result as PromQLPayload | null;
+        const byPid = new Map<string, number>();
+        for (const sItem of payload?.result ?? []) {
+          const v = sItem.value ? Number(sItem.value[1]) : Number.NaN;
+          if (!Number.isFinite(v) || v <= 0) continue;
+          const pid = sItem.metric?.worker_pid || `__row_${byPid.size}`;
+          const prev = byPid.get(pid);
+          if (prev === undefined || v > prev) byPid.set(pid, v);
+        }
+        if (byPid.size > 0) {
+          avBlockedCount = byPid.size;
+          avBlockedMaxWaitSec = Math.max(...byPid.values());
+        }
+      } else {
+        recordFailure(avBlockedRes.error ?? `Query failed (${avBlockedRes.status})`);
+      }
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      recordFailure(err);
+    }
+
+    // C10 autovacuum queue overdue factor joined with n_dead_tup >= 50,000
+    await fetchPromScalar(
+      "av_overdue",
+      `max(max by (datname, schemaname, relname) (last_over_time(pgwatch_pg_autovacuum_queue_autovacuum_overdue_factor{datname!="server_process"}[${MS_3H / 1000}s])) and on(datname, schemaname, relname) (max by (datname, schemaname, relname) (last_over_time(pgwatch_pg_autovacuum_queue_n_dead_tup{datname!="server_process"}[${MS_3H / 1000}s])) >= 50000))`,
+    );
+
+    // C10 7d aggressive autovacuum @ 5m buckets (numeric phase="3")
+    try {
+      const start7dIso = new Date(endMs - MS_7D).toISOString();
+      const aggrRes = await runMonitoringQuery(
+        opts.apiKey,
+        {
+          instanceId,
+          kind: "promql_range",
+          query: `max by (phase) (last_over_time(pgwatch_pg_vacuum_progress_index_vacuum_count{vacuum_mode="aggressive_autovacuum"}[${MS_5M / 1000}s]))`,
+          start: start7dIso,
+          end: endIso,
+          stepS: MS_5M / 1000,
+        },
+        queryOpts,
+      );
+      if (aggrRes.status === "done" && !aggrRes.error) {
+        recordSuccess();
+        const payload = aggrRes.result as PromQLPayload | null;
+        const bucketMap = new Map<number, boolean>();
+        for (const sItem of payload?.result ?? []) {
+          const isP3 = String(sItem.metric?.phase ?? "") === "3";
+          for (const [sec, raw] of sItem.values ?? []) {
+            const v = Number(raw);
+            if (!Number.isFinite(v)) continue;
+            const tsMs = Math.round(sec * 1000);
+            bucketMap.set(tsMs, (bucketMap.get(tsMs) ?? false) || isP3);
+          }
+        }
+        if (bucketMap.size > 0) {
+          const sortedTs = [...bucketMap.keys()].sort((a, b) => a - b);
+          let p3Buckets = 0;
+          let maxRunBuckets = 0;
+          let activeRunBuckets = 0;
+          let curRun = 0;
+          let prevTs: number | null = null;
+          for (const tsMs of sortedTs) {
+            if (bucketMap.get(tsMs)) p3Buckets += 1;
+            if (prevTs !== null && tsMs - prevTs <= 2 * MS_5M) {
+              curRun += 1;
+            } else {
+              if (prevTs !== null) {
+                if (curRun > maxRunBuckets) maxRunBuckets = curRun;
+                if (prevTs >= endMs - 2 * MS_5M && curRun > activeRunBuckets) activeRunBuckets = curRun;
+              }
+              curRun = 1;
+            }
+            prevTs = tsMs;
+          }
+          if (prevTs !== null) {
+            if (curRun > maxRunBuckets) maxRunBuckets = curRun;
+            if (prevTs >= endMs - 2 * MS_5M && curRun > activeRunBuckets) activeRunBuckets = curRun;
+          }
+          const totalBuckets = sortedTs.length;
+          scalarMap.set("aggr_7d_hours", totalBuckets / 12);
+          scalarMap.set("aggr_max_run_hours", maxRunBuckets / 12);
+          scalarMap.set("aggr_phase3_share", p3Buckets / totalBuckets);
+          scalarMap.set("aggr_active_hours", activeRunBuckets / 12);
+        }
+      } else {
+        recordFailure(aggrRes.error ?? `Query failed (${aggrRes.status})`);
+      }
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      recordFailure(err);
+    }
+
+    // C11 autovacuum-blocked DDL/REINDEX waits ([5m] active by mode + [7d] max)
+    const lockSel = `blocker_mode="ShareUpdateExclusiveLock",blocker_user="",blocked_mode=~"${DDL_BLOCKED_MODE_REGEX}"`;
+    try {
+      const ddl5mRes = await runMonitoringQuery(
+        opts.apiKey,
+        {
+          instanceId,
+          kind: "promql_instant",
+          query: `max by (blocked_mode) (max_over_time(pgwatch_lock_waits_blocked_ms{${lockSel}}[${MS_5M / 1000}s]))`,
+          ...(explicitAsOfMs !== null ? { at: endIso } : {}),
+        },
+        queryOpts,
+      );
+      if (ddl5mRes.status === "done" && !ddl5mRes.error) {
+        recordSuccess();
+        const payload = ddl5mRes.result as PromQLPayload | null;
+        let bestMs = -1;
+        let bestMode: string | null = null;
+        for (const sItem of payload?.result ?? []) {
+          const v = sItem.value ? Number(sItem.value[1]) : Number.NaN;
+          if (!Number.isFinite(v)) continue;
+          const mode = sItem.metric?.blocked_mode || null;
+          if (mode !== null && !SHARE_UPDATE_EXCLUSIVE_CONFLICTS.has(mode)) continue;
+          if (v > bestMs) {
+            bestMs = v;
+            bestMode = mode;
+          }
+        }
+        if (bestMs >= 0) {
+          ddlBlockedActiveMs = bestMs;
+          ddlBlockedActiveMode = bestMode;
+        }
+      } else {
+        recordFailure(ddl5mRes.error ?? `Query failed (${ddl5mRes.status})`);
+      }
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      recordFailure(err);
+    }
+    await fetchPromScalar(
+      "ddl_blocked_max_7d_ms",
+      `max(max_over_time(pgwatch_lock_waits_blocked_ms{${lockSel}}[${MS_7D / 1000}s]))`,
+    );
   }
 
   if (succeededQueries === 0 && failedQueries > 0) {
@@ -873,6 +1280,20 @@ export async function collectMonitoringCliffsReport(
       ? Math.round(g("host_cpu_count")!)
       : instanceVcpus ?? undefined;
 
+  const maxSlotWalKeepNorm = g("max_slot_wal_keep_size_norm");
+  const maxSlotWalKeepRaw = g("max_slot_wal_keep_size_raw");
+  const maxSlotWalKeepBytes =
+    maxSlotWalKeepNorm !== null
+      ? maxSlotWalKeepNorm < 0
+        ? -1
+        : maxSlotWalKeepNorm
+      : maxSlotWalKeepRaw !== null && maxSlotWalKeepRaw < 0
+        ? -1
+        : maxSlotWalKeepRaw === 0
+          ? 0
+          : undefined;
+  const hasAvWorkerMetrics = g("av_active") !== null || g("av_max") !== null;
+
   const evalInput: CliffsEvaluationInput = {
     source: dialect === "v4_sql" ? "monitoring_v4" : "monitoring_v3",
     project: opts.project,
@@ -884,11 +1305,17 @@ export async function collectMonitoringCliffsReport(
     include_cone_points: opts.includeConePoints,
     settings: {
       max_connections: g("max_connections") ?? undefined,
+      reserved_connections: g("reserved_connections") ?? undefined,
+      superuser_reserved_connections: g("superuser_reserved_connections") ?? undefined,
       max_locks_per_transaction: g("max_locks_per_tx") ?? undefined,
       shared_buffers_bytes: g("shared_buffers") ?? undefined,
       work_mem_bytes: g("work_mem") ?? undefined,
+      autovacuum_freeze_max_age: g("autovacuum_freeze_max_age") ?? undefined,
+      vacuum_failsafe_age: g("vacuum_failsafe_age") ?? undefined,
+      autovacuum_multixact_freeze_max_age: g("autovacuum_multixact_freeze_max_age") ?? undefined,
       lock_timeout_ms: g("lock_timeout_s") !== null ? Math.round(g("lock_timeout_s")! * 1000) : undefined,
       deadlock_timeout_ms: g("deadlock_timeout_s") !== null ? Math.round(g("deadlock_timeout_s")! * 1000) : undefined,
+      max_slot_wal_keep_size_bytes: maxSlotWalKeepBytes,
       vcpus: resolvedVcpus,
     },
     snapshots: {
@@ -971,6 +1398,17 @@ export async function collectMonitoringCliffsReport(
       max_replay_lag_bytes: lastVal(s("replay_lag_max")),
       autovacuum_active_workers: g("av_active"),
       autovacuum_max_workers: g("av_max"),
+      autovacuum_blocked_count: avBlockedCount !== null ? avBlockedCount : hasAvWorkerMetrics ? 0 : null,
+      autovacuum_blocked_max_wait_sec:
+        avBlockedMaxWaitSec !== null ? avBlockedMaxWaitSec : hasAvWorkerMetrics ? 0 : null,
+      autovacuum_max_overdue_factor: g("av_overdue"),
+      aggressive_autovacuum_7d_hours: g("aggr_7d_hours"),
+      aggressive_autovacuum_max_run_hours: g("aggr_max_run_hours"),
+      aggressive_autovacuum_phase3_share: g("aggr_phase3_share"),
+      aggressive_autovacuum_active_hours: g("aggr_active_hours"),
+      autovacuum_ddl_blocked_active_ms: ddlBlockedActiveMs,
+      autovacuum_ddl_blocked_active_mode: ddlBlockedActiveMode,
+      autovacuum_ddl_blocked_max_7d_ms: g("ddl_blocked_max_7d_ms"),
       checkpoint_requested_ratio: ckptReqRatio,
     },
     series: {

@@ -60,7 +60,9 @@ const REQUIRED_METRICS = [
   "pg_dead_tuples_keepup",
   "pg_autovacuum_worker_snapshot",
   "pg_autovacuum_blocked",
+  "pg_autovacuum_queue",
   "pg_vacuum_progress",
+  "lock_waits",
   // Bloat estimation (F004, F005)
   "pg_table_bloat",
   "pg_btree_bloat",

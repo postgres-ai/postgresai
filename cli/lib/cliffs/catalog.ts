@@ -59,22 +59,55 @@ export function getXidWarnRemaining(pgMajor: number): number {
 }
 
 /**
+ * Parse major and optional minor version from strings like "17.5", "16.9", or numeric server_version_num.
+ */
+function parsePgMajorMinor(versionStr: string | number | null | undefined): { major: number; minor: number | null } {
+  if (typeof versionStr === "number" && Number.isFinite(versionStr)) {
+    if (versionStr >= 100_000) {
+      return { major: Math.floor(versionStr / 10_000), minor: versionStr % 100 };
+    }
+    return { major: Math.floor(versionStr), minor: null };
+  }
+  const s = String(versionStr ?? "").trim();
+  const match = s.match(/(\d+)(?:\.(\d+))?/);
+  if (!match) return { major: 16, minor: null };
+  const major = Number(match[1]);
+  if (major >= 100_000) {
+    return { major: Math.floor(major / 10_000), minor: major % 100 };
+  }
+  const minor = match[2] !== undefined ? Number(match[2]) : null;
+  return { major, minor };
+}
+
+/**
  * Cloud / managed Postgres hard storage ceilings (bytes).
  * Returns null for self_hosted unless host disk size is supplied.
  */
 export function getPlatformStorageLimitBytes(
   platform: CloudPlatform,
   hostDiskSizeBytes?: number | null,
+  pgVersion?: string | number | null,
 ): { limitBytes: number | null; label: string } {
   switch (platform) {
     case "aws_rds":
       return { limitBytes: 64 * TIB, label: "AWS RDS 64 TiB EBS storage ceiling" };
-    case "aws_aurora":
-      return { limitBytes: 128 * TIB, label: "Amazon Aurora 128 TiB storage ceiling" };
+    case "aws_aurora": {
+      const { major, minor } = parsePgMajorMinor(pgVersion);
+      const supports256 =
+        pgVersion !== undefined &&
+        pgVersion !== null &&
+        (major >= 18 ||
+          (major === 17 && minor !== null && minor >= 5) ||
+          (major === 16 && minor !== null && minor >= 9) ||
+          (major === 15 && minor !== null && minor >= 13));
+      return supports256
+        ? { limitBytes: 256 * TIB, label: "Amazon Aurora 256 TiB storage ceiling" }
+        : { limitBytes: 128 * TIB, label: "Amazon Aurora 128 TiB storage ceiling" };
+    }
     case "gcp_cloudsql":
       return { limitBytes: 64 * TIB, label: "Google Cloud SQL 64 TiB storage ceiling" };
     case "supabase":
-      return { limitBytes: 60 * TIB, label: "Supabase 60 TiB disk ceiling" };
+      return { limitBytes: 64 * TIB, label: "Supabase 64 TiB disk ceiling (gp3; 60 TiB on io2)" };
     case "azure_flex":
       return { limitBytes: 32 * TIB, label: "Azure Flexible Server 32 TiB (64 TiB on SSD v2) ceiling" };
     case "self_hosted":
@@ -490,11 +523,11 @@ export const CATALOG: Record<string, CatalogMeta> = {
       pg_major: pgMajor,
       current_behavior:
         pgMajor >= 18
-          ? "PG18 introduces autovacuum_worker_slots so worker count can be raised without restarting Postgres."
+          ? "PG18 introduces autovacuum_worker_slots as a restart-time ceiling so autovacuum_max_workers can be adjusted online via reload up to autovacuum_worker_slots."
           : "All autovacuum workers saturated or blocked causes runaway dead tuples, bloat, and XID age growth.",
       resolved_in_pg: null,
       upgrade_diffs: {
-        18: "PG18 introduces autovacuum_worker_slots to scale autovacuum workers without restarting Postgres.",
+        18: "PG18 introduces autovacuum_worker_slots as a restart-time ceiling so autovacuum_max_workers can be adjusted online via reload up to autovacuum_worker_slots.",
       },
     }),
   },
@@ -508,7 +541,7 @@ export const CATALOG: Record<string, CatalogMeta> = {
     buildVersionInsight: (pgMajor) => ({
       pg_major: pgMajor,
       current_behavior:
-        "When lock_timeout == deadlock_timeout, DDL aborts before canceling regular autovacuum (PG14–19). Blocked ACCESS EXCLUSIVE waiters cause O(T^2) OLTP stalls.",
+        "When 0 < lock_timeout <= deadlock_timeout, DDL aborts before canceling regular autovacuum (PG14–19). Blocked ACCESS EXCLUSIVE waiters cause O(T^2) OLTP stalls.",
       resolved_in_pg: null,
       upgrade_diffs: {
         19: "PG19 native REPACK (CONCURRENTLY) avoids pg_repack's hardcoded 1s lock_timeout autovacuum cancellation failure.",

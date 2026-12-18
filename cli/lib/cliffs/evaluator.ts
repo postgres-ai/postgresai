@@ -20,7 +20,7 @@ import {
   getXidWarnRemaining,
   parsePgMajor,
 } from "./catalog";
-import { forecastTimeToLimit, simulateReclaimRunwayDays } from "./forecast";
+import { forecastTimeToLimit, isCalendarCapped, simulateReclaimRunwayDays } from "./forecast";
 import type {
   CliffAssessmentItem,
   CliffsReport,
@@ -72,6 +72,7 @@ export interface CliffsEvaluationInput {
     vacuum_multixact_failsafe_age?: number;
     lock_timeout_ms?: number;
     deadlock_timeout_ms?: number;
+    /** Bytes cap for replication-slot WAL retention (`-1` = unlimited, `0` = immediate invalidation, omitted = unknown). */
     max_slot_wal_keep_size_bytes?: number;
     /** Instance vCPU count — used as AAS saturation boundary for wait-event cliffs */
     vcpus?: number;
@@ -163,7 +164,16 @@ export interface CliffsEvaluationInput {
     autovacuum_active_workers?: number | null;
     autovacuum_max_workers?: number | null;
     autovacuum_blocked_count?: number | null;
+    autovacuum_blocked_max_wait_sec?: number | null;
     autovacuum_max_overdue_factor?: number | null;
+    aggressive_autovacuum_7d_hours?: number | null;
+    aggressive_autovacuum_max_run_hours?: number | null;
+    aggressive_autovacuum_phase3_share?: number | null;
+    aggressive_autovacuum_active_hours?: number | null;
+
+    autovacuum_ddl_blocked_active_ms?: number | null;
+    autovacuum_ddl_blocked_active_mode?: string | null;
+    autovacuum_ddl_blocked_max_7d_ms?: number | null;
 
     client_backend_evictions_rate?: number | null;
     bgwriter_maxwritten_clean_rate?: number | null;
@@ -210,6 +220,29 @@ function pct(current: number | null | undefined, limit: number | null | undefine
   return Number(((current / limit) * 100).toFixed(2));
 }
 
+export const SHARE_UPDATE_EXCLUSIVE_CONFLICTS = new Set([
+  "AccessExclusiveLock",
+  "ShareUpdateExclusiveLock",
+  "ShareLock",
+  "ShareRowExclusiveLock",
+  "ExclusiveLock",
+]);
+
+function formatWaitDurationMs(ms: number): string {
+  const mins = ms / 60_000;
+  if (mins >= 120) {
+    return `${(ms / 3_600_000).toFixed(1)}h`;
+  }
+  return `${Math.round(mins)}m`;
+}
+
+export function isRunwaySuppressedByCap(forecast: ForecastResult | null | undefined): boolean {
+  if (!forecast?.calendar_capped) return false;
+  if (forecast.days_to_limit_p50 === null || forecast.days_to_limit_p50 === undefined) return true;
+  if (forecast.horizon_cap_days === null || forecast.horizon_cap_days === undefined) return true;
+  return isCalendarCapped(forecast.days_to_limit_p50, forecast.horizon_cap_days);
+}
+
 function statusFromRunwayAndPct(
   utilPct: number | null,
   forecast: ForecastResult | null,
@@ -217,11 +250,19 @@ function statusFromRunwayAndPct(
   critPct = 85,
 ): ItemStatus {
   if (utilPct === null) return "unknown";
-  // On provisional ("early") windows, only median p50 escalates status so wide
-  // early prediction intervals do not cause false CRITICAL/WARNING alarms.
-  const trustP10 = forecast?.data_quality === "medium" || forecast?.data_quality === "high";
+  // Block runway status escalation when calendar_capped exceeds both H_cap and the 120d imminent window.
+  // Imminent breaches (p50 <= 120d, e.g. rapid W9 WAL burn) always keep status escalation.
+  // Likewise ignore p10 early alarms when p10_suppressed is true, on provisional ("early") windows,
+  // or when median runway reaches the 10-year cap (3650d).
+  const suppressedByCap = isRunwaySuppressedByCap(forecast);
+  const p50 = !suppressedByCap ? (forecast?.days_to_limit_p50 ?? null) : null;
+  const p50Bounded = p50 !== null && p50 < 3650;
+  const trustP10 =
+    !suppressedByCap &&
+    !forecast?.p10_suppressed &&
+    p50Bounded &&
+    (forecast?.data_quality === "medium" || forecast?.data_quality === "high");
   const p10 = trustP10 ? (forecast?.days_to_limit_p10 ?? null) : null;
-  const p50 = forecast?.days_to_limit_p50 ?? null;
   if (utilPct >= 98 || (p50 !== null && p50 <= 7)) return "firing";
   if (utilPct >= critPct || (p10 !== null && p10 <= 30) || (p50 !== null && p50 <= 45)) return "critical";
   if (utilPct >= warnPct || (p10 !== null && p10 <= 90) || (p50 !== null && p50 <= 120)) return "warning";
@@ -334,7 +375,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   // =========================================================================
   {
     const meta = CATALOG.W1_total_storage;
-    const platLimit = getPlatformStorageLimitBytes(input.platform, s.host_disk_size_bytes);
+    const platLimit = getPlatformStorageLimitBytes(input.platform, s.host_disk_size_bytes, input.pg_version);
     const limitBytes = input.storage_limit_override_bytes ?? platLimit.limitBytes;
     const currentBytes =
       s.total_db_bytes !== undefined && s.total_db_bytes !== null
@@ -350,13 +391,23 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const softLimitBytes = limitBytes
       ? Math.round(limitBytes * (isHardCloudScale ? 0.60 : 0.75))
       : null;
+    // Shift DB-only series by current pg_wal_bytes against the full storage ceilings so Today and
+    // crossing dots align vertically with current_value (db + wal) vs limit_value without adding WAL jitter to slope.
+    const walOffsetBytes = Math.max(0, s.pg_wal_bytes ?? 0);
+    const alignedStorageSeries = ts.total_db_bytes?.length
+      ? walOffsetBytes > 0
+        ? ts.total_db_bytes.map((p) => ({ ts: p.ts, value: p.value + walOffsetBytes }))
+        : ts.total_db_bytes
+      : null;
     const forecast =
-      limitBytes && ts.total_db_bytes?.length
-        ? forecastTimeToLimit(ts.total_db_bytes, {
+      limitBytes && alignedStorageSeries
+        ? forecastTimeToLimit(alignedStorageSeries, {
             limit: limitBytes,
             softLimit: softLimitBytes,
             sinceTs,
             aggregation: "last",
+            metricClass: "cumulative_storage",
+            checkId: "W1",
             minDaysForForecast: 14,
             includeConePoints: includeCone,
           })
@@ -449,13 +500,15 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       reclaim_simulation: reclaimSim,
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
-        "Drop unused, redundant, and invalid indexes first (zero table rewrite, instant space recovery).",
+        "Delete unneeded data first: purge expired logs, stale event queues, soft-deleted rows, and temporary tables before resizing.",
         pgMajor >= 19
-          ? "Reclaim table bloat with native REPACK (CONCURRENTLY) and REINDEX CONCURRENTLY."
-          : "Reclaim table bloat with pg_repack / pg_squeeze (ensure >=2x largest-table free disk headroom) or pgcompacttable.",
+          ? "Drop unused, redundant, and invalid indexes, then reclaim table bloat with native REPACK (CONCURRENTLY) and REINDEX CONCURRENTLY."
+          : "Drop unused, redundant, and invalid indexes, then reclaim table bloat with pg_repack / pg_squeeze (ensure >=2x largest-table free headroom) or pgcompacttable.",
         util !== null && util >= 75
-          ? "Partition and archive/detach cold historical data immediately to drop below 75% of the cloud ceiling."
-          : "Partition and archive/detach cold historical data before crossing 75% of the cloud ceiling.",
+          ? "Time-partition fast-growing append tables now so old chunks drop via instant DROP TABLE / DETACH PARTITION instead of heavy DELETE + vacuum bloat."
+          : "Time-partition fast-growing append tables before crossing 75% of the ceiling so old chunks drop cleanly without vacuum bloat.",
+        "Define a data retention strategy with explicit TTLs per table class (raw events, audit logs, probes) and automated scheduled partition drops.",
+        "Offload older, infrequently accessed partitions to low-cost object storage (S3 / Parquet / Iceberg) so Postgres only stores hot operational data.",
       ],
     });
   }
@@ -474,6 +527,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit,
           sinceTs,
           aggregation: "last",
+          metricClass: "cumulative_storage",
+          checkId: "W2",
           minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
@@ -512,7 +567,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   // =========================================================================
   {
     const meta = CATALOG.W3_int4_pk_sequence;
-    const top = (s.top_int4_headroom ?? []).sort((a, b) => b.used_pct - a.used_pct);
+    const top = [...(s.top_int4_headroom ?? [])].sort((a, b) => b.used_pct - a.used_pct);
     const worst = top[0] ?? null;
     const util = worst ? Number(worst.used_pct.toFixed(2)) : null;
     const forecast = ts.top_int4_used_pct?.length
@@ -521,6 +576,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit: 75,
           sinceTs,
           aggregation: "last",
+          metricClass: "cumulative_wall",
+          checkId: "W3",
           minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
@@ -575,6 +632,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           sinceTs,
           aggregation: "last",
           granularity: "auto",
+          metricClass: "acute_burn",
+          checkId: "W4",
           minHoursForForecast: 24,
           minDaysForForecast: 7,
           includeConePoints: includeCone,
@@ -594,6 +653,20 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         triggered: s.xmin_horizon_age_tx >= 50_000_000,
         detail: s.xmin_blocker_summary ?? undefined,
       });
+    }
+    if (forecast?.freeze_gap_days != null && forecast.freeze_gap_days < 7) {
+      const burnM =
+        forecast.xid_burn_per_day != null
+          ? Number((forecast.xid_burn_per_day / 1e6).toFixed(1))
+          : null;
+      precursors.push({
+        name: "Aggressive freeze cadence",
+        current: `${forecast.freeze_gap_days}d`,
+        threshold: "<7d",
+        triggered: true,
+        detail: burnM !== null ? `${burnM}M/d XID burn` : undefined,
+      });
+      if (status === "safe") status = "watch";
     }
 
     items.push({
@@ -638,9 +711,11 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const mxidAge = s.max_mxid_age ?? null;
 
     if (pgMajor >= 19) {
+      const unmeasured = membersBytes === null && mxidAge === null;
       const mxidWrapRisk = mxidAge !== null && mxidAge >= 1_000_000_000;
-      const mxidStatus: ItemStatus =
-        mxidAge !== null && mxidAge >= 1_600_000_000
+      const mxidStatus: ItemStatus = unmeasured
+        ? "unknown"
+        : mxidAge !== null && mxidAge >= 1_600_000_000
           ? "critical"
           : mxidWrapRisk
             ? "warning"
@@ -656,9 +731,11 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
         current_value: membersBytes,
         limit_value: null,
         utilization_pct: null,
-        summary: mxidWrapRisk
-          ? `PG19 64-bit MultiXactOffset eliminates member-space exhaustion, but 32-bit MultiXactId age is ${(mxidAge! / 1e6).toFixed(0)}M (requires vacuum freezing).`
-          : "PG19 64-bit MultiXactOffset eliminates the 4B member-space exhaustion wall (32-bit MultiXactId wraparound still requires normal vacuum freezing).",
+        summary: unmeasured
+          ? "MultiXact metrics not available on current monitoring stack (20 GiB member wall is eliminated in PG19; 32-bit MXID wrap remains)."
+          : mxidWrapRisk
+            ? `PG19 64-bit MultiXactOffset eliminates member-space exhaustion, but 32-bit MultiXactId age is ${(mxidAge! / 1e6).toFixed(0)}M (requires vacuum freezing).`
+            : "PG19 64-bit MultiXactOffset eliminates the 4B member-space exhaustion wall (32-bit MultiXactId wraparound still requires normal vacuum freezing).",
         forecast: null,
         precursors: [],
         evidence: { members_bytes: membersBytes, max_mxid_age: mxidAge },
@@ -678,6 +755,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             sinceTs,
             aggregation: "last",
             granularity: "auto",
+            metricClass: "acute_burn",
+            checkId: "W5",
             minHoursForForecast: 24,
             minDaysForForecast: 7,
             includeConePoints: includeCone,
@@ -745,7 +824,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   {
     const meta = CATALOG.W6_max_connections;
     const maxConn = cfg.max_connections ?? null;
-    const reserved = (cfg.reserved_connections ?? 0) + (cfg.superuser_reserved_connections ?? 3);
+    const reserved =
+      (pgMajor >= 16 ? (cfg.reserved_connections ?? 0) : 0) + (cfg.superuser_reserved_connections ?? 3);
     const ceiling = maxConn !== null ? Math.max(1, maxConn - reserved) : null;
     const current = s.total_connections ?? null;
     const util = pct(current, ceiling);
@@ -756,7 +836,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
             softLimit: Math.round(ceiling * 0.8),
             sinceTs,
             aggregation: "max",
-            minDaysForForecast: 21,
+            metricClass: "periodic_load",
+            checkId: "W6",
+            minDaysForForecast: 28,
             includeConePoints: includeCone,
           })
         : null;
@@ -895,17 +977,26 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const freeBytes = s.host_disk_free_bytes ?? null;
     const slotLag = s.max_slot_wal_lag_bytes ?? 0;
     const inactiveSlots = s.inactive_replication_slots ?? 0;
-    const maxKeep = cfg.max_slot_wal_keep_size_bytes ?? -1;
+    // Missing setting stays null ("unknown") and never triggers the unlimited (-1) guard; 0 invalidates slots immediately.
+    const maxKeep = cfg.max_slot_wal_keep_size_bytes ?? null;
 
     const effectiveLimit = freeBytes !== null && walBytes !== null ? freeBytes + walBytes : null;
     const util = pct(walBytes, effectiveLimit);
+    // Opt in to changepoint slicing (dropRatioThreshold: 0.45) for W9: clearing an inactive
+    // replication slot drops pg_wal >=45% for 3+ days. forecast.ts enforces
+    // minPostResetSamples: 3 and reboundLookahead: 2 on the daily max series, so 2-day
+    // Sat-Sun weekend dips never slice the regime.
     const forecast =
       effectiveLimit && ts.pg_wal_bytes?.length
         ? forecastTimeToLimit(ts.pg_wal_bytes, {
             limit: effectiveLimit,
             sinceTs,
             aggregation: "max",
+            detectChangepoint: true,
+            dropRatioThreshold: 0.45,
             granularity: "auto",
+            metricClass: "acute_burn",
+            checkId: "W9",
             minHoursForForecast: 6,
             minDaysForForecast: 3,
             includeConePoints: includeCone,
@@ -921,17 +1012,17 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       },
       {
         name: "max_slot_wal_keep_size guard",
-        current: maxKeep > 0 ? formatGiB(maxKeep) : "unlimited (-1)",
+        current: maxKeep === null ? "unknown" : maxKeep < 0 ? "unlimited (-1)" : formatGiB(maxKeep),
         threshold: "configured",
-        triggered: maxKeep <= 0 && (inactiveSlots > 0 || slotLag > 10 * GIB),
+        triggered: maxKeep !== null && maxKeep < 0 && (inactiveSlots > 0 || slotLag > 10 * GIB),
       },
     ];
 
     let status: ItemStatus =
       util !== null ? statusFromRunwayAndPct(util, forecast, 30, 50) : walBytes !== null ? "safe" : "unknown";
-    if (inactiveSlots > 0 && slotLag > 10 * GIB) status = "critical";
-    else if (inactiveSlots > 0 && status === "safe") status = "warning";
-    else if ((s.archive_wal_files_behind ?? 0) > 100 && status === "safe") status = "warning";
+    if (inactiveSlots > 0 && slotLag > 10 * GIB && status !== "firing") status = "critical";
+    else if (inactiveSlots > 0 && (status === "safe" || status === "watch")) status = "warning";
+    else if ((s.archive_wal_files_behind ?? 0) > 100 && (status === "safe" || status === "watch")) status = "warning";
 
     items.push({
       id: meta.id,
@@ -1023,22 +1114,26 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           softLimit,
           sinceTs,
           aggregation: "last",
+          metricClass: "cumulative_wall",
+          checkId: "W11",
           minDaysForForecast: 14,
           includeConePoints: includeCone,
         })
       : null;
 
-    let status: ItemStatus = "unknown";
+    const warnPct = (1_000_000_000 / TOAST_OID_MAX) * 100;
+    const critPct = (3_000_000_000 / TOAST_OID_MAX) * 100;
+    let status: ItemStatus = statusFromRunwayAndPct(util, forecast, warnPct, critPct);
+    const elevate = (candidate: ItemStatus) => {
+      if (status === "unknown" || STATUS_RANK[candidate] < STATUS_RANK[status]) {
+        status = candidate;
+      }
+    };
     if ((oidGenAas ?? 0) >= 0.5 || (toastTuples !== null && toastTuples >= 3_000_000_000)) {
-      status = "critical";
+      elevate("critical");
     } else if (toastTuples !== null) {
-      if (toastTuples >= 1_000_000_000) status = "warning";
-      else if (toastTuples >= 100_000_000) status = "watch";
-      else status = "safe";
-    }
-    const runwayStatus = statusFromRunwayAndPct(util, forecast, 70, 85);
-    if (STATUS_RANK[runwayStatus] < STATUS_RANK[status]) {
-      status = runwayStatus;
+      if (toastTuples >= 1_000_000_000) elevate("warning");
+      else if (toastTuples >= 100_000_000) elevate("watch");
     }
 
     const precursors: PrecursorSignal[] = [];
@@ -1349,6 +1444,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
               softLimit: sharedBuf ?? Math.round(ramLimit * 0.75),
               sinceTs,
               aggregation: "last",
+              metricClass: "cumulative_wall",
+              checkId: "C4",
               minDaysForForecast: 14,
               includeConePoints: includeCone,
             })
@@ -1564,7 +1661,9 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
           limit: 85,
           sinceTs,
           aggregation: "max",
-          minDaysForForecast: 21,
+          metricClass: "periodic_load",
+          checkId: "C8",
+          minDaysForForecast: 28,
           includeConePoints: includeCone,
         })
       : null;
@@ -1663,12 +1762,109 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const active = s.autovacuum_active_workers ?? null;
     const maxW = s.autovacuum_max_workers ?? null;
     const blocked = s.autovacuum_blocked_count ?? 0;
+    const blockedMaxWaitSec = s.autovacuum_blocked_max_wait_sec ?? null;
     const overdue = s.autovacuum_max_overdue_factor ?? null;
+    const aggr7dHours = s.aggressive_autovacuum_7d_hours ?? null;
+    const aggrMaxRunHours = s.aggressive_autovacuum_max_run_hours ?? null;
+    const aggrPhase3Share = s.aggressive_autovacuum_phase3_share ?? null;
+    const aggrActiveHours = s.aggressive_autovacuum_active_hours ?? null;
+    const xidAge = s.max_xid_age ?? null;
     const util = pct(active, maxW);
 
-    let status = statusFromRunwayAndPct(util, null, 75, 95);
-    if (blocked > 0 && status === "safe") status = "warning";
-    if ((overdue ?? 0) >= 5 && status === "safe") status = "warning";
+    const hasAnySignal =
+      util !== null ||
+      s.autovacuum_blocked_count != null ||
+      blockedMaxWaitSec !== null ||
+      overdue !== null ||
+      aggr7dHours !== null ||
+      aggrMaxRunHours !== null ||
+      aggrActiveHours !== null;
+
+    let status: ItemStatus = "unknown";
+    if (hasAnySignal) {
+      const isFiring =
+        (util !== null && util >= 98) ||
+        (active !== null && maxW !== null && maxW > 0 && active >= maxW && (overdue ?? 0) >= 5) ||
+        (blockedMaxWaitSec ?? 0) >= 300;
+      const isCritical =
+        (util !== null && util >= 95) ||
+        ((aggrMaxRunHours ?? 0) >= 12 &&
+          ((util ?? 0) >= 50 ||
+            (overdue ?? 0) >= 3 ||
+            (xidAge ?? 0) >= 500_000_000 ||
+            blocked > 0 ||
+            ((aggr7dHours ?? 0) >= 48 && (aggrPhase3Share ?? 0) >= 0.65))) ||
+        ((aggrActiveHours ?? 0) >= 6 &&
+          (aggrPhase3Share ?? 0) >= 0.8 &&
+          (aggr7dHours ?? 0) >= 24);
+      const isWarning =
+        (util !== null && util >= 75) ||
+        blocked > 0 ||
+        (overdue ?? 0) >= 5 ||
+        (aggr7dHours ?? 0) >= 24 ||
+        ((aggrMaxRunHours ?? 0) >= 4 && (aggrPhase3Share ?? 0) >= 0.7);
+      const isWatch =
+        (util !== null && util >= 75 * 0.7) ||
+        (aggr7dHours ?? 0) >= 6 ||
+        ((aggrPhase3Share ?? 0) >= 0.7 && (aggr7dHours ?? 0) >= 2);
+
+      if (isFiring) status = "firing";
+      else if (isCritical) status = "critical";
+      else if (isWarning) status = "warning";
+      else if (isWatch) status = "watch";
+      else status = "safe";
+    }
+
+    const precursors: PrecursorSignal[] = [];
+    if (blocked > 0 || (blockedMaxWaitSec !== null && blockedMaxWaitSec > 0)) {
+      precursors.push({
+        name: "Blocked autovacuum workers",
+        current:
+          blockedMaxWaitSec !== null && blockedMaxWaitSec > 0
+            ? `${blocked} (max ${Math.round(blockedMaxWaitSec)}s)`
+            : blocked,
+        threshold: blockedMaxWaitSec !== null && blockedMaxWaitSec >= 300 ? ">= 1 (firing >= 300s)" : 1,
+        triggered: blocked > 0 || (blockedMaxWaitSec ?? 0) >= 300,
+      });
+    }
+    if (overdue !== null) {
+      precursors.push({
+        name: "Max autovacuum overdue factor",
+        current: Number(overdue.toFixed(1)),
+        threshold: 5,
+        triggered: overdue >= 5,
+      });
+    }
+    if (aggr7dHours !== null && aggr7dHours > 0) {
+      precursors.push({
+        name: "Aggressive autovacuum (7d)",
+        current: `${Number(aggr7dHours.toFixed(1))}h`,
+        threshold: "6h (watch) / 24h (warning)",
+        triggered: aggr7dHours >= 6,
+      });
+    }
+    if (aggrMaxRunHours !== null && aggrMaxRunHours > 0) {
+      precursors.push({
+        name: "Longest aggressive autovacuum run",
+        current: `${Number(aggrMaxRunHours.toFixed(1))}h`,
+        threshold: "4h (with Phase 3) / 12h",
+        triggered:
+          aggrMaxRunHours >= 12 || (aggrMaxRunHours >= 4 && (aggrPhase3Share ?? 0) >= 0.7),
+      });
+    }
+    if (aggrPhase3Share !== null && (aggr7dHours ?? 0) > 0) {
+      precursors.push({
+        name: "Phase 3 index-vacuum share",
+        current: `${Math.round(aggrPhase3Share * 100)}%`,
+        threshold: "70%",
+        triggered: aggrPhase3Share >= 0.7 && (aggr7dHours ?? 0) >= 2,
+      });
+    }
+
+    const aggrSummarySuffix =
+      aggr7dHours !== null && aggr7dHours > 0
+        ? ` Aggressive autovacuum ran ${aggr7dHours.toFixed(1)}h over 7d (max run ${aggrMaxRunHours !== null ? `${aggrMaxRunHours.toFixed(1)}h` : "n/a"}${aggrPhase3Share !== null ? `, Phase 3 ${Math.round(aggrPhase3Share * 100)}%` : ""}).`
+        : "";
 
     items.push({
       id: meta.id,
@@ -1683,23 +1879,39 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       utilization_pct: util,
       summary:
         active !== null && maxW !== null
-          ? `${active}/${maxW} autovacuum workers active (${util}%), ${blocked} blocked, max overdue factor=${overdue?.toFixed(1) ?? "n/a"}.`
-          : "Autovacuum worker metrics not available.",
+          ? `${active}/${maxW} autovacuum workers active (${util}%), ${blocked} blocked${blockedMaxWaitSec ? ` (max ${Math.round(blockedMaxWaitSec)}s)` : ""}, max overdue factor=${overdue?.toFixed(1) ?? "n/a"}.${aggrSummarySuffix}`
+          : hasAnySignal
+            ? status === "safe"
+              ? `Autovacuum telemetry snapshot: ${blocked} blocked${blockedMaxWaitSec ? ` (max ${Math.round(blockedMaxWaitSec)}s)` : ""}, max overdue factor=${overdue?.toFixed(1) ?? "n/a"}.${aggrSummarySuffix}`
+              : `Autovacuum pressure detected: ${blocked} blocked${blockedMaxWaitSec ? ` (max ${Math.round(blockedMaxWaitSec)}s)` : ""}, max overdue factor=${overdue?.toFixed(1) ?? "n/a"}.${aggrSummarySuffix}`
+            : "Autovacuum worker metrics not available.",
       // Autovacuum saturation is a worker-pool queueing cliff, not linear multi-year drift.
       forecast: null,
-      precursors: [
-        ...(blocked > 0
-          ? [{ name: "Blocked autovacuum workers", current: blocked, threshold: 1, triggered: true }]
-          : []),
-      ],
-      evidence: { active_workers: active, max_workers: maxW, blocked_count: blocked, max_overdue_factor: overdue },
+      precursors,
+      evidence: {
+        active_workers: active,
+        max_workers: maxW,
+        blocked_count: blocked,
+        blocked_max_wait_sec: blockedMaxWaitSec,
+        max_overdue_factor: overdue,
+        aggressive_autovacuum_7d_hours: aggr7dHours,
+        aggressive_autovacuum_max_run_hours: aggrMaxRunHours,
+        aggressive_autovacuum_phase3_share: aggrPhase3Share,
+        aggressive_autovacuum_active_hours: aggrActiveHours,
+      },
       reclaim_simulation: null,
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
-        "Raise autovacuum_vacuum_cost_limit (and/or lower cost_delay) before adding more workers.",
+        "Drop unused and duplicate indexes on large tables to shorten Phase 3 index-vacuum scans during aggressive autovacuum.",
+        pgMajor >= 16
+          ? "Raise autovacuum_vacuum_cost_limit and vacuum_buffer_usage_limit (e.g. 64 MiB to 256 MiB on large-index tables) before adding more workers."
+          : "Raise autovacuum_vacuum_cost_limit before adding more workers.",
+        pgMajor >= 17
+          ? "Increase autovacuum_work_mem (Postgres 17+ TidStore radix tree removes the 1 GiB dead-TID cap) to reduce repeated index-vacuum passes."
+          : "Increase autovacuum_work_mem (capped at 1 GiB per worker on Postgres 16 and earlier; falls back to maintenance_work_mem when -1) to reduce repeated index-vacuum passes.",
         pgMajor >= 18
-          ? "Use PG18 autovacuum_worker_slots to scale worker count without restarting."
-          : "Increase autovacuum_max_workers on large multi-table databases.",
+          ? "Set autovacuum_worker_slots (restart-time ceiling) so autovacuum_max_workers can be adjusted online via reload up to autovacuum_worker_slots."
+          : "Increase autovacuum_max_workers on large multi-table databases once I/O headroom allows.",
       ],
     });
   }
@@ -1711,14 +1923,50 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const meta = CATALOG.C11_lock_timeout_pileup;
     const lockT = cfg.lock_timeout_ms ?? null;
     const deadT = cfg.deadlock_timeout_ms ?? null;
-    const tieBug = lockT !== null && deadT !== null && lockT > 0 && lockT === deadT;
+    const blocksAutovacCancel = lockT !== null && deadT !== null && lockT > 0 && lockT <= deadT;
+    const isExactTie = lockT !== null && deadT !== null && lockT > 0 && lockT === deadT;
     const lockRelAas = s.wait_lock_relation_aas ?? null;
+    const ddlBlockedActiveMs = s.autovacuum_ddl_blocked_active_ms ?? null;
+    const ddlBlockedActiveMode = s.autovacuum_ddl_blocked_active_mode ?? null;
+    const ddlBlockedMax7dMs = s.autovacuum_ddl_blocked_max_7d_ms ?? null;
+
+    const activeBlockingDdl =
+      ddlBlockedActiveMs !== null &&
+      ddlBlockedActiveMs >= 600_000 &&
+      (ddlBlockedActiveMode === null ||
+        SHARE_UPDATE_EXCLUSIVE_CONFLICTS.has(ddlBlockedActiveMode));
+    const recentBlockingDdl7d = ddlBlockedMax7dMs !== null && ddlBlockedMax7dMs >= 600_000;
 
     let status: ItemStatus = "unknown";
-    if ((lockRelAas ?? 0) >= 2.0) status = "firing";
-    else if (tieBug) status = "armed";
-    else if (lockT === 0) status = "watch";
+    if ((lockRelAas ?? 0) >= 2.0 || activeBlockingDdl) status = "firing";
+    else if (blocksAutovacCancel) status = "armed";
+    else if (lockT === 0 || recentBlockingDdl7d) status = "watch";
     else if (lockT !== null && deadT !== null) status = "safe";
+    else if (ddlBlockedActiveMs !== null || ddlBlockedMax7dMs !== null) status = "safe";
+
+    const precursors: PrecursorSignal[] = [];
+    if (blocksAutovacCancel) {
+      precursors.push({
+        name: "lock_timeout <= deadlock_timeout (autovacuum cancel blocked)",
+        current: `${lockT}ms ${isExactTie ? "==" : "<"} ${deadT}ms`,
+        threshold: "lock_timeout > deadlock_timeout",
+        triggered: true,
+      });
+    }
+    if (activeBlockingDdl || recentBlockingDdl7d) {
+      const peakMs = Math.max(activeBlockingDdl ? ddlBlockedActiveMs! : 0, ddlBlockedMax7dMs ?? 0);
+      precursors.push({
+        name: "Autovacuum-blocked DDL/REINDEX wait",
+        current: formatWaitDurationMs(peakMs),
+        threshold: "10m",
+        triggered: true,
+        detail: activeBlockingDdl
+          ? `Active ${ddlBlockedActiveMode ?? "DDL"} wait (${Math.round(ddlBlockedActiveMs! / 1000)}s) behind autovacuum ShareUpdateExclusiveLock`
+          : `Max 7d wait (${Math.round(ddlBlockedMax7dMs! / 1000)}s) behind autovacuum ShareUpdateExclusiveLock`,
+      });
+    }
+
+    const fmtTimeoutMs = (v: number | null): string => (v !== null ? `${v}ms` : "n/a");
 
     items.push({
       id: meta.id,
@@ -1731,29 +1979,32 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       current_value: lockT,
       limit_value: deadT,
       utilization_pct: null,
-      summary: tieBug
-        ? `Hazard: lock_timeout (${lockT}ms) == deadlock_timeout (${deadT}ms) — DDL aborts BEFORE canceling regular autovacuum!`
-        : lockT === 0
-          ? `lock_timeout is 0 (disabled) while deadlock_timeout=${deadT ?? "n/a"}ms — blocked ACCESS EXCLUSIVE DDL can cause O(T^2) OLTP pileup.`
-          : lockT !== null
-            ? `lock_timeout=${lockT}ms, deadlock_timeout=${deadT ?? "n/a"}ms.`
-            : "lock_timeout / deadlock_timeout settings not available.",
+      summary: activeBlockingDdl
+        ? `Active DDL/REINDEX (${ddlBlockedActiveMode ?? "exclusive lock"}) blocked ${formatWaitDurationMs(ddlBlockedActiveMs!)} behind autovacuum ShareUpdateExclusiveLock.`
+        : blocksAutovacCancel
+          ? `Hazard: lock_timeout (${lockT}ms) ${isExactTie ? "==" : "<"} deadlock_timeout (${deadT}ms) -- DDL aborts BEFORE canceling regular autovacuum!`
+          : recentBlockingDdl7d
+            ? `DDL/REINDEX waited ${formatWaitDurationMs(ddlBlockedMax7dMs!)} behind autovacuum in the last 7d (lock_timeout=${fmtTimeoutMs(lockT)}, deadlock_timeout=${fmtTimeoutMs(deadT)}).`
+            : lockT === 0
+              ? `lock_timeout is 0 (disabled) while deadlock_timeout=${fmtTimeoutMs(deadT)} -- blocked ACCESS EXCLUSIVE DDL can cause O(T^2) OLTP pileup.`
+              : lockT !== null
+                ? `lock_timeout=${fmtTimeoutMs(lockT)}, deadlock_timeout=${fmtTimeoutMs(deadT)}.`
+                : "lock_timeout / deadlock_timeout settings not available.",
       forecast: null,
-      precursors: tieBug
-        ? [
-            {
-              name: "lock_timeout == deadlock_timeout tie-breaker",
-              current: `${lockT}ms == ${deadT}ms`,
-              threshold: "lock_timeout != deadlock_timeout",
-              triggered: true,
-            },
-          ]
-        : [],
-      evidence: { lock_timeout_ms: lockT, deadlock_timeout_ms: deadT, wait_lock_relation_aas: lockRelAas },
+      precursors,
+      evidence: {
+        lock_timeout_ms: lockT,
+        deadlock_timeout_ms: deadT,
+        wait_lock_relation_aas: lockRelAas,
+        autovacuum_ddl_blocked_active_ms: ddlBlockedActiveMs,
+        autovacuum_ddl_blocked_active_mode: ddlBlockedActiveMode,
+        autovacuum_ddl_blocked_max_7d_ms: ddlBlockedMax7dMs,
+      },
       reclaim_simulation: null,
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
-        "Never set lock_timeout equal to deadlock_timeout; use e.g. lock_timeout = 2s–3s with deadlock_timeout = 1s (with retry loop) so regular autovacuum gets canceled cleanly.",
+        "Never set lock_timeout <= deadlock_timeout; use e.g. lock_timeout = 2s-3s with deadlock_timeout = 1s (with retry loop) so regular autovacuum gets canceled cleanly.",
+        "Avoid running DDL or REINDEX during anti-wraparound autovacuum, because Postgres does not auto-cancel wraparound vacuum.",
         "Never run DDL without a low lock_timeout on busy tables.",
       ],
     });
@@ -1778,7 +2029,7 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const util = pct(worstCaseRam, totalRam);
 
     let status = statusFromRunwayAndPct(util, null, 75, 95);
-    if ((swapUsed ?? 0) > 256 * 1024 ** 2 && status === "safe") status = "warning";
+    if ((swapUsed ?? 0) > 256 * 1024 ** 2 && (status === "safe" || status === "watch" || status === "unknown")) status = "warning";
 
     items.push({
       id: meta.id,
@@ -1825,12 +2076,79 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     const meta = CATALOG.C13_wal_insert_checkpoint;
     const walAas = s.wait_wal_insert_aas ?? null;
     const reqRatio = s.checkpoint_requested_ratio ?? null;
+    const waitForecast = buildWaitAasForecast(ts.wait_wal_insert_aas_daily_peak, walAas);
+    const validDailyPeaks = (ts.wait_wal_insert_aas_daily_peak ?? [])
+      .filter((p) => Number.isFinite(p.ts) && Number.isFinite(p.value) && (sinceTs === null || p.ts >= sinceTs))
+      .sort((a, b) => a.ts - b.ts);
+    const observedPts = waitForecast.forecast?.observed_points;
+    const latestPeakAas: number | null =
+      observedPts && observedPts.length > 0
+        ? observedPts[observedPts.length - 1].value
+        : validDailyPeaks.length > 0
+          ? validDailyPeaks[validDailyPeaks.length - 1].value
+          : null;
+    const maxPeakAas: number | null =
+      validDailyPeaks.length > 0
+        ? validDailyPeaks.reduce((m, p) => (p.value > m ? p.value : m), validDailyPeaks[0].value)
+        : observedPts && observedPts.length > 0
+          ? observedPts.reduce((m, p) => (p.value > m ? p.value : m), observedPts[0].value)
+          : null;
+    const effectivePeakAas: number | null =
+      walAas !== null || latestPeakAas !== null
+        ? Math.max(walAas ?? 0, latestPeakAas ?? 0)
+        : null;
 
     let status: ItemStatus = "unknown";
-    if ((walAas ?? 0) >= 2.0) status = "firing";
-    else if ((walAas ?? 0) >= 0.5 || (reqRatio ?? 0) >= 0.5) status = "warning";
+    if (effectivePeakAas !== null && effectivePeakAas >= 2.0) status = "firing";
+    else if ((effectivePeakAas ?? 0) >= 0.5 || (reqRatio ?? 0) >= 0.5) status = "warning";
     else if ((reqRatio ?? 0) >= 0.2) status = "watch";
-    else if (walAas !== null || reqRatio !== null) status = "safe";
+    else if (effectivePeakAas !== null || reqRatio !== null) status = "safe";
+
+    const utilizationPct =
+      vcpus && effectivePeakAas !== null && effectivePeakAas >= 0.5
+        ? pct(effectivePeakAas, vcpus)
+        : reqRatio !== null
+          ? Number((reqRatio * 100).toFixed(1))
+          : null;
+
+    let summary: string;
+    if (status === "unknown") {
+      summary = "WALInsert/WALWrite/WALBufMapping wait events / checkpointer requested ratio not available.";
+    } else if (effectivePeakAas !== null && (walAas === null || effectivePeakAas > walAas + 1e-6)) {
+      const detailParts: string[] = [];
+      if (walAas !== null) detailParts.push(`last 3h=${walAas.toFixed(2)}`);
+      if (maxPeakAas !== null && maxPeakAas > effectivePeakAas) {
+        const spanDays =
+          waitForecast.forecast && waitForecast.forecast.history_days >= 1
+            ? Math.round(waitForecast.forecast.history_days)
+            : null;
+        detailParts.push(`${spanDays ? `${spanDays}d` : "window"} max=${maxPeakAas.toFixed(1)}`);
+      }
+      const detailCore = detailParts.join(", ");
+      const detailSuffix = vcpus ? `${detailCore ? " " : ""}vs ${vcpus} vCPUs` : "";
+      const detailParen = detailCore || detailSuffix ? ` (${detailCore}${detailSuffix})` : "";
+      summary = `LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=${effectivePeakAas.toFixed(2)}${detailParen}; requested checkpoint share=${reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a"}.`;
+    } else {
+      summary = `Requested checkpoint share=${reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a"}, LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=${effectivePeakAas !== null ? `${effectivePeakAas.toFixed(2)}${vcpus ? ` vs ${vcpus} vCPUs` : ""}` : "n/a"}.`;
+    }
+
+    const precursors: PrecursorSignal[] =
+      status === "unknown"
+        ? []
+        : [
+            {
+              name: "LWLock:WALInsert/WALWrite/WALBufMapping peak AAS",
+              current: effectivePeakAas !== null ? Number(effectivePeakAas.toFixed(2)) : "n/a",
+              threshold: 0.5,
+              triggered: (effectivePeakAas ?? 0) >= 0.5,
+            },
+            {
+              name: "Requested checkpoint share",
+              current: reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a",
+              threshold: "50%",
+              triggered: (reqRatio ?? 0) >= 0.5,
+            },
+          ];
 
     items.push({
       id: meta.id,
@@ -1842,14 +2160,16 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
       unit: meta.unit,
       current_value: reqRatio,
       limit_value: 1,
-      utilization_pct: reqRatio !== null ? Number((reqRatio * 100).toFixed(1)) : null,
-      summary:
-        status === "unknown"
-          ? "WALInsert/WALWrite/WALBufMapping wait events / checkpointer requested ratio not available."
-          : `Requested checkpoint share=${reqRatio !== null ? `${(reqRatio * 100).toFixed(1)}%` : "n/a"}, LWLock:WALInsert/WALWrite/WALBufMapping peak AAS=${walAas?.toFixed(2) ?? "n/a"}.`,
-      ...buildWaitAasForecast(ts.wait_wal_insert_aas_daily_peak, walAas),
-      precursors: [],
-      evidence: { wait_wal_insert_aas: walAas, checkpoint_requested_ratio: reqRatio },
+      utilization_pct: utilizationPct,
+      summary,
+      ...waitForecast,
+      precursors,
+      evidence: {
+        wait_wal_insert_aas: walAas,
+        wait_wal_insert_aas_latest_daily_peak: latestPeakAas,
+        wait_wal_insert_aas_max_daily_peak: maxPeakAas,
+        checkpoint_requested_ratio: reqRatio,
+      },
       reclaim_simulation: null,
       version_insight: meta.buildVersionInsight(pgMajor),
       remediation: [
@@ -1918,17 +2238,23 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
     }
   }
 
-  // Sort by urgency rank, then soonest breach p50, then highest utilization
+  // Sort by urgency rank, then soonest active breach p50, then highest utilization
   items.sort((a, b) => {
     const rDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
     if (rDiff !== 0) return rDiff;
-    const aDays = a.forecast?.days_to_limit_p50 ?? Number.POSITIVE_INFINITY;
-    const bDays = b.forecast?.days_to_limit_p50 ?? Number.POSITIVE_INFINITY;
+    const aDays =
+      a.forecast && !isRunwaySuppressedByCap(a.forecast)
+        ? (a.forecast.days_to_limit_p50 ?? Number.POSITIVE_INFINITY)
+        : Number.POSITIVE_INFINITY;
+    const bDays =
+      b.forecast && !isRunwaySuppressedByCap(b.forecast)
+        ? (b.forecast.days_to_limit_p50 ?? Number.POSITIVE_INFINITY)
+        : Number.POSITIVE_INFINITY;
     if (aDays !== bDays) return aDays - bDays;
     return (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1);
   });
 
-  // Compute summary
+  // Compute summary (exclude non-imminent calendar_capped checks from soonest_breach_id)
   let soonestId: string | null = null;
   let soonestDays: number | null = null;
   const counts: Record<ItemStatus, number> = {
@@ -1942,7 +2268,8 @@ export function evaluateCliffsAndWalls(input: CliffsEvaluationInput): CliffsRepo
   };
   for (const item of items) {
     counts[item.status]++;
-    const d = item.forecast?.days_to_limit_p50 ?? null;
+    const f = item.forecast;
+    const d = f && !isRunwaySuppressedByCap(f) ? (f.days_to_limit_p50 ?? null) : null;
     if (d !== null && d < 3650 && (soonestDays === null || d < soonestDays)) {
       soonestDays = d;
       soonestId = item.id;

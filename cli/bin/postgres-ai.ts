@@ -78,19 +78,9 @@ import {
   resolveMonitoringInstanceId,
   runLocalSql,
 } from "../lib/instance-query";
-import {
-  collectDirectCliffsReport,
-  collectMonitoringCliffsReport,
-  evaluateCliffsAndWalls,
-  getCliffsFixture,
-  listCliffsFixtures,
-  parseAsOfTimestamp,
-  renderCliffInspect,
-  renderCliffsReport,
-  renderUpgradeSimulation,
-  simulateUpgrade,
-  type CloudPlatform,
-  type MonitoringCliffsReport,
+import type {
+  CloudPlatform,
+  MonitoringCliffsReport,
 } from "../lib/cliffs";
 import {
   fetchMonitoringDashboard,
@@ -5253,6 +5243,18 @@ async function runConnect(urlArg: string | undefined, opts: ConnectOpts) {
   }
 }
 
+function cliffsErrorExitCode(err: unknown): number {
+  if (
+    err &&
+    typeof err === "object" &&
+    "exitCode" in err &&
+    typeof (err as { exitCode?: unknown }).exitCode === "number"
+  ) {
+    return (err as { exitCode: number }).exitCode;
+  }
+  return 1;
+}
+
 // Monitoring services management
 const cliffsCmd = withOrgOptions(program.command("cliffs"))
   .enablePositionalOptions()
@@ -5284,6 +5286,16 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
     json?: boolean;
   }) => {
     try {
+      const {
+        collectDirectCliffsReport,
+        collectMonitoringCliffsReport,
+        evaluateCliffsAndWalls,
+        getCliffsFixture,
+        listCliffsFixtures,
+        parseAsOfTimestamp,
+        renderCliffsReport,
+        withCliAbortSignal,
+      } = await import("../lib/cliffs");
       if (opts.listFixtures) {
         const fixtures = listCliffsFixtures();
         if (opts.json) {
@@ -5372,19 +5384,22 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
           process.exitCode = 1;
           return;
         }
-        report = await collectMonitoringCliffsReport({
-          apiKey,
-          apiBaseUrl,
-          project: opts.project,
-          instanceId,
-          orgId: configOrgIdForBody(apiKey, cfg.orgId),
-          historyDays: Number(opts.days ?? 30) || 30,
-          sinceTs,
-          asOf: asOfMs,
-          platform,
-          storageLimitOverrideBytes,
-          includeConePoints: Boolean(opts.json),
-        });
+        report = await withCliAbortSignal((signal) =>
+          collectMonitoringCliffsReport({
+            apiKey,
+            apiBaseUrl,
+            project: opts.project,
+            instanceId,
+            orgId: configOrgIdForBody(apiKey, cfg.orgId),
+            historyDays: Number(opts.days ?? 30) || 30,
+            sinceTs,
+            asOf: asOfMs,
+            platform,
+            storageLimitOverrideBytes,
+            includeConePoints: Boolean(opts.json),
+            signal,
+          }),
+        );
       }
 
       if (report.warnings && report.warnings.length > 0) {
@@ -5400,7 +5415,7 @@ const cliffsCmd = withOrgOptions(program.command("cliffs"))
       }
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+      process.exitCode = cliffsErrorExitCode(err);
     }
   });
 
@@ -5426,6 +5441,15 @@ withOrgOptions(cliffsCmd.command("inspect"))
     json?: boolean;
   }) => {
     try {
+      const {
+        collectDirectCliffsReport,
+        collectMonitoringCliffsReport,
+        evaluateCliffsAndWalls,
+        getCliffsFixture,
+        parseAsOfTimestamp,
+        renderCliffInspect,
+        withCliAbortSignal,
+      } = await import("../lib/cliffs");
       const VALID_CLIFFS_PLATFORMS = new Set<CloudPlatform>([
         "aws_rds",
         "aws_aurora",
@@ -5489,17 +5513,20 @@ withOrgOptions(cliffsCmd.command("inspect"))
           process.exitCode = 1;
           return;
         }
-        report = await collectMonitoringCliffsReport({
-          apiKey,
-          apiBaseUrl,
-          project,
-          instanceId,
-          orgId: configOrgIdForBody(apiKey, cfg.orgId),
-          historyDays: daysVal,
-          asOf: asOfMs,
-          platform,
-          includeConePoints: true,
-        });
+        report = await withCliAbortSignal((signal) =>
+          collectMonitoringCliffsReport({
+            apiKey,
+            apiBaseUrl,
+            project,
+            instanceId,
+            orgId: configOrgIdForBody(apiKey, cfg.orgId),
+            historyDays: daysVal,
+            asOf: asOfMs,
+            platform,
+            includeConePoints: true,
+            signal,
+          }),
+        );
       }
       if (report.warnings && report.warnings.length > 0) {
         for (const w of report.warnings) {
@@ -5540,7 +5567,7 @@ withOrgOptions(cliffsCmd.command("inspect"))
       }
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+      process.exitCode = cliffsErrorExitCode(err);
     }
   });
 
@@ -5565,6 +5592,16 @@ withOrgOptions(cliffsCmd.command("simulate"))
     json?: boolean;
   }) => {
     try {
+      const {
+        collectDirectCliffsReport,
+        collectMonitoringCliffsReport,
+        evaluateCliffsAndWalls,
+        getCliffsFixture,
+        parseAsOfTimestamp,
+        renderUpgradeSimulation,
+        simulateUpgrade,
+        withCliAbortSignal,
+      } = await import("../lib/cliffs");
       const targetPg = Number(opts.upgradeTo.replace(/^pg/i, ""));
       if (!Number.isInteger(targetPg) || targetPg < 14 || targetPg > 25) {
         console.error(`Invalid --upgrade-to '${opts.upgradeTo}'. Expected an integer PG major version like 18 or 19.`);
@@ -5620,16 +5657,19 @@ withOrgOptions(cliffsCmd.command("simulate"))
           process.exitCode = 1;
           return;
         }
-        report = await collectMonitoringCliffsReport({
-          apiKey,
-          apiBaseUrl,
-          project,
-          instanceId,
-          orgId: configOrgIdForBody(apiKey, cfg.orgId),
-          historyDays: 7,
-          sinceTs,
-          asOf: asOfMs,
-        });
+        report = await withCliAbortSignal((signal) =>
+          collectMonitoringCliffsReport({
+            apiKey,
+            apiBaseUrl,
+            project,
+            instanceId,
+            orgId: configOrgIdForBody(apiKey, cfg.orgId),
+            historyDays: 7,
+            sinceTs,
+            asOf: asOfMs,
+            signal,
+          }),
+        );
       }
       if (report.warnings && report.warnings.length > 0) {
         for (const w of report.warnings) {
@@ -5651,7 +5691,7 @@ withOrgOptions(cliffsCmd.command("simulate"))
       }
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+      process.exitCode = cliffsErrorExitCode(err);
     }
   });
 
