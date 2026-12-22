@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring metrics (`mon/metrics.yml`) `pg_class`, `pg_total_relation_size`, `unused_indexes`, `rarely_used_indexes`, `redundant_indexes`, `pg_btree_bloat`, `pg_dead_tuples`, `pg_dead_tuples_keepup` and `pg_autovacuum_relopts` leave out temporary tables, as `table_stats` does. A session that truncated, dropped or reindexed a temporary table in a long transaction kept it locked, so these metrics could hit the lock timeout; on a database with such jobs always running, the first two never got a value (postgres-ai/postgresai#614).
+
 - Monitoring `lock_waits` metric (`mon/metrics.yml`): `pgai cliffs --db` and `pgai-mon` now collect `lock_waits` on Postgres 11–13 with `null::text` query-ID tags (postgres-ai/postgresai#612).
 
 - Supabase host metrics come through the read-only Database Token Access app's token (Analytics: Read) first, via the Management API; the project's secret key is only a fallback. When the token lacks Analytics: Read and the secret key has no data either, the box reports it to the platform, which shows **Allow host metrics** in the Console. Shared-machine (Starter/Growth) tenants get host metrics too (postgres-ai/platform-all#1455).

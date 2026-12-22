@@ -402,6 +402,8 @@ there is no retry polling. Outage recovery still uses the separate `lost` state.
   point. The 30-second jobs that read relation sizes (`pg_class`, `pg_total_relation_size`,
   `db_size`, `table_stats`) hit it while a relation or index they read is held by an
   `ACCESS EXCLUSIVE` lock (most `ALTER TABLE` forms, `TRUNCATE`, `VACUUM FULL`, `REINDEX`).
+  `pg_class`, `pg_total_relation_size` and `table_stats` leave out temporary tables, which
+  sessions often hold so locked for a whole transaction.
   `table_stats` first leaves out a table that is itself so locked, so for that run its totals
   omit it instead of failing; a lock on one of its indexes still cancels it.
   `table_size_detailed` does not read a table with such a lock, granted or queued, on the

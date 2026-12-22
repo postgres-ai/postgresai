@@ -749,8 +749,9 @@ def test_pgwatch_topn_syntax_only_no_other_when_below_cap(
 # applies before ranking — otherwise rows the metric excluded would
 # inflate the view total and the comparison would fail.
 #
-# For pg_total_relation_size: filters relkind = 'r' only.
-# For pg_class: filters non-system schemas + relkind in ('r','i','m','v').
+# For pg_total_relation_size: filters relkind = 'r' + non-temp.
+# For pg_class: filters non-system schemas + relkind in ('r','i','m','v')
+#   + non-temp.
 # For table_size_detailed: filters relkind in ('r','p','m') +
 #   non-system schemas + total_relation_size_b > 0. The metric keeps a table
 #   under an AccessExclusiveLock: in the top 100 with NULL sizes (the
@@ -766,6 +767,7 @@ SOURCE_VIEW_SUM_SQL_267 = {
         select coalesce(sum(pg_total_relation_size(c.oid)), 0)::int8 as bytes
         from pg_class c
         where c.relkind = 'r'
+          and c.relpersistence <> 't'
     """,
     "pg_class": """
         select
@@ -777,6 +779,7 @@ SOURCE_VIEW_SUM_SQL_267 = {
         join pg_namespace n on n.oid = c.relnamespace
         where n.nspname not in ('information_schema', 'pg_catalog')
           and c.relkind in ('r', 'i', 'm', 'v')
+          and c.relpersistence <> 't'
     """,
     "table_size_detailed": """
         with src as (
@@ -1107,3 +1110,79 @@ def test_pgwatch_topn_table_stats_other_bucket_min_max_semantics(
                 f"{exp_val} (delta {actual - exp_val}, tolerance {tol}). "
                 f"A min/max swap would land here."
             )
+
+
+T614_TABLE = (
+    # autovacuum off: the dead-tuple metrics list the table without waiting for statistics
+    "create {kind} table {name} (id int, t text) with (autovacuum_enabled = false)",
+    "insert into {name} select g, md5(g::text) from generate_series(1, 60000) g",
+    "create index {name}_i1 on {name} (t)",
+    "create index {name}_i2 on {name} (t, id) where id > 0",
+    "create index {name}_i3 on {name} (t)",
+    "analyze {name}",
+)
+
+
+@pytest.mark.integration
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize(
+    "lock_sql",
+    ["truncate t614_temp", "reindex index t614_temp_i1", "reindex table t614_temp"],
+)
+@pytest.mark.parametrize(
+    "metric_name",
+    [
+        "pg_class",
+        "pg_total_relation_size",
+        "unused_indexes",
+        "rarely_used_indexes",
+        "redundant_indexes",
+        "pg_btree_bloat",
+        "pg_dead_tuples",
+        "pg_dead_tuples_keepup",
+        "pg_autovacuum_relopts",
+    ],
+)
+def test_size_metrics_ignore_locked_temp_tables_of_other_sessions(
+    postgresql, metric_name, lock_sql
+):
+    """#614: a session that truncates or reindexes its temporary table in an open
+    transaction keeps an ACCESS EXCLUSIVE lock; the metric must neither wait for it
+    nor list the table. Both tables are big enough to pass every metric's filters."""
+    import psycopg
+
+    conn = postgresql
+    conn.autocommit = True
+    cur = conn.cursor()
+    # pg_btree_bloat reads the helper view that prepare-db creates
+    cur.execute("create schema if not exists postgres_ai")
+    cur.execute(
+        "create or replace view postgres_ai.pg_statistic as "
+        "select schemaname, tablename, attname, inherited, null_frac, avg_width from pg_stats"
+    )
+    for q in T614_TABLE:
+        cur.execute(q.format(kind="", name="t614_kept"))
+    sqls = yaml.safe_load(METRICS_YML.read_text())["metrics"][metric_name]["sqls"]
+    major = conn.info.server_version // 10000
+    sql = sqls[max(v for v in sqls if v <= major)]
+    with psycopg.connect(conn.info.dsn) as other:
+        for q in T614_TABLE:
+            other.execute(q.format(kind="temporary", name="t614_temp"))
+        other.commit()
+        other.execute(lock_sql)
+        try:
+            # the lock is real: a size call on that table does time out
+            cur.execute("set lock_timeout = '100ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                cur.execute(
+                    "select pg_total_relation_size(oid) from pg_class where relname = 't614_temp'"
+                )
+            cur.execute(sql.rstrip().rstrip(";"))
+            rows = str(cur.fetchall())
+        finally:
+            other.rollback()
+            cur.execute("reset lock_timeout")
+            cur.execute("drop table t614_kept")
+    assert "t614_temp" not in rows
+    if metric_name != "rarely_used_indexes":  # lists only scanned or over 100 MB indexes
+        assert "t614_kept" in rows, f"{metric_name} did not reach the permanent table"
