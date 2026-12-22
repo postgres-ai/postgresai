@@ -2226,8 +2226,8 @@ metrics:
   pg_class:
     description: >
       Direct access to pg_class system catalog data for all relations
-      (tables, indexes, materialized views, views), bounded to the top
-      100 per database. Adapts the top-N + `'$other$'` bucket pattern
+      (tables, indexes, materialized views, views) except temporary ones,
+      bounded to the top 100 per database. Adapts the top-N + `'$other$'` bucket pattern
       from !262 (which ported it from pgwatch2 PostgresAI edition):
       everything below the cap is summed into a single `'$other$'` row.
       Ranks by `relpages` (catalog-cached page count — O(1) join, cannot
@@ -2259,6 +2259,7 @@ metrics:
           join pg_namespace n on n.oid = c.relnamespace
           where n.nspname not in ('information_schema', 'pg_catalog')
             and c.relkind in ('r', 'i', 'm', 'v')
+            and c.relpersistence <> 't'
         )
         select
           current_database() as tag_datname,
@@ -2657,8 +2658,9 @@ metrics:
     statement_timeout_seconds: 15
   pg_total_relation_size:
     description: >
-      Retrieves per-relation total size (heap + toast + indexes) from
-      `pg_class`, bounded to the top 100 per database. Adapts the top-N
+      Retrieves per-relation total size (heap + toast + indexes) of all
+      but temporary tables from `pg_class`, bounded to the top 100 per
+      database. Adapts the top-N
       + `'$other$'` bucket pattern from !262 (which ported it from
       pgwatch2 PostgresAI edition): everything below the cap is summed
       into a single `'$other$'` row so dashboard size totals stay
@@ -2684,6 +2686,7 @@ metrics:
             pg_total_relation_size(c.oid) as bytes
           from pg_class c
           where c.relkind = 'r'
+            and c.relpersistence <> 't'
         )
         select
           current_database() as tag_datname,
@@ -2828,6 +2831,7 @@ metrics:
                               join pg_catalog.pg_class ci on ci.oid = i.indexrelid
                               where ci.relam=(select oid from pg_am where amname = 'btree')
                               and ci.relpages > 0
+                              and ci.relpersistence <> 't'
                           ) as idx_data
                       ) as ic
                       join pg_catalog.pg_class ct on ct.oid = ic.tbloid
@@ -3095,7 +3099,7 @@ metrics:
             pg_table_size(c.oid) as table_size_b
           from pg_stat_user_tables s
           join pg_class c on c.oid = s.relid
-          where not exists (
+          where c.relpersistence <> 't' and not exists (
             select 1 from pg_locks
             where relation = s.relid and mode = 'AccessExclusiveLock'
           )
@@ -3218,7 +3222,7 @@ metrics:
               (max(option_value) filter (where option_name = 'autovacuum_analyze_scale_factor'))::float8 as ro_ana_scale
             from pg_options_to_table(c.reloptions)
           ) ro on true
-          where not exists (
+          where c.relpersistence <> 't' and not exists (
             select 1 from pg_locks where relation = s.relid and mode = 'AccessExclusiveLock'
           )
         ),
@@ -3357,7 +3361,7 @@ metrics:
               (max(option_value) filter (where option_name = 'autovacuum_vacuum_insert_scale_factor'))::float8  as ro_ins_scale
             from pg_options_to_table(c.reloptions)
           ) ro on true
-          where not exists (
+          where c.relpersistence <> 't' and not exists (
             select 1 from pg_locks where relation = s.relid and mode = 'AccessExclusiveLock'
           )
         ),
@@ -3520,6 +3524,7 @@ metrics:
           left join pg_class tc on tc.oid = c.reltoastrelid
           where n.nspname not in ('information_schema', 'pg_catalog')
             and c.relkind in ('r', 'm', 'p')
+            and c.relpersistence <> 't'
         ),
         candidates as (
           select
@@ -4043,7 +4048,7 @@ metrics:
             array_to_string(indclass, ', ') as opclasses
           from pg_index i
           join pg_class ci on ci.oid = i.indexrelid and ci.relkind = 'i'
-          where indisvalid = true and ci.relpages > 5
+          where indisvalid = true and ci.relpages > 5 and ci.relpersistence <> 't'
         ), redundant_indexes as (
           select
             i2.indexrelid as index_id,
@@ -4243,6 +4248,7 @@ metrics:
               from pg_stat_all_tables as tables
               join pg_class c on c.oid = relid
               where c.relpages > 5
+                and c.relpersistence <> 't'
         ), indexes as (
           select
             i.indrelid,
@@ -4362,6 +4368,7 @@ metrics:
               from pg_stat_all_tables as tables
               join pg_class c on c.oid = relid
               where c.relpages > 5
+                and c.relpersistence <> 't'
         ), indexes as (
           select
             i.indrelid,
@@ -4510,6 +4517,7 @@ metrics:
               from pg_stat_all_tables as tables
               join pg_class c on c.oid = relid
               where c.relpages > 5
+                and c.relpersistence <> 't'
         ), all_writes as (
           select sum(writes) as total_writes
           from table_scans
