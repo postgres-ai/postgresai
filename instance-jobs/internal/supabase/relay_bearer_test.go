@@ -513,6 +513,7 @@ func TestUnreachableManagementAPIStaysInBudget(t *testing.T) {
 		select {
 		case <-release:
 		case <-r.Context().Done():
+			panic(http.ErrAbortHandler) // not an empty 200, which can win the race with the timeout
 		}
 	}
 	start := time.Now()
@@ -652,6 +653,7 @@ func TestOwnDeadlineIsNotUnreachable(t *testing.T) {
 		select {
 		case <-release:
 		case <-r.Context().Done():
+			panic(http.ErrAbortHandler) // not an empty 200, which can win the race with the timeout
 		}
 	}
 	x.get()
@@ -747,7 +749,10 @@ func TestFailingPathsDoNotFloodTheLog(t *testing.T) {
 			io.WriteString(w, `{"message":"OAuth token missing required scopes (analytics_logs_read)"}`)
 		}, false},
 		{"5xx", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(502) }, false},
-		{"timeout", func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, true},
+		{"timeout", func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			panic(http.ErrAbortHandler) // returning would send an empty 200, which can win the race with the timeout
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := setupBearer(t)
