@@ -210,7 +210,7 @@ const FLUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct StoreCore {
     pub shared: Shared,
-    cfg: StoreCfg,
+    pub(crate) cfg: StoreCfg,
     db: Connection,
     wal: Wal,
     buf: Buffers,
@@ -374,13 +374,47 @@ pub fn merge_select(kind: &str, src: &str) -> String {
     }
 }
 
+/// The lock file in a local directory (`lock_dir`). Left in place: another process may hold it.
+pub const LOCK_FILE: &str = "writer.lock";
+
+fn ensure_local_root(root: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !crate::objstore::is_remote(root),
+        "{}: only `run` and `import-store` write a store on an object store. To add history to it, \
+         load into a local directory, then use `import-store`",
+        root.display()
+    );
+    Ok(())
+}
+
+/// The one writer of a local directory: held until the returned file is dropped (or the process
+/// ends). Every command that writes a store takes it before it touches the store.
+pub fn lock_dir(root: &Path) -> anyhow::Result<std::fs::File> {
+    ensure_local_root(root)?;
+    std::fs::create_dir_all(root)?;
+    let p = root.join(LOCK_FILE);
+    let f = match std::fs::File::create(&p) {
+        // left by another user: a lock needs no write access
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(&p).map_err(|_| e)?,
+        r => r?,
+    };
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!(
+                "{}: another pgai-mon is using this directory: stop it first",
+                root.display()
+            )
+        }
+        // a filesystem without locks: as before
+        Err(std::fs::TryLockError::Error(e)) => eprintln!("store: {}: cannot lock: {e}", root.display()),
+    }
+    Ok(f)
+}
+
 impl StoreCore {
     pub fn open(root: &Path, cfg: &StoreCfg) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !crate::objstore::is_remote(root),
-            "{}: a store on an object store is written only by `run` (with store.s3.local_dir)",
-            root.display()
-        );
+        ensure_local_root(root)?;
         std::fs::create_dir_all(root)?;
         let mut cat = Catalog::load_or_new(root, DEFAULT_LAYOUT)?;
         if cat.samples_layout.is_empty() {
@@ -1365,23 +1399,27 @@ impl Compactor {
     /// this hour and not in `uploaded` into one level-0 file, so a round PUTs one file per kind and day instead of
     /// one per flush. Returns the number of merges.
     pub fn merge_unuploaded(&self, uploaded: &HashSet<String>) -> anyhow::Result<usize> {
-        let groups: BTreeMap<(String, i64), Vec<FileEntry>> =
-            {
-                let cat = self.shared.catalog.lock().unwrap();
-                let mut g: BTreeMap<(String, i64), Vec<FileEntry>> = BTreeMap::new();
-                // only what the compactor leaves alone: open days' files of the current hour (it
-                // merges finished hours and closed days; at a boundary its merge check discards
-                // whichever of two merges of the same inputs commits second)
-                let now = now_ms();
-                let (today, hour_start) = (day_of(now), now - now.rem_euclid(3_600_000));
-                let open = |day: i64| day >= today || now < (day + 1) * DAY_MS + self.cfg.compact_grace_s as i64 * 1000;
-                for f in cat.files.iter().filter(|f| {
-                    f.level == 0 && !uploaded.contains(&f.path) && f.created_ms >= hour_start && open(f.day)
-                }) {
-                    g.entry((f.kind.clone(), f.day)).or_default().push(f.clone());
-                }
-                g
-            };
+        let groups: BTreeMap<(String, i64), Vec<FileEntry>> = {
+            let cat = self.shared.catalog.lock().unwrap();
+            let mut g: BTreeMap<(String, i64), Vec<FileEntry>> = BTreeMap::new();
+            // only what the compactor leaves alone: open days' files of the current hour (it
+            // merges finished hours and closed days; at a boundary its merge check discards
+            // whichever of two merges of the same inputs commits second)
+            let now = now_ms();
+            let (today, hour_start) = (day_of(now), now - now.rem_euclid(3_600_000));
+            let open = |day: i64| day >= today || now < (day + 1) * DAY_MS + self.cfg.compact_grace_s as i64 * 1000;
+            for f in cat.files.iter().filter(|f| {
+                // (an import stays apart: bucket.rs, `rescue`)
+                f.level == 0
+                    && !crate::import::is_imported(f)
+                    && !uploaded.contains(&f.path)
+                    && f.created_ms >= hour_start
+                    && open(f.day)
+            }) {
+                g.entry((f.kind.clone(), f.day)).or_default().push(f.clone());
+            }
+            g
+        };
         let mut n = 0;
         for ((kind, day), inputs) in groups {
             if inputs.len() < 2 {

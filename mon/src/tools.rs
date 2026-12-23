@@ -38,11 +38,33 @@ pub fn load_vm_export(
     chunk: usize,
     compact: bool,
 ) -> anyhow::Result<LoadStats> {
+    load_vm_export_as(store, input, chunk, compact, &[])
+}
+
+/// A `--set-label` argument: `NAME=VALUE`. An empty value drops the label.
+pub fn parse_label(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() && k != "__name__" => Ok((k.into(), v.into())),
+        _ => Err("expected NAME=VALUE, with a label name other than __name__".into()),
+    }
+}
+
+/// `load_vm_export`, with `set_labels` replacing (or, when empty, dropping) labels of every
+/// series, so history from another collector gets the labels this one writes.
+pub fn load_vm_export_as(
+    store: &mut StoreCore,
+    input: &mut dyn BufRead,
+    chunk: usize,
+    compact: bool,
+    set_labels: &[(String, String)],
+) -> anyhow::Result<LoadStats> {
     let t0 = std::time::Instant::now();
     let mut st = LoadStats::default();
     let mut samples: Vec<Sample> = Vec::with_capacity(chunk + 50_000);
     let mut series: Vec<SeriesDef> = Vec::new();
     let known = store.shared.known_series.clone();
+    // with `set_labels`: series id -> the id it had before them
+    let mut relabelled: std::collections::HashMap<u64, u64> = Default::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -52,8 +74,27 @@ pub fn load_vm_export(
         if line.trim().is_empty() {
             continue;
         }
-        let l: ExportLine = serde_json::from_str(&line)?;
+        let mut l: ExportLine = serde_json::from_str(&line)?;
         st.lines += 1;
+        let id_of = |m: &BTreeMap<String, String>| {
+            let l: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            series_id("", &l)
+        };
+        let before = (!set_labels.is_empty()).then(|| id_of(&l.metric));
+        for (k, v) in set_labels {
+            if v.is_empty() {
+                l.metric.remove(k);
+            } else {
+                l.metric.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(b) = before {
+            anyhow::ensure!(
+                *relabelled.entry(id_of(&l.metric)).or_insert(b) == b,
+                "--set-label makes two different series the same one: {:?}",
+                l.metric
+            );
+        }
         let mut metric = String::new();
         let mut labels = Vec::with_capacity(l.metric.len());
         for (k, v) in l.metric {

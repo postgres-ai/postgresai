@@ -17,6 +17,7 @@ pub mod config;
 pub mod eval;
 pub mod grafana;
 pub mod hoststats;
+pub mod import;
 pub mod ingest;
 pub mod kmerge;
 pub mod logs;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Monitoring v4 can take metric history from an older stack, also into a store on S3 (postgres-ai/postgresai#615). `pgai-mon import-store --config pgai-mon.yml --from DIR` adds the history in a local store, made with `load` and `compact --all`, to the store the config names. `--dry-run` checks it first. `pgai-mon load --set-label NAME=VALUE` gives the old series the labels the new collector writes. The commands that write a store now lock its local directory, so two of them never write it at once. `compact` also writes out data that a killed process left in the WAL.
+
 - Monitoring metrics (`mon/metrics.yml`) `pg_class`, `pg_total_relation_size`, `unused_indexes`, `rarely_used_indexes`, `redundant_indexes`, `pg_btree_bloat`, `pg_dead_tuples`, `pg_dead_tuples_keepup` and `pg_autovacuum_relopts` leave out temporary tables, as `table_stats` does. A session that truncated, dropped or reindexed a temporary table in a long transaction kept it locked, so these metrics could hit the lock timeout; on a database with such jobs always running, the first two never got a value (postgres-ai/postgresai#614).
 
 - Monitoring `lock_waits` metric (`mon/metrics.yml`): `pgai cliffs --db` and `pgai-mon` now collect `lock_waits` on Postgres 11–13 with `null::text` query-ID tags (postgres-ai/postgresai#612).
