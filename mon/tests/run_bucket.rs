@@ -437,3 +437,74 @@ fn sigterm_transient_first_flush_failure_exits_zero() {
     assert!(st.success(), "{st:?}\n{err}");
     assert_eq!(log_rows(&catalog(&bcat).unwrap()), 20, "{err}");
 }
+
+/// `import-store` with the config of `run`, on a local store and in a bucket: refused while the
+/// collector runs, done after it stopped, and a start then keeps the history.
+#[test]
+fn import_store_waits_for_the_collector_to_stop() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let (logs, hist, export) = (root.join("logs"), root.join("hist"), root.join("export.jsonl"));
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(root.join("bucket")).unwrap();
+    write_log(&logs, 0, 5);
+    let ts: Vec<i64> = (0..600).map(|i| 1_796_515_200_000 + i * 60_000).collect(); // 2026-12-06
+    let metric = serde_json::json!({"__name__": "m", "node_name": "old"});
+    let line = serde_json::json!({"metric": metric, "values": ts, "timestamps": ts});
+    std::fs::write(&export, format!("{line}\n")).unwrap();
+    let run = |args: &[&str], store: &str| {
+        let mut c = Command::new(BIN);
+        c.args(args).current_dir(&root);
+        if !store.is_empty() {
+            c.env("PGAI_MON_STORE", store);
+        }
+        let o = c.output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), text(&o.stdout), text(&o.stderr))
+    };
+    let (h, x) = (hist.to_str().unwrap(), export.to_str().unwrap());
+    let label = "node_name=primary";
+    let (ok, _, err) = run(&["load", "--store", h, "--input", x, "--set-label", label], "");
+    assert!(ok, "{err}");
+    let bucket = format!("file://{}/st", root.join("bucket").display());
+    for (name, store) in [("local", root.join("st").display().to_string()), ("bucket", bucket)] {
+        let work = root.join(format!("work-{name}"));
+        let cfg = config(&root, name, &work, Some(&logs), 3600);
+        let dir = if name == "local" { root.join("st") } else { work };
+        let import = ["import-store", "--config", cfg.to_str().unwrap(), "--from", h];
+        let c = spawn(&cfg, &store);
+        wait_for("the first flush", 30, || {
+            catalog(&dir.join("catalog.json")).is_some_and(|c| log_rows(&c) == 5)
+        });
+        let compact = ["compact", "--store", dir.to_str().unwrap()];
+        for args in [&import[..], &compact[..]] {
+            let (ok, _, err) = run(args, &store);
+            assert!(!ok && err.contains("another pgai-mon is using"), "{name}: {err}");
+        }
+        signal(&c, libc::SIGTERM);
+        let (st, err) = stderr(c);
+        assert!(st.success(), "{name}: {err}");
+        let (ok, out, err) = run(&import, &store);
+        assert!(ok, "{name}: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["import"]["samples"], 600, "{name}: {out}");
+        // the collector's next run
+        write_log(&logs, 5, 5);
+        let c = spawn(&cfg, &store);
+        wait_for("the next flush", 30, || {
+            catalog(&dir.join("catalog.json")).is_some_and(|c| log_rows(&c) == 10)
+        });
+        signal(&c, libc::SIGTERM);
+        let (st, err) = stderr(c);
+        assert!(st.success(), "{name}: {err}");
+        let q = "select s.labels['node_name'], count(*) from pgai_samples('m', [], 0, 1800000000000) p \
+                 join series s using (series_id) group by 1";
+        let (_, out, err) = run(&["query", "--store", store.trim_start_matches("file://"), q], "");
+        assert!(out.contains("[[\"primary\",600]]"), "{name}: {out} {err}");
+        std::fs::remove_file(logs.join("pg.json")).unwrap();
+        write_log(&logs, 0, 5);
+    }
+    let (ok, _, err) = run(&["load", "--store", "s3://b/p", "--input", x], "");
+    assert!(!ok && err.contains("then use `import-store`"), "{err}");
+    assert!(!root.join("s3:").exists());
+}

@@ -204,16 +204,54 @@ $B query --store DIR "select ..."
 
 # import a VictoriaMetrics export (/api/v1/export JSON lines; "-" = stdin)
 $B load --store DIR --input export.jsonl
+# ... with the labels the new collector writes, so old and new series are one (an empty value drops a label)
+$B load --store DIR --input export.jsonl --set-label node_name=primary --set-label sink_type=
 # import jsonlog files offline (resumable)
 $B load-logs --store DIR --input /path/to/pglog
 # compact now (stop run/serve first)
 $B compact --store DIR --all
+# add the history in a local store to the store of a config file, local or s3:// (stop run first)
+$B import-store --config pgai-mon.yml --from DIR --dry-run
+$B import-store --config pgai-mon.yml --from DIR
 
 # upload the files of an experiment (flamegraphs, ASH dumps, logs) next to the metrics
 $B upload-artifacts --store s3://bucket/prefix --dir ./results
 curl -s -H "$H" localhost:8765/artifacts                  # the list: path, bytes, sha256, content_type, kind
 curl -s -H "$H" localhost:8765/artifacts/cpu.svg          # one file
 ```
+
+### Import history from an older stack
+
+Prepare the history while the new store collects:
+
+1. Find the new store's first sample, the end of the import: the smallest `min_ts` of the `samples`
+   files in its `catalog.json`, in milliseconds.
+2. Export the old VictoriaMetrics store, one day at a time. Start inside the new store's retention
+   and end before that first sample.
+3. `load` each day with `--no-compact` into an empty local directory. Give `--set-label` for each
+   label the new collector writes differently. If a `load` fails, it leaves a part of its input:
+   delete the directory and start it again.
+4. Optional: `load --query-texts FILE` for the SQL texts, which a metrics export does not have.
+5. `compact --store DIR --all`.
+
+Then import it, with the target's own environment (credentials, retention), user and working
+directory:
+
+1. Stop pgai-mon on the target.
+2. Run `import-store --config FILE --from DIR --dry-run`. It says what would be added.
+3. Run it again without `--dry-run`.
+4. Start pgai-mon.
+
+`import-store` takes metrics, their series and query texts, not object definitions, logs or plans.
+It refuses, and changes nothing, when:
+- pgai-mon still uses the store;
+- the import has a sample as new as the store's oldest one, which a second run of the same import
+  always has. The message says where to cut;
+- the import starts before the retention period.
+
+On S3, a killed pgai-mon or `import-store` keeps its lease for up to 15 minutes. Wait, then run the
+import again. If the import had already reached the local working directory, the next `run` there
+finishes it, and a second import is refused.
 
 `$B --help` and `$B <command> --help` list every command and option, including the
 crash-test helpers (`crashtest-write`, `crashtest-verify`).

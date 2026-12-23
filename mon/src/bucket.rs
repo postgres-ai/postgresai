@@ -1,4 +1,4 @@
-//! Object-store write path: `run` with `store_dir: s3://bucket/prefix`.
+//! Object-store write path: `run` and `import-store` with `store_dir: s3://bucket/prefix`.
 //!
 //! The writer keeps a local working directory (`store.s3.local_dir`) with exactly the layout of a
 //! local store (WAL, Parquet, catalog.json): flush, compaction, registry, month files and rollups
@@ -351,7 +351,8 @@ pub fn adopt_local_store(dir: &Path) -> anyhow::Result<bool> {
     for e in std::fs::read_dir(&src)? {
         let name = e?.file_name();
         let s = name.to_string_lossy().to_string();
-        if STORE_SCRATCH.contains(&s.as_str()) {
+        // (the caller holds the lock of `dir`)
+        if STORE_SCRATCH.contains(&s.as_str()) || s == crate::store::LOCK_FILE {
             continue;
         }
         anyhow::ensure!(
@@ -374,6 +375,7 @@ pub fn adopt_local_store(dir: &Path) -> anyhow::Result<bool> {
     for s in STORE_SCRATCH {
         let _ = std::fs::remove_dir_all(src.join(s));
     }
+    let _ = std::fs::remove_file(src.join(crate::store::LOCK_FILE));
     std::fs::remove_dir(&src)?;
     Ok(true)
 }
@@ -477,6 +479,29 @@ impl Bucket {
             Some((b, v)) => Ok(Some((catalog::parse_remote(&b)?, v))),
             None => Ok(None),
         }
+    }
+
+    /// The bucket's catalog (None: no store there yet).
+    pub fn remote_catalog(&self) -> anyhow::Result<Option<Catalog>> {
+        Ok(self.get_catalog()?.map(|(c, _)| c))
+    }
+
+    /// Fails while a writer may be running on the store: its lease is neither released (a clean
+    /// stop) nor expired. `attach` lets the writer's own directory in at any time (a restart);
+    /// a second process on that directory must ask here first.
+    pub fn ensure_not_in_use(&self) -> anyhow::Result<()> {
+        let Some(w) = self.remote_catalog()?.and_then(|c| c.writer) else {
+            return Ok(());
+        };
+        let left = self.cfg.lease_ms() - (now_ms() - w.heartbeat_ms);
+        anyhow::ensure!(
+            w.released || left <= 0,
+            "{}: pgai-mon on {:?} is writing this store: stop it first (after a crash, wait {} s)",
+            self.url,
+            w.host,
+            left / 1000 + 1
+        );
+        Ok(())
     }
 
     fn get_catalog_bytes(&self) -> anyhow::Result<Option<(bytes::Bytes, UpdateVersion)>> {
@@ -935,16 +960,29 @@ impl Bucket {
     /// store rewrites only files the bucket has (store.rs, `plan`), so there is nothing but
     /// level-0 files to keep, unless the bucket had no file at all at that commit: then the
     /// directory is a local store the bucket never had, and every level is kept (the compactor
-    /// builds the rollups of their days again). Returns the paths in `l` of the files kept.
+    /// builds the rollups of their days again). The files of an `import-store` that was not
+    /// committed are kept or dropped together: kept only if the bucket had no file and what it
+    /// has now is newer, else dropped (the same import may have run elsewhere, or can run again).
+    /// Returns the paths in `l` of the files kept.
     fn rescue(&self, base: Option<&Sent>, l: &Catalog, cat: &mut Catalog) -> anyhow::Result<HashSet<String>> {
         let mut kept = HashSet::new();
         let adopted: HashSet<String> = cat.files.iter().map(|f| f.path.clone()).collect();
         // The bucket had no file at that commit (a local store pointed at an empty prefix):
         // it never had any file of this directory, of any level.
         let all = base.is_some_and(|b| b.files.is_empty() && !b.adopted);
+        let oldest = cat.files_of("samples").map(|f| f.min_ts).min();
+        let newest = l
+            .files_of("samples")
+            .filter(|f| crate::import::is_imported(f))
+            .map(|f| f.max_ts)
+            .max();
+        let imports = all && oldest.is_none_or(|o| newest.is_none_or(|n| n < o));
         let fresh = |f: &&FileEntry| {
-            (f.level == 0 || all)
-                && crate::store::KINDS.contains(&f.kind.as_str())
+            (if crate::import::is_imported(f) {
+                imports
+            } else {
+                f.level == 0 || all
+            }) && crate::store::KINDS.contains(&f.kind.as_str())
                 && !adopted.contains(&f.path)
                 && self.local.join(&f.path).is_file()
         };
@@ -1102,6 +1140,28 @@ impl Bucket {
                 Err(e)
             }
         }
+    }
+
+    /// Upload local files that no catalog lists yet, for the commit that will list them. Fails if
+    /// another writer took the store over meanwhile. No `sync` before the local catalog lists the
+    /// files: it would delete them as leftovers.
+    pub fn upload_ahead(&self, files: &[FileEntry]) -> anyhow::Result<()> {
+        let _g = self.sync_lock.lock().unwrap();
+        for f in files {
+            self.upload(&f.path, f.bytes)?;
+            self.st.lock().unwrap().uploaded.insert(f.path.clone(), f.bytes);
+        }
+        if *self.failpoint.lock().unwrap() == Some(Failpoint::AfterUpload) {
+            anyhow::bail!("failpoint AfterUpload");
+        }
+        let w = self.remote_catalog()?.and_then(|c| c.writer);
+        let epoch = self.st.lock().unwrap().epoch;
+        anyhow::ensure!(
+            w.as_ref().is_some_and(|w| w.epoch == epoch),
+            "{}: another writer took the store over: {w:?}",
+            self.url
+        );
+        Ok(())
     }
 
     fn delete(&self, rel: &str) -> anyhow::Result<()> {

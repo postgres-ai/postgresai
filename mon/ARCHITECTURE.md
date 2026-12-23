@@ -47,7 +47,7 @@ the upload fails, `run` exits non-zero; a failed flush does not stop the upload.
 
 | Role | Module | One line |
 |---|---|---|
-| Entry | `main.rs` | Commands (`run`, `serve`, `query`, `load`, `load-logs`, `compact`, `upload-artifacts`, crash-test helpers), thread and task start-up, stop order. |
+| Entry | `main.rs` | Commands (`run`, `serve`, `query`, `load`, `load-logs`, `compact`, `import-store`, `upload-artifacts`, crash-test helpers), thread and task start-up, stop order. |
 | | `lib.rs` | Module list and the `Msg` type sent to the store thread. |
 | | `config.rs` | The YAML config, its defaults, and the environment overrides. |
 | Producers | `collector.rs` | Runs the SQL of `metrics.yml` per source and database; emits samples with pgwatch's names and labels. |
@@ -64,6 +64,7 @@ the upload fails, `run` exits non-zero; a failed flush does not stop the upload.
 | | `wal.rs` | Append-only log in numbered segments, CRC per frame, fsync per append. |
 | | `store.rs` | WAL replay, buffers, flush to Parquet, compaction, retention, purge. |
 | | `catalog.rs` | `catalog.json`: file list, flush watermark, pending deletes, writer lease. Atomic rewrite. |
+| | `import.rs` | `import-store`: adds the history in a local store to another store, local or on S3. |
 | | `kmerge.rs` | Streaming merge of sorted sample files, used by compaction with bounded memory. |
 | | `registry.rs` | Series registry: one row per series ever seen, so the `series` view needs no dedupe. |
 | | `bucket.rs` | S3 write path: upload, conditional commit, fencing, garbage collection, local eviction. |
@@ -299,8 +300,10 @@ Local store directory:
 <store_dir>/
   catalog.json                                  the file list; rewritten atomically
   wal/<20-digit segment number>.wal             records not yet in Parquet
+  writer.lock                                   locked by the process that writes the store
   tmp/                                          scratch; removed at start
   <kind>/date=YYYY-MM-DD/L<level>-<id>.parquet  level 0 flush, 1 hourly merge, 2 daily
+  <kind>/date=YYYY-MM-DD/I<level>-<id>.parquet  added by `import-store`; `I<level>-` also in rollup_1h
   rollup_1h/date=YYYY-MM-DD/R-<id>.parquet      1 h rollup of a closed day
   series_reg/date=YYYY-MM-DD/G-<id>.parquet     series registry
   series_month/date=YYYY-MM-DD/M-<id>.parquet   series of a month
@@ -342,6 +345,8 @@ that finds its lease in `fenced` removes it with its takeover.
 | One writer per S3 prefix. | A writer takes the lease with a conditional PUT of `catalog.json` (epoch + 1). Every commit is conditional on the version this writer wrote last. After a failed precondition the writer reads the catalog back: another writer's means a takeover, and the process exits with code 4; its own means a PUT landed and the answer was lost, and it goes on. File ids of epoch e start at e × 2^32, so a fenced writer never writes a key the new owner uses, and a sweep never deletes an object of a later epoch. A directory that has the writer's id and no record of its last commit (a copy, an older snapshot) counts as another writer while the lease is fresh. | `bucket.rs` | `tests/bucket.rs` (lost answer, sweep after a takeover, restored snapshot), `tests/run_bucket.rs` |
 | S3 commit is atomic. | Files are uploaded first; the catalog PUT is the commit. Objects are immutable. Objects no catalog lists are removed by a LIST sweep. | `bucket.rs` | `tests/bucket.rs` (crash between upload and commit, partial uploads) |
 | A restart keeps what the directory has and the bucket lacks, never drops what the bucket has, and adds nothing twice. | The directory continues from its own catalog only when it sent the bucket's last commit (a record in `commits.json`) and that was not an adoption cut short; else it adopts the bucket's catalog. A directory that finds a lease of its own in `fenced` adds the level-0 files that commit did not list (`rescue`), replays the WAL above that commit's position, and removes the entry in the same PUT. A copy or an older state of a directory has no such record: it adds no file, and replays no segment its writer id's latest commit had flushed. A takeover commits the WAL position the bucket's files cover, not the directory's own. | `bucket.rs`, `store.rs` (`plan`) | `tests/bucket.rs` (fenced writer starts again, restart before the first commit, takeover cut short, cut short and taken over, first start cut short, directory from before a compaction, restored directory, copy that owned the store, takeover's WAL position, commits without an answer) |
+| One process writes a local directory. | Every command that opens a store to write it holds a lock on `writer.lock` in the directory (released when the process ends). A filesystem without locks: a warning, and no protection. | `store.rs` (`lock_dir`) | `tests/import_store.rs` |
+| An import adds a whole history, once, or nothing. | `import-store` takes only samples older than the store's oldest. It uploads the files, checks that it still owns the store, and lists all of them in one catalog save. Files of the day both stores have go in as level 0 and are merged with it. Imported files are named `I<level>-<id>.parquet` until a compaction rewrites them: a writer that was fenced before it committed them drops them all (`rescue`), so the import can run again. It keeps them all if the bucket was still empty then and has only newer samples now. | `import.rs`, `bucket.rs` (`upload_ahead`, `rescue`) | `tests/import_store.rs`, `tests/run_bucket.rs` |
 | A file id names one file. | Flush and both compactors take ids under the catalog lock; a failed catalog save does not give ids back. | `store.rs`, `catalog.rs` | `tests/bucket.rs` (flush during the pre-upload merge) |
 | Delete only after commit plus a grace time. | Replaced and expired files go to `pending_delete` with a time; `purge` deletes them after it. In the bucket the grace (`store.s3.delete_grace_s`) counts from the commit that dropped the file. | `store.rs`, `bucket.rs` | `tests/retention.rs`, `tests/bucket.rs` |
 | User SQL cannot write, load code or read outside the store. | Single SELECT check, table function allowlist, `enable_external_access=false`, `allowed_directories` = the store (or the mirror) and scratch, `lock_configuration=true`. | `query.rs` | `tests/guardrails.rs`, `tests/reader_settings.rs` |

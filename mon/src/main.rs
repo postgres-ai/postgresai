@@ -143,6 +143,26 @@ enum Cmd {
         /// Leave staging files uncompacted (run `compact --all` later).
         #[arg(long)]
         no_compact: bool,
+        /// NAME=VALUE: set this label on every loaded series; an empty value drops it. Repeatable.
+        #[arg(long = "set-label", value_parser = tools::parse_label)]
+        set_labels: Vec<(String, String)>,
+    },
+    /// Add the history in a local store (made with `load` and `compact --all`) to the store of
+    /// a config file, local or s3://. Only data older than the store's oldest sample. Stop
+    /// pgai-mon on that store first.
+    ImportStore {
+        /// The target's pgai-mon.yml.
+        #[arg(long)]
+        config: PathBuf,
+        /// Overrides `work_dir` and `store.s3.local_dir`, as in `run`.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// The local store to import.
+        #[arg(long)]
+        from: PathBuf,
+        /// Check and print what would be added; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Import jsonlog files offline (a file or a directory), chunked and resumable.
     LoadLogs {
@@ -350,11 +370,13 @@ fn main_cmd() -> anyhow::Result<()> {
             chunk,
             writer_memory_limit,
             no_compact,
+            set_labels,
         } => {
             let cfg = config::StoreCfg {
                 writer_memory_limit,
                 ..Default::default()
             };
+            let _lock = store::lock_dir(&store)?;
             let mut core = store::StoreCore::open(&store, &cfg)?;
             if query_texts.is_some() || objects.is_some() {
                 let st = structure::load_jsonl(
@@ -371,7 +393,7 @@ fn main_cmd() -> anyhow::Result<()> {
             } else {
                 Box::new(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&input)?))
             };
-            let st = tools::load_vm_export(&mut core, &mut rd, chunk, !no_compact)?;
+            let st = tools::load_vm_export_as(&mut core, &mut rd, chunk, !no_compact, &set_labels)?;
             let bytes: u64 = core
                 .shared
                 .catalog
@@ -387,6 +409,21 @@ fn main_cmd() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Cmd::ImportStore {
+            config,
+            work_dir,
+            from,
+            dry_run,
+        } => {
+            let mut cfg = config::Config::load(&config)?;
+            if let Some(wd) = work_dir {
+                cfg.work_dir = Some(wd);
+            }
+            anyhow::ensure!(!cfg.read_only, "{}: read_only store", config.display());
+            let st = import::run(&cfg, &from, dry_run)?;
+            println!("{}", serde_json::json!({"import": st, "dry_run": dry_run}));
+            Ok(())
+        }
         Cmd::Compact {
             store,
             all,
@@ -398,7 +435,12 @@ fn main_cmd() -> anyhow::Result<()> {
                 zstd_level,
                 ..Default::default()
             };
-            let core = store::StoreCore::open(&store, &cfg)?;
+            let _lock = store::lock_dir(&store)?;
+            let mut core = store::StoreCore::open(&store, &cfg)?;
+            // (the working directory of an S3 store: `run` flushes and uploads it)
+            if core.shared.catalog.lock().unwrap().writer.is_none() {
+                core.flush()?;
+            }
             let n = core.compactor()?.run_once(model::now_ms(), all)?;
             println!("{n} merges");
             Ok(())
@@ -443,6 +485,7 @@ fn main_cmd() -> anyhow::Result<()> {
                 writer_memory_limit,
                 ..Default::default()
             };
+            let _lock = store::lock_dir(&store)?;
             let mut core = store::StoreCore::open(&store, &cfg)?;
             let st = tools::load_logs(&mut core, &input, &suffix, !no_compact)?;
             println!("{}", serde_json::json!({ "load_logs": st }));
@@ -461,6 +504,7 @@ fn main_cmd() -> anyhow::Result<()> {
             steps,
             no_final_flush,
         } => {
+            let _lock = store::lock_dir(&store)?;
             let mut core = store::StoreCore::open(&store, &Default::default())?;
             tools::crashtest_write(&mut core, series, flush_every, steps, !no_final_flush)
         }
@@ -470,6 +514,7 @@ fn main_cmd() -> anyhow::Result<()> {
                 writer_memory_limit: "2GB".into(),
                 ..Default::default()
             };
+            let _lock = store::lock_dir(&store)?;
             let mut core = store::StoreCore::open(&store, &cfg)?;
             core.flush()?;
             let v = tools::crashtest_verify(&core)?;
@@ -508,8 +553,17 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     objstore::open_for_read_only(&cfg.store_dir, cfg.read_only, &cfg.http.s3)?;
     // store_dir s3://bucket/prefix: the writer works in store.s3.local_dir and commits to the
     // bucket (bucket.rs); its reader reads the bucket with that directory as the overlay
+    let local = if objstore::is_remote(&cfg.store_dir) {
+        bucket::resolve_local_dir(cfg.work_dir.as_deref(), cfg.store.s3.local_dir.as_deref())
+    } else {
+        cfg.store_dir.clone()
+    };
+    let _lock = if cfg.read_only {
+        None
+    } else {
+        Some(store::lock_dir(&local)?)
+    };
     let bucket = if objstore::is_remote(&cfg.store_dir) && !cfg.read_only {
-        let local = bucket::resolve_local_dir(cfg.work_dir.as_deref(), cfg.store.s3.local_dir.as_deref());
         let b = bucket::Bucket::open(
             &cfg.store_dir.to_string_lossy(),
             &local,

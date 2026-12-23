@@ -1625,6 +1625,9 @@ fn a_local_store_moves_into_an_empty_prefix() {
     }
     std::fs::create_dir_all(old.join("tmp/x")).unwrap();
     std::fs::create_dir_all(old.join("reader-runtime/r1")).unwrap();
+    // as `run` does, in local mode before and on S3 now
+    drop(pgai_mon::store::lock_dir(&old).unwrap());
+    let _lock = pgai_mon::store::lock_dir(vol.path()).unwrap();
     let (b, mut c) = start(url, &store, vol.path(), bcfg()).unwrap();
     assert_eq!(b.epoch(), 1);
     assert!(!old.exists(), "the local store moved");
