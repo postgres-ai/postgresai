@@ -46,6 +46,19 @@ SELECT queryid, dbname, arg_max(query, first_seen) AS query
 FROM query_texts
 GROUP BY queryid, dbname;
 
+-- query_text_names of the given queryids only. Use it to name a few statements: a filter on or
+-- a join with the views still aggregates every stored text in memory, and a database can have
+-- 100 MB of them. So this one filters the raw rows.
+CREATE OR REPLACE MACRO pgai_query_text_names(ids) AS TABLE
+SELECT queryid, dbname, arg_max(query, first_seen) AS query
+FROM (
+  SELECT queryid, dbname, max(query) AS query, min(first_seen) AS first_seen
+  FROM _raw_query_texts
+  WHERE queryid IN (SELECT unnest(ids))
+  GROUP BY queryid, dbname, query_hash, source, cluster, node_name
+)
+GROUP BY queryid, dbname;
+
 -- Postgres jsonlog lines; parameter values dropped; auto_explain lines carry plan_hash.
 -- queryid (extra column) = auto_explain "Query Identifier" or jsonlog query_id.
 CREATE OR REPLACE VIEW logs AS

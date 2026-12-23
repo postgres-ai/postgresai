@@ -1083,7 +1083,27 @@ impl Reader {
             let tree: serde_json::Value = serde_json::from_str(&json)?;
             trees.push((name, tree));
         }
+        // pgai_query_text_names reads the texts as query_text_names does. Unless redefined it is safe,
+        // though it reads the raw view: query_text_names is verified, and that covers the raw view
+        let names_macro = crate::readset::TEXT_NAMES_MACRO;
+        let macro_sql = |name: &str| -> anyhow::Result<Vec<String>> {
+            let mut q = db.prepare("SELECT macro_definition FROM duckdb_functions() WHERE lower(function_name) = ?")?;
+            let v = q.query_map([name], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(v)
+        };
+        let embedded = EMBEDDED_VIEWS_SQL
+            .split(&format!("CREATE OR REPLACE MACRO {names_macro}(ids) AS TABLE"))
+            .nth(1)
+            .and_then(|d| d.split(';').next())
+            .unwrap();
+        db.execute_batch(&format!("CREATE TEMP MACRO _pgai_text_names(ids) AS TABLE {embedded}"))?;
+        let same_names = macro_sql(names_macro)? == macro_sql("_pgai_text_names")?
+            && self.bounded_relations.get().unwrap().contains("query_text_names");
+        db.execute_batch("DROP MACRO TABLE _pgai_text_names")?;
         let mut safe = std::collections::HashSet::new();
+        if same_names {
+            safe.insert(names_macro.to_string());
+        }
         loop {
             let before = safe.len();
             for name in &names {
@@ -1105,6 +1125,9 @@ impl Reader {
         loop {
             let before = text.len();
             for (name, tree) in &trees {
+                if same_names && name == names_macro {
+                    continue;
+                }
                 if safe.contains(name) && crate::readset::text_deps(tree, &text) > crate::readset::TEXTS_NONE {
                     text.insert(name.clone());
                 }

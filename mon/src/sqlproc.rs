@@ -212,6 +212,7 @@ pub fn child_main(spec_path: &Path) -> anyhow::Result<()> {
         stats: Default::default(),
         known_series: Default::default(),
         fp_to_queryid: Default::default(),
+        charted_queries: Default::default(),
         active_queries: Default::default(),
         scratch: spec.scratch.clone(),
     };

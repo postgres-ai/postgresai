@@ -384,7 +384,8 @@ ancestor quota or CPU affinity limits it further.
 | `max_series_per_query` | 20,000 | Series one metric query may produce per run; the rest is cut and counted. |
 | `drop_numeric` | `true` | Drop NUMERIC columns, as pgwatch's Prometheus sink did. A `metrics.yml` column without the `tag_` prefix that a dashboard or report reads must be `int4`, `int8`, `float4`, `float8` or `bool` (a sample) or text or `pg_lsn` (a label): with the default, NUMERIC is not stored, and `int2`, `oid`, timestamps and the like never are. `tests/collector_pg.rs` (`metric_columns_are_stored`) fails on a new one in the SQL for the CI Postgres version (#340). |
 | `text_columns` | empty | Per metric and column: `label` or `drop`, for text columns without the `tag_` prefix. |
-| `query_texts_interval_s` | 300 | Seconds between query text snapshots. |
+| `query_texts_interval_s` | 60 | Seconds between query text snapshots. |
+| `all_query_texts` | false | Store the text of every statement in `pg_stat_statements`, not only of those with metrics. Always on when `logs` is set. |
 | `objects_interval_s` | 600 | Seconds between object definition snapshots. |
 | `objects_statement_timeout_s`, `objects_max_rows` | 60, 500,000 | Limits of the object snapshot. |
 | `stats_reset_interval_s` | 60 | Seconds between `stats_reset` snapshots. |
@@ -463,7 +464,8 @@ are handled conservatively. Evaluator queries may join the verified built-in `qu
 `query_text_names` views. A query-text file changes only entries that read texts: one through
 `query_text_names` (the newest text of each statement by first appearance) survives a snapshot
 that only refreshes `last_seen`; one through `query_texts` does not; a removed text file
-invalidates every text reader. Dashboard 02 names a statement by `query_text_names`: when a
+invalidates every text reader. Dashboard 02 names its statements by
+`pgai_query_text_names(ids)`, the same for the given queryids, without reading every text: when a
 statement has had several texts, its legend shows the one that appeared most recently. Other mixed raw-table queries and queries with unproven dependencies
 remain valid for one catalog generation. `/health` reports entry invalidations by reason under
 `cache.l1.invalidations`. Compiled Grafana targets send raw times in a leading `pgai-window-v1`
@@ -483,8 +485,9 @@ image's config sets 14 and 30. The environment variables `PGAI_MON_RETENTION_DAY
 pass drops the files whose last day is older from the catalog and deletes them after
 `store.delete_grace_s`, in the bucket after its next commit. A month file (1 d and 1 h rollups,
 monthly series) goes once its whole month is older. The series registry, object definitions and
-plan definitions are not per day and are kept. A query's text is written again on each UTC day
-it is seen, so every day's file holds the texts of that day's queries.
+plan definitions are not per day and are kept. The text of a query
+with metrics (of any query with `all_query_texts`) is written again on each UTC day it is seen, so
+every day's file holds the texts of that day's queries.
 
 ### Object store
 

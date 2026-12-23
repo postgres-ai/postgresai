@@ -11,5 +11,5 @@ WITH q AS (
 )
 SELECT qt AS "Query text" FROM q
 UNION ALL
-SELECT '(query text not yet collected for this queryid; pgai-mon stores it with its next pg_stat_statements snapshot)'
+SELECT '(query text not yet collected for this queryid; pgai-mon stores it within a minute after the statement appears in the metrics)'
 WHERE NOT EXISTS (SELECT 1 FROM q)

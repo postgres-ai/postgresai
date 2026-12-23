@@ -19,7 +19,7 @@
 -- value) carry only the series id; names(k, labels, _displayname_long) is built once per series,
 -- so the labels are cast and the text is cleaned once per series, not once per point (#516: the
 -- per-point regexp_replace was 64 % of a cold 24 h load).
--- The text: query_text_names, the newest text of each (queryid, dbname) by first appearance; a
+-- The text: pgai_query_text_names (these statements' texts only), the newest text of each (queryid, dbname) by first appearance; a
 -- refresh of last_seen cannot change it, so a refresh-only text snapshot keeps cached panels.
 -- Params: metric, per_call, top_n, db_re, rate_interval_ms, start_ms, end_ms, step_ms.
 WITH r AS MATERIALIZED (
@@ -34,7 +34,7 @@ WITH r AS MATERIALIZED (
 ), names AS MATERIALIZED (
   SELECT keys.k, keys.labels, left(regexp_replace(qt.query, '\s+', ' ', 'g'), 80) AS _displayname_long
   FROM keys
-  LEFT JOIN query_text_names qt
+  LEFT JOIN pgai_query_text_names((SELECT list(DISTINCT TRY_CAST(labels['queryid'] AS BIGINT)) FROM keys)) qt
     ON qt.queryid = TRY_CAST(keys.labels['queryid'] AS BIGINT) AND qt.dbname = keys.labels['datname']
 )
 SELECT labels, t, value, _displayname_long FROM r JOIN names USING (k)
