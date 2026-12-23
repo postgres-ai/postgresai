@@ -7,7 +7,7 @@
 -- the same numbers on a range without resets, where Flask showed negative values across a
 -- reset (pg_stat_statements_reset, eviction) and dropped statements not sampled at the end.
 -- The evaluation reads rollups for long ranges (about 0.2 s per column at 30 days).
--- query_text: the statement text from query_texts, whitespace-normalized; with legend_label
+-- query_text: the newest statement text (pgai_query_text_names), whitespace-normalized; with legend_label
 -- containing 'raw' cut at 150 characters (147 + '...'), else shortened the way Flask's
 -- smart_truncate_query does (comments dropped; "select ... from <tables>", "with <ctes> select
 -- ... from <tables>", "insert into <t> ...", "update <t> ...", "delete from <t> ..."). The main
@@ -72,12 +72,11 @@ WITH v AS (
   GROUP BY ALL
 ), t AS (
   SELECT CAST(queryid AS VARCHAR) AS queryid, dbname,
-         trim(regexp_replace(arg_max(query, last_seen), '\s+', ' ', 'g')) AS norm,
-         trim(regexp_replace(regexp_replace(regexp_replace(arg_max(query, last_seen), '/\*.*?\*/', ' ', 'gs'),
+         trim(regexp_replace(query, '\s+', ' ', 'g')) AS norm,
+         trim(regexp_replace(regexp_replace(regexp_replace(query, '/\*.*?\*/', ' ', 'gs'),
               '--[^\n]*', ' ', 'g'), '\s+', ' ', 'g')) AS bare
-  FROM query_texts
+  FROM pgai_query_text_names((SELECT list(DISTINCT TRY_CAST(d.queryid AS BIGINT)) FROM d))
   WHERE regexp_full_match(dbname, getvariable('db_re'))
-  GROUP BY ALL
 ), smart AS (
   SELECT queryid, dbname, norm, bare,
          regexp_extract_all(bare, '(?i)(\w+)\s+AS\s*\(', 1) AS ctes,

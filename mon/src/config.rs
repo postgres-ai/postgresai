@@ -457,6 +457,9 @@ pub struct CollectorCfg {
     pub drop_numeric: bool,
     /// Seconds between pg_stat_statements text snapshots.
     pub query_texts_interval_s: u64,
+    /// Store the text of every statement in pg_stat_statements, not only of those with series.
+    /// `load` turns it on when `logs` is set: plans from the logs can belong to any statement.
+    pub all_query_texts: bool,
     /// Seconds between object-definition snapshots.
     pub objects_interval_s: u64,
     /// Seconds between stats_reset snapshots (pgai_mon_stats_reset_epoch_s).
@@ -521,7 +524,8 @@ impl Default for CollectorCfg {
             self_metrics_interval_s: 15,
             schedule_seed: String::new(),
             drop_numeric: true,
-            query_texts_interval_s: 300,
+            query_texts_interval_s: 60,
+            all_query_texts: false,
             objects_interval_s: 600,
             stats_reset_interval_s: 60,
             text_columns: BTreeMap::new(),
@@ -564,6 +568,7 @@ impl Config {
         let s = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("config {}: {e}", path.display()))?;
         let mut c: Self = serde_yaml::from_str(&s).map_err(|e| anyhow::anyhow!("config {}: {e}", path.display()))?;
         c.config_path = Some(path.to_path_buf());
+        c.collector.all_query_texts |= !c.logs.is_empty();
         c.with_store_env(std::env::var(STORE_ENV).ok())
             .with_retention_env(|name| std::env::var(name).ok())
     }
@@ -798,6 +803,21 @@ mod tests {
         assert!(parse_sources_file("# nothing\n").unwrap().is_empty());
         let e = parse_sources_file("- name: x\n  conn_str: postgresql://u:secretpw@h/d\n  custom_tags: [").unwrap_err();
         assert!(!e.to_string().contains("secretpw"), "{e}");
+    }
+
+    /// Every load, a reload too: plans in the logs need the texts of statements without series.
+    #[test]
+    fn logs_turn_all_query_texts_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("pgai-mon.yml");
+        for (yaml, want) in [
+            ("store_dir: /x\n", false),
+            ("store_dir: /x\nlogs:\n  - dir: /logs\n", true),
+            ("store_dir: /x\ncollector:\n  all_query_texts: true\n", true),
+        ] {
+            std::fs::write(&p, yaml).unwrap();
+            assert_eq!(Config::load(&p).unwrap().collector.all_query_texts, want, "{yaml}");
+        }
     }
 
     #[test]

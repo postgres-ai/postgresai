@@ -114,6 +114,8 @@ pub struct Shared {
     pub active_queries: Arc<std::sync::atomic::AtomicUsize>,
     /// Normalized pg_stat_statements text -> queryid, to link plans on PG14/15.
     pub fp_to_queryid: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    /// Query ids in the labels of collected series: the statements whose text is stored.
+    pub charted_queries: Arc<Mutex<HashSet<i64>>>,
     /// Scratch space (reader spill, reader spec): store/tmp, or an OS temp dir for a read-only
     /// open, which writes nothing into the store.
     pub scratch: PathBuf,
@@ -138,6 +140,7 @@ impl Shared {
             stats: Default::default(),
             known_series: Default::default(),
             fp_to_queryid: Default::default(),
+            charted_queries: Default::default(),
             active_queries: Default::default(),
             scratch,
         })
@@ -341,8 +344,6 @@ pub fn empty_select(kind: &str) -> &'static str {
     }
 }
 
-/// Merge SQL used by compaction: same physical columns, sorted (and deduplicated where the
-/// kind is a registry).
 /// `read_parquet` over a kind's files. query_texts and objects files written before the
 /// source columns (source, cluster, node_name) were added lack them: union_by_name reads
 /// those as NULL, so old and new files mix in views and compaction (compaction then writes
@@ -358,16 +359,29 @@ pub fn parquet_src(kind: &str, list: &str) -> String {
     }
 }
 
+/// The merge of query-text files: one row per text. Only the keys are aggregated, each with the
+/// place of one row that has its text; the texts themselves are streamed. Aggregating or sorting
+/// them needs all of them in memory (over 100 MB a day in a database with ad-hoc statements).
+pub fn merge_texts_select(list: &str) -> String {
+    let src = format!(
+        "(SELECT * FROM read_parquet({list}, union_by_name = true, filename = true, file_row_number = true) \
+         UNION ALL BY NAME \
+         SELECT NULL::VARCHAR AS source, NULL::VARCHAR AS cluster, NULL::VARCHAR AS node_name WHERE false)"
+    );
+    format!(
+        "WITH k AS MATERIALIZED (SELECT min(first_seen) AS first_seen, max(last_seen) AS last_seen, \
+         coalesce(min((filename, file_row_number)) FILTER (query IS NOT NULL), min((filename, file_row_number))) AS at \
+         FROM {src} GROUP BY queryid, dbname, query_hash, source, cluster, node_name) \
+         SELECT r.queryid, r.dbname, r.query_hash, r.query, k.first_seen, k.last_seen, r.source, r.cluster, r.node_name \
+         FROM {src} r JOIN k ON r.filename = k.at[1] AND r.file_row_number = k.at[2]"
+    )
+}
+
 pub fn merge_select(kind: &str, src: &str) -> String {
     match kind {
         "samples" => format!("SELECT * FROM {src} ORDER BY series_id, ts"),
         "series" => format!("SELECT DISTINCT ON (series_id) * FROM {src} ORDER BY series_id, first_seen"),
         "plan_defs" => format!("SELECT DISTINCT ON (plan_hash) * FROM {src} ORDER BY plan_hash, first_seen"),
-        "query_texts" => format!(
-            "SELECT queryid, dbname, query_hash, max(query) AS query, min(first_seen) AS first_seen, \
-             max(last_seen) AS last_seen, source, cluster, node_name FROM {src} GROUP BY ALL \
-             ORDER BY dbname, queryid, query_hash"
-        ),
         // Event kinds: inputs are each time-sorted; a streaming copy (no global sort) keeps
         // compaction memory flat for large log days.
         _ => format!("SELECT * FROM {src}"),
@@ -431,6 +445,7 @@ impl StoreCore {
             stats: Arc::new(Stats::default()),
             known_series: Arc::new(Mutex::new(known)),
             fp_to_queryid: Arc::new(Mutex::new(Default::default())),
+            charted_queries: Default::default(),
             active_queries: Arc::new(Default::default()),
             scratch: root.join("tmp"),
         };
@@ -1383,19 +1398,27 @@ impl Compactor {
                 g
             };
         let mut n = 0;
+        // a kind that does not fit in memory (very many new texts) must not hold up the others
+        let mut failed = None;
         for ((kind, day), inputs) in groups {
             if inputs.len() < 2 {
                 continue;
             }
-            self.merge(Job {
+            let what = format!("{kind} of {}", day_str(day));
+            let job = Job {
                 kind,
                 day,
                 level: 0,
                 inputs,
-            })?;
-            n += 1;
+            };
+            match self.merge(job) {
+                Ok(()) => n += 1,
+                // the caller reports the first; the rest are logged here
+                Err(e) if failed.is_none() => failed = Some(e.context(what)),
+                Err(e) => eprintln!("store: {what}: {e:#}"),
+            }
         }
-        Ok(n)
+        failed.map_or(Ok(n), Err)
     }
 
     fn merge(&self, job: Job) -> anyhow::Result<()> {
@@ -1455,7 +1478,12 @@ impl Compactor {
                 }
                 std::fs::metadata(&abs)?.len()
             } else {
-                copy_atomic(&self.db, &self.cfg, &merge_select(&job.kind, &src), &abs, file_layout)?
+                let select = if job.kind == "query_texts" {
+                    merge_texts_select(&file_list_sql(&self.shared.root, &refs))
+                } else {
+                    merge_select(&job.kind, &src)
+                };
+                copy_atomic(&self.db, &self.cfg, &select, &abs, file_layout)?
             };
             let rows: i64 = self.db.query_row(
                 &format!(

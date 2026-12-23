@@ -159,7 +159,7 @@ client ─► POST /sql ─► auth ─► result cache ─► admission ─► 
    merge cannot change an answer through file order.
    The parent compares file snapshots once per catalog generation; entries store no file
    lists and their dependency metadata counts toward the cache byte limit.
-   Evaluator queries may join the built-in `query_texts` view, as D02 does. The reader verifies
+   Evaluator queries may join the built-in `query_texts` view. The reader verifies
    its definition and raw catalog view before permitting this exception. Ambiguous names
    and macros overriding the views' functions keep the conservative path. Each bounded entry
    records which texts it reads (`ReadRange.texts`, child key `rt`; absent = all): none, only
@@ -167,7 +167,8 @@ client ─► POST /sql ─► auth ─► result cache ─► admission ─► 
    appearance), or `query_texts`. An added text file invalidates the last kind always, the second
    unless the file only refreshes `last_seen` (`texts_refresh_only`, set at flush), never the first;
    a removed text file invalidates every text reader; a macro whose body reads a text view counts
-   as reading `query_texts`. Other mixed table queries,
+   as reading `query_texts`, except the built-in `pgai_query_text_names(ids)` (D02), which counts as
+   `query_text_names` unless it is redefined. Other mixed table queries,
    custom views and unproven macros keep generation-only validity. Macro bodies and every
    overload must pass the dependency check. Errors and volatile queries are not stored.
    Identical requests in flight share one execution. `/health` exposes cumulative entry counts

@@ -293,6 +293,51 @@ async fn a_merge_of_text_files_keeps_text_readers_and_their_removal_does_not() {
     assert_eq!(inv(&c, "removed_files"), 2);
 }
 
+/// A day close merges the level-1 file that has a text with later level-0 files that only refresh
+/// it, and "L0-" sorts before "L1-".
+#[tokio::test]
+async fn a_day_close_keeps_the_text_that_later_files_only_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = store(dir.path());
+    let at = day0() + 3_600_000;
+    text(&mut core, 42, 1, None, at);
+    // the same text on two nodes, and a statement of which only refreshes are left
+    for source in ["a", "b"] {
+        let src = SourceId {
+            source: Some(source.into()),
+            ..Default::default()
+        };
+        core.append(Record::QueryTexts(vec![QueryText {
+            queryid: 44,
+            dbname: "db".into(),
+            query_hash: 4,
+            query: Some("SELECT 44".into()),
+            first_seen: at,
+            last_seen: at,
+            src,
+        }]))
+        .unwrap();
+    }
+    core.flush().unwrap();
+    assert!(merge_hour(&core) > 0);
+    text(&mut core, 42, 1, None, at + 60_000);
+    text(&mut core, 43, 3, None, at + 60_000);
+    core.flush().unwrap();
+    let mut levels: Vec<_> = kinds(&core, "query_texts").iter().map(|k| k.0).collect();
+    levels.sort();
+    assert_eq!(levels, vec![0, 1]);
+    core.compactor().unwrap().run_once(day0() + 3 * DAY_MS, true).unwrap();
+    assert_eq!(kinds(&core, "query_texts").len(), 1);
+    let q = "SELECT queryid, coalesce(source, '-') AS s, query, epoch_ms(last_seen) - epoch_ms(first_seen) AS seen \
+             FROM query_texts ORDER BY ALL";
+    let body = reader(&core).call("sql_csv", q.to_string()).await.unwrap().body;
+    let want = format!(
+        "queryid,s,query,seen\r\n42,-,SELECT   42,{}\r\n43,-,,0\r\n44,a,SELECT 44,0\r\n44,b,SELECT 44,0\r\n",
+        3_600_000 + 60_000
+    );
+    assert_eq!(body, want);
+}
+
 #[tokio::test]
 async fn an_older_catalog_without_replaces_keeps_the_conservative_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -513,6 +558,39 @@ async fn an_overridden_query_text_names_is_not_bounded() {
         core.flush().unwrap();
         check(&c, &b, &core, &q, Served::Miss).await;
         assert_eq!(inv(&c, "unbounded"), 1, "{custom}");
+    }
+}
+
+/// The same answer as with_text("query_text_names"), through the macro for some statements.
+fn with_names_macro() -> String {
+    with_text("query_text_names").replace("query_text_names WHERE", "pgai_query_text_names([42]) WHERE")
+}
+
+#[tokio::test]
+async fn the_names_macro_is_cached_like_query_text_names_unless_redefined() {
+    let q = with_names_macro();
+    assert!(q.contains("pgai_query_text_names([42])"));
+    let redefined = "CREATE OR REPLACE MACRO pgai_query_text_names(ids) AS TABLE \
+        SELECT queryid, dbname, max(last_seen)::VARCHAR AS query FROM query_texts GROUP BY ALL;";
+    for (custom, after_refresh) in [("", Served::Hit), (redefined, Served::Miss)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = store(dir.path());
+        let views = format!("{EMBEDDED_VIEWS_SQL}\n{custom}");
+        let b = Backend::InProc(Arc::new(
+            Reader::new(core.shared.clone(), HttpCfg::default(), views, dict().entries).unwrap(),
+        ));
+        let c = cache();
+        check(&c, &b, &core, &q, Served::Miss).await;
+        // a refresh of last_seen only, then a new text
+        text(&mut core, 42, 1, None, day0() + 1_000);
+        core.flush().unwrap();
+        check(&c, &b, &core, &q, after_refresh).await;
+        text(&mut core, 42, 2, Some("SELECT 43"), day0() + 2_000);
+        core.flush().unwrap();
+        let body = check(&c, &b, &core, &q, Served::Miss).await;
+        if custom.is_empty() {
+            assert!(txt(&body).iter().all(|t| *t == "SELECT 43"), "{body}");
+        }
     }
 }
 

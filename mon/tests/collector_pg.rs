@@ -197,7 +197,7 @@ use pgai_mon::config::{CollectorCfg, Source};
 use pgai_mon::metricdefs::Scheduled;
 use pgai_mon::model::Record;
 use pgai_mon::Msg;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -206,6 +206,8 @@ use std::time::{Duration, Instant};
 struct Sink {
     names: Arc<Mutex<HashMap<u64, (String, Vec<(String, String)>)>>>,
     last: Arc<Mutex<HashMap<u64, f64>>>,
+    /// Query ids whose text was sent.
+    texts: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Sink {
@@ -268,6 +270,7 @@ fn harness(cfg: CollectorCfg) -> Harness {
                         l.insert(x.series_id, x.value);
                     }
                 }
+                Msg::Rec(Record::QueryTexts(v)) => s.texts.lock().unwrap().extend(v.iter().map(|t| t.queryid)),
                 _ => {}
             }
         }
@@ -1345,6 +1348,73 @@ async fn metric_columns_are_stored() {
         dropped.is_empty(),
         "columns of these types are not stored; cast them to float8, int8 or text: {dropped:?}"
     );
+}
+
+#[tokio::test]
+async fn texts_are_stored_only_for_statements_with_series() {
+    let url = need_pg!();
+    let a = admin(&url).await;
+    let db = fresh_db(&a, &url, "pgai_t_texts").await;
+    let (c, conn) = tokio_postgres::connect(&db, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute("create extension if not exists pg_stat_statements")
+        .await
+        .unwrap();
+    for t in ["charted", "blocker", "other"] {
+        c.batch_execute(&format!("create table {t}_t(i int); select count(*) from {t}_t"))
+            .await
+            .unwrap();
+    }
+    let mut ids = HashMap::new();
+    for t in ["charted", "blocker", "other"] {
+        let r = c
+            .query_one(
+                "select queryid from pg_stat_statements where query like 'select count(*) from ' || $1 || '_t%' \
+                 and dbid = (select oid from pg_database where datname = current_database()) limit 1",
+                &[&t],
+            )
+            .await
+            .unwrap();
+        ids.insert(t, r.get::<_, i64>(0));
+    }
+    let labels = |k: &str, id: i64| vec![(k.to_string(), id.to_string())];
+    for (all_query_texts, want) in [
+        (false, vec!["blocker", "charted"]),
+        (true, vec!["blocker", "charted", "other"]),
+    ] {
+        let h = harness(CollectorCfg {
+            all_query_texts,
+            ..Default::default()
+        });
+        let defs = vec![
+            (1, "m".to_string(), labels("queryid", ids["charted"])),
+            (2, "m".to_string(), labels("blocker_query_id", ids["blocker"])),
+        ];
+        h.ctx
+            .em
+            .emit(defs, pgai_mon::model::now_ms(), vec![(1, 1.0), (2, 1.0)])
+            .await;
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let name = format!("texts_{all_query_texts}");
+        tokio::spawn(collector::run_source(
+            source(&name, &db),
+            vec![],
+            vec![],
+            h.ctx.clone(),
+            rx,
+        ));
+        wait_for("the texts", 10, || !h.sink.texts.lock().unwrap().is_empty()).await;
+        let _ = stop.send(true);
+        let texts = h.sink.texts.lock().unwrap().clone();
+        let mut got: Vec<&str> = ids
+            .iter()
+            .filter(|(_, id)| texts.contains(id))
+            .map(|(t, _)| *t)
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(all_query_texts || texts.len() == 2, "{texts:?}");
+    }
 }
 
 /// The table_size_detailed series with a label (e.g. one table, or one schema) that hold a value

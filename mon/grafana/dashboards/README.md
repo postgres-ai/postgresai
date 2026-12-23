@@ -214,11 +214,13 @@ The PromQL operand is checked by `tests/compliance_vectors/test_mr219_monitoring
 
 The compiled SQL dashboards (`mon/grafana/dashboards`) read statement texts from
 pgai-mon's `query_texts` instead. It keeps one row per stored text of a
-(queryid, database), so every read must reduce it to one row per queryid: join
-`(SELECT queryid, dbname, arg_max(query, last_seen) AS query FROM query_texts
-GROUP BY ALL)`, never `query_texts` itself, or a queryid whose text changed
-splits into two series. `tests/grafana_dashboards/test_query_texts_join.py`
-enforces this on every MR.
+(queryid, database), so every read must reduce it to one row per queryid, or a
+queryid whose text changed splits into two series. To name the statements of a
+result, join `pgai_query_text_names((SELECT list(DISTINCT <queryid>) FROM keys))`.
+Do not aggregate all of `query_texts` or join `query_text_names`: both hold every
+stored text in memory, and a database with many different statements then runs out
+of it (#616). `query_texts` itself is for the text of one statement. `tests/grafana_dashboards/test_query_texts_join.py`
+checks both on every MR, except an aggregate over all of `query_texts`.
 
 ## Units
 

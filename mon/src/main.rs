@@ -694,7 +694,7 @@ fn run(mut cfg: config::Config) -> anyhow::Result<()> {
             }
             deferred_since = None;
             if let Err(e) = compactor.run_once(model::now_ms(), false) {
-                eprintln!("compactor: {e}");
+                eprintln!("compactor: {e:#}");
             }
         }
     })?;

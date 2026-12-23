@@ -7,8 +7,9 @@ dashboards read ``query_texts`` instead. That view keeps one row per stored text
 series in two. Every read of ``query_texts`` must therefore reduce to one row per queryid and
 database (an aggregate, or a LIMIT 1 lookup), and every series still has a name when no text
 was collected (it falls back to the queryid). The view ``query_text_names`` is that reduction
-already (one row per queryid and database, the newest text by first appearance; #516), so it may
-be joined directly.
+already (one row per queryid and database, the newest text by first appearance; #516), but it holds
+every stored text in memory. Dashboards therefore join ``pgai_query_text_names(ids)``, the same for
+the given queryids only (#616).
 """
 from __future__ import annotations
 
@@ -52,6 +53,8 @@ def query_text_problems(sql: str) -> list[str]:
     problems = []
     if re.search(r"pgwatch_query_info(?!\w)", sql):
         problems.append("reads pgwatch_query_info (the Flask backend's metric); use query_texts")
+    if re.search(r"\b(FROM|JOIN)\s+query_text_names\b", sql):
+        problems.append("reads query_text_names (every stored text); use pgai_query_text_names(ids)")
     for m in re.finditer(r"\b(FROM|JOIN)\s+query_texts\b", sql):
         if m.group(1) == "JOIN":
             problems.append("joins query_texts directly: one row per stored text duplicates series")
@@ -73,7 +76,7 @@ def test_query_texts_reads_are_actually_present() -> None:
     reads = 0
     for number in (2, 3):
         dashboard = json.loads(dashboard_file(number).read_text(encoding="utf-8"))
-        reads += sum(len(re.findall(r"\bquery_text(s|_names)\b", sql)) for _, _, _, sql in _queries(dashboard))
+        reads += sum(len(re.findall(r"\b(?:pgai_)?query_text(s|_names)\b", sql)) for _, _, _, sql in _queries(dashboard))
     assert reads >= MIN_QUERY_TEXT_READS, f"only {reads} statement-text reads in Dashboards 2 and 3"
 
 
@@ -82,7 +85,7 @@ def test_series_named_by_text_fall_back_to_the_queryid() -> None:
     dashboard = json.loads(dashboard_file(2).read_text(encoding="utf-8"))
     named = 0
     for where, panel, target, sql in _queries(dashboard):
-        if panel is None or target.get("format") != "timeseries" or not re.search(r"\bquery_text(s|_names)\b", sql):
+        if panel is None or target.get("format") != "timeseries" or not re.search(r"\b(?:pgai_)?query_text(s|_names)\b", sql):
             continue
         m = re.search(r"AS __key, (.*?) AS __series,", sql)
         assert m, where
@@ -104,6 +107,7 @@ REJECTED = {
     "plain join": "SELECT * FROM t LEFT JOIN query_texts qt ON qt.queryid = t.queryid",
     "plain read in a CTE": "WITH x AS (SELECT queryid, query FROM query_texts) SELECT * FROM t JOIN x USING (queryid)",
     "GROUP BY outside the read": "SELECT * FROM (SELECT queryid, query FROM query_texts) x GROUP BY ALL",
+    "every text's name": "SELECT * FROM t LEFT JOIN query_text_names qt ON qt.queryid = t.queryid",
     "the Flask metric": "SELECT * FROM prom_last('pgwatch_query_info', [], 0, 0, 1)",
 }
 

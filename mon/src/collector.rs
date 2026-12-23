@@ -368,6 +368,14 @@ impl Emitter {
     /// Register new series, then send the samples. Series first, so the WAL never holds a
     /// sample whose series is unknown.
     pub async fn emit(&self, defs: Vec<(u64, String, Vec<(String, String)>)>, ts: i64, vals: Vec<(u64, f64)>) {
+        let ids = defs.iter().flat_map(|(_, _, labels)| labels);
+        let ids: Vec<i64> = ids
+            .filter(|(n, _)| n.ends_with("queryid") || n.ends_with("query_id"))
+            .filter_map(|(_, v)| v.parse().ok())
+            .collect();
+        if !ids.is_empty() {
+            self.shared.charted_queries.lock().unwrap().extend(ids);
+        }
         let mut new = Vec::new();
         {
             let mut k = self.shared.known_series.lock().unwrap();
@@ -1744,8 +1752,9 @@ async fn run_job(
                 collect_metric(c, m, &effective_sql, &base, em, st).await?;
             }
             (JobKind::QueryTexts, JobData::Texts(texts)) => {
-                let v =
-                    crate::structure::snapshot_query_texts(c, &db.source_id(), texts, &em.shared.fp_to_queryid).await?;
+                let only = (!em.cfg.all_query_texts).then(|| em.shared.charted_queries.lock().unwrap().clone());
+                let fp = &em.shared.fp_to_queryid;
+                let v = crate::structure::snapshot_query_texts(c, &db.source_id(), texts, fp, only.as_ref()).await?;
                 if !v.is_empty() {
                     let _ = em.tx.send(Msg::Rec(Record::QueryTexts(v))).await;
                 }

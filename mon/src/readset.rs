@@ -22,6 +22,9 @@ pub const TEXTS_NONE: u8 = 0;
 pub const TEXTS_NAMES: u8 = 1;
 /// Through `query_texts` (first_seen, last_seen, every stored text) or a macro over it.
 pub const TEXTS_ALL: u8 = 2;
+/// The table macro that is `query_text_names` for some queryids. It counts as TEXTS_NAMES
+/// unless it is in `text_macros`, where a redefined one goes (query.rs).
+pub const TEXT_NAMES_MACRO: &str = "pgai_query_text_names";
 
 fn texts_all() -> u8 {
     TEXTS_ALL
@@ -43,8 +46,11 @@ pub fn text_deps(v: &serde_json::Value, text_macros: &std::collections::HashSet<
                 }
             }
             if let Some(name) = m.get("function_name").and_then(Value::as_str) {
-                if text_macros.contains(&name.to_ascii_lowercase()) {
+                let name = name.to_ascii_lowercase();
+                if text_macros.contains(&name) {
                     d = TEXTS_ALL;
+                } else if name == TEXT_NAMES_MACRO {
+                    d = d.max(TEXTS_NAMES);
                 }
             }
             m.values().fold(d, |acc, v| acc.max(text_deps(v, text_macros)))

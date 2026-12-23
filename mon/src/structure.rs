@@ -170,12 +170,14 @@ fn text_due(now: i64, last_row: i64, last_text: i64) -> TextDue {
 
 /// pg_stat_statements texts: list ids without text (cheap), fetch text only for new ids and
 /// once per UTC day per id, and refresh last_seen at most hourly per id. Texts are
-/// pgss-normalized ($1), so no values.
+/// pgss-normalized ($1), so no values. `only`: the query ids whose text is stored (None = all). A
+/// database can have thousands of new statements an hour, most of which no chart ever shows.
 pub async fn snapshot_query_texts(
     c: &Client,
     src: &SourceId,
     state: &mut TextState,
     fp: &std::sync::Mutex<HashMap<String, i64>>,
+    only: Option<&HashSet<i64>>,
 ) -> anyhow::Result<Vec<QueryText>> {
     let now = now_ms();
     let ids = c
@@ -189,6 +191,9 @@ pub async fn snapshot_query_texts(
     let mut out = Vec::new();
     for r in &ids {
         let key: (i64, String) = (r.get(0), r.get(1));
+        if only.is_some_and(|o| !o.contains(&key.0)) {
+            continue;
+        }
         match state.get(&key).map(|(_, row, text)| text_due(now, *row, *text)) {
             None | Some(TextDue::Text) => {
                 state.remove(&key);
